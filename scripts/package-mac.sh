@@ -6,6 +6,10 @@ mac="$PWD/ReleaseKit/Mac"
 app="$mac/8Remote.xcarchive/Products/Applications/8Remote.app"
 test -d "$app"
 codesign --verify --strict --deep "$app"
+if LC_ALL=C grep -aqF '/Users/' "$app/Contents/MacOS/8Remote"; then
+    echo 'A local user path is embedded in the Mac executable. Rebuild with scripts/archive-apple.sh.' >&2
+    exit 1
+fi
 details=$(codesign -dvvv "$app" 2>&1)
 grep -q '^Identifier=com.eightremote.host$' <<< "$details"
 grep -q '^Authority=Developer ID Application:' <<< "$details"
