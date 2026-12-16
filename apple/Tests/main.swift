@@ -1,0 +1,1162 @@
+import Foundation
+import CoreGraphics
+import Network
+
+enum TestFailure: Error {
+    case expectation(String)
+}
+
+func expect(_ condition: @autoclosure () throws -> Bool, _ message: String) throws {
+    guard try condition() else { throw TestFailure.expectation(message) }
+}
+
+func rejects(_ message: String, _ operation: () throws -> Void) throws {
+    do {
+        try operation()
+    } catch {
+        return
+    }
+    throw TestFailure.expectation(message)
+}
+
+let secret = Data(repeating: 0x11, count: 32)
+let wrongSecret = Data(repeating: 0x22, count: 32)
+let viewerNonce = Data(repeating: 0x33, count: 32)
+let hostNonce = Data(repeating: 0x44, count: 32)
+let freshNonce = Data(repeating: 0x55, count: 32)
+
+func testHandshake() throws {
+    let hello = try SessionCrypto.hello(secret: secret, nonce: viewerNonce)
+    let roundTrip = try JSONDecoder().decode(HandshakeMessage.self, from: JSONEncoder().encode(hello))
+    let response = try SessionCrypto.response(secret: secret, viewerNonce: viewerNonce, hostNonce: hostNonce)
+    try expect(SessionCrypto.verifyViewer(roundTrip, secret: secret), "rejects valid viewer proof")
+    try expect(SessionCrypto.verifyHost(response, secret: secret, viewerNonce: viewerNonce), "rejects valid host proof")
+    try expect(!SessionCrypto.verifyViewer(hello, secret: wrongSecret), "accepts wrong viewer key")
+    try expect(!SessionCrypto.verifyHost(response, secret: wrongSecret, viewerNonce: viewerNonce), "accepts wrong host key")
+    try expect(!SessionCrypto.verifyHost(response, secret: secret, viewerNonce: freshNonce), "accepts different viewer nonce")
+    let changedNonce = HandshakeMessage(v: 1, role: "host", nonce: freshNonce, proof: response.proof)
+    try expect(!SessionCrypto.verifyHost(changedNonce, secret: secret, viewerNonce: viewerNonce), "accepts changed host nonce")
+    let changedRole = HandshakeMessage(v: 1, role: "host", nonce: hello.nonce, proof: hello.proof)
+    try expect(!SessionCrypto.verifyViewer(changedRole, secret: secret), "accepts wrong role")
+    try expect(!SessionCrypto.verifyHost(changedRole, secret: secret, viewerNonce: viewerNonce), "accepts reflected viewer proof")
+    let wrongVersion = HandshakeMessage(v: 2, role: "viewer", nonce: hello.nonce, proof: hello.proof)
+    try expect(!SessionCrypto.verifyViewer(wrongVersion, secret: secret), "accepts unsupported handshake version")
+    try rejects("accepts truncated nonce") {
+        _ = try SessionCrypto.hello(secret: secret, nonce: Data(viewerNonce.dropLast()))
+    }
+}
+
+func cipher(_ label: String = SessionCrypto.viewerDirection, nonce: Data = hostNonce) -> CipherDirection {
+    let key = SessionCrypto.key(secret: secret, viewerNonce: viewerNonce, hostNonce: nonce, direction: label)
+    return CipherDirection(key: key, label: label)
+}
+
+func testCipher() throws {
+    let sender = cipher()
+    let receiver = cipher()
+    let first = Data([6])
+    let second = Data([4, 42])
+    let firstFrame = try sender.seal(first)
+    let secondFrame = try sender.seal(second)
+    try expect(firstFrame.prefix(12) == Data(repeating: 0, count: 12), "first frame nonce is not zero")
+    try rejects("accepts out-of-order frame") { _ = try receiver.open(secondFrame) }
+    var tampered = firstFrame
+    tampered[12] ^= 1
+    try rejects("accepts tampered ciphertext") { _ = try receiver.open(tampered) }
+    try rejects("accepts truncated ciphertext") { _ = try receiver.open(Data(firstFrame.prefix(27))) }
+    let opposite = cipher(SessionCrypto.hostDirection)
+    try rejects("accepts reflected ciphertext") { _ = try opposite.open(firstFrame) }
+    let key = SessionCrypto.key(secret: secret, viewerNonce: viewerNonce, hostNonce: hostNonce, direction: SessionCrypto.viewerDirection)
+    let wrongContext = CipherDirection(key: key, label: SessionCrypto.hostDirection)
+    try rejects("ignores authenticated direction label") { _ = try wrongContext.open(firstFrame) }
+    let fresh = cipher(nonce: freshNonce)
+    try rejects("accepts ciphertext from previous handshake") { _ = try fresh.open(firstFrame) }
+    try expect(receiver.sequence == 0 && fresh.sequence == 0, "failed decrypt advances sequence")
+    try expect(receiver.open(firstFrame) == first, "first plaintext differs")
+    try rejects("accepts replayed ciphertext") { _ = try receiver.open(firstFrame) }
+    try expect(receiver.open(secondFrame) == second, "second plaintext differs after replay rejection")
+    try expect(receiver.sequence == 2 && sender.sequence == 2, "sequence differs after two frames")
+}
+
+func testInvites() throws {
+    let direct = ConnectionInvite(host: "2001:db8::1", port: 65535, key: Data(repeating: 0xff, count: 32))
+    try expect(ConnectionInvite.parse(" \(direct.url)\n") == direct, "IPv6 invite round trip differs")
+    let room = Data(repeating: 0x66, count: 16).base64URL
+    let ticket = wrongSecret.base64URL
+    let relay = ConnectionInvite(host: "relay.example", port: 443, key: secret, relay: true, room: room, ticket: ticket)
+    try expect(ConnectionInvite.parse(relay.url) == relay, "relay invite round trip differs")
+    let reusable = ConnectionInvite(host: "100.64.0.1", port: 48732, key: secret, persistentID: UUID())
+    try expect(ConnectionInvite.parse(reusable.url) == reusable, "reusable invite round trip differs")
+    try expect(direct.displayEndpoint == "[2001:db8::1]:65535" && !direct.displayEndpoint.contains(direct.key.base64URL),
+               "direct display endpoint mismatch or leaked credential")
+    try expect(relay.displayEndpoint == "relay.example:443 (via relay)"
+               && !relay.displayEndpoint.contains(secret.base64URL)
+               && !relay.displayEndpoint.contains(ticket),
+               "relay display endpoint mismatch or leaked credential")
+    try expect(reusable.displayEndpoint == "100.64.0.1:48732", "reusable display endpoint mismatch")
+    try rejects("accepts a reusable relay invitation") { _ = try ConnectionInvite.parse(relay.url + "&persist=\(reusable.persistentID!)") }
+    try rejects("accepts malformed persistent identity") { _ = try ConnectionInvite.parse(direct.url + "&persist=1") }
+    try rejects("accepts duplicate persistent identity") { _ = try ConnectionInvite.parse(reusable.url + "&persist=\(reusable.persistentID!)") }
+    let invalid: [(String, String)] = [
+        ("duplicate", direct.url + "&port=22"),
+        ("unknown field", direct.url + "&extra=1"),
+        ("fragment", direct.url + "#fragment"),
+        ("path", direct.url.replacingOccurrences(of: "connect?", with: "connect/path?")),
+        ("credentials", direct.url.replacingOccurrences(of: "//connect?", with: "//user@connect?")),
+        ("version", direct.url.replacingOccurrences(of: "v=1", with: "v=2")),
+        ("zero port", direct.url.replacingOccurrences(of: "65535", with: "0")),
+        ("overflow port", direct.url.replacingOccurrences(of: "65535", with: "65536")),
+        ("invalid host", direct.url.replacingOccurrences(of: "2001:db8::1", with: "%20")),
+        ("short key", direct.url.replacingOccurrences(of: direct.key.base64URL, with: "AA")),
+        ("padded key", direct.url + "="),
+        ("noncanonical base64url", direct.url.replacingOccurrences(of: direct.key.base64URL, with: String(direct.key.base64URL.dropLast()) + "9")),
+        ("invalid base64url alphabet", direct.url.replacingOccurrences(of: "_", with: "/")),
+        ("missing relay ticket", relay.url.replacingOccurrences(of: "&ticket=\(ticket)", with: "")),
+        ("short relay room", relay.url.replacingOccurrences(of: room, with: "AA")),
+        ("relay fields in direct mode", relay.url.replacingOccurrences(of: "&relay=1", with: "")),
+        ("https scheme", "https://example.com/connect"),
+        ("wrong custom host", "eightremote://other?v=1"),
+        ("oversized invite", direct.url + String(repeating: "a", count: 4097)),
+    ]
+    for (label, value) in invalid {
+        try rejects("accepts \(label)") { _ = try ConnectionInvite.parse(value) }
+    }
+}
+
+func testSavedHosts() throws {
+    let id = UUID()
+    let invite = ConnectionInvite(host: "100.64.0.1", port: 48732, key: secret, persistentID: id)
+    let saved = SavedHost(id: id, name: "  Test Mac  ", invite: invite.url)
+    let data = try SecurePersistence.encodeSavedHosts([saved])
+    let decoded = try SecurePersistence.decodeSavedHosts(data)
+    try expect(decoded.count == 1 && decoded[0].name == "Test Mac" && decoded[0].id == id, "saved host metadata differs")
+    try expect(ConnectionInvite.parse(decoded[0].invite) == invite, "saved credential or endpoint differs")
+    try expect(SecurePersistence.decodeSavedHosts(SecurePersistence.encodeSavedHosts([])).isEmpty, "empty host list differs")
+    try rejects("saves a one-shot invite") {
+        _ = try SavedHost(id: id, name: "Mac", invite: ConnectionInvite(host: "127.0.0.1", port: 12345, key: secret).url).validated()
+    }
+    try rejects("saves an inconsistent host identity") { _ = try SavedHost(id: UUID(), name: "Mac", invite: invite.url).validated() }
+    for name in ["   ", String(repeating: "a", count: 65), "Mac\u{0000}Host"] {
+        try rejects("accepts an invalid saved host name") { _ = try SavedHost(id: id, name: name, invite: invite.url).validated() }
+    }
+    try rejects("stores duplicate host identities") { _ = try SecurePersistence.encodeSavedHosts([saved, saved]) }
+    try rejects("reads corrupt saved hosts") { _ = try SecurePersistence.decodeSavedHosts(Data("{broken".utf8)) }
+    try rejects("reads oversized saved hosts") { _ = try SecurePersistence.decodeSavedHosts(Data(repeating: 0, count: 192 * 1024 + 1)) }
+    try rejects("reads an unvalidated archive") {
+        _ = try SecurePersistence.decodeSavedHosts(JSONEncoder().encode([SavedHost(id: UUID(), name: "Mac", invite: invite.url)]))
+    }
+    let tooMany = (0..<33).map { i -> SavedHost in
+        let id = UUID()
+        return SavedHost(id: id, name: "Mac \(i)", invite: ConnectionInvite(host: "100.64.0.1", port: 48732, key: secret, persistentID: id).url)
+    }
+    try rejects("stores more than 32 hosts") { _ = try SecurePersistence.encodeSavedHosts(tooMany) }
+}
+
+func testLocalRoutes() throws {
+    let addresses = ["10.0.0.7", "172.16.0.1", "192.168.0.2", "fd12::2"]
+    let routes = addresses.enumerated().map { index, address in
+        LocalRouteCandidate(address: address, port: UInt16(49_152 + index))
+    }
+    for address in addresses {
+        try expect(LocalRouteAddress.normalized(address) == address, "valid private literal rejected")
+    }
+    try expect(LocalRouteAddress.normalized("FD12:0:0:0:0:0:0:2") == "fd12::2", "ULA canonicalization differs")
+    for address in ["1.1.1.1", "100.64.0.1", "127.0.0.1", "172.32.0.1", "192.168.0.02",
+                    "2001:db8::1", "fe80::1", "fd12::2%en0", "::ffff:192.168.0.2",
+                    "::ffff:c0a8:2", "host.local", "fd12::2\u{0}"] {
+        try expect(LocalRouteAddress.normalized(address) == nil, "accepted an ineligible local route")
+    }
+    for value: LocalRouteControl in [.request, .offer([]), .offer(routes)] {
+        let bytes = try value.encode()
+        try expect(LocalRouteControl.decode(bytes) == value && LocalRouteControl.matches(bytes),
+                   "local capability round trip differs")
+        for length in 0..<bytes.count {
+            try rejects("accepts truncated local capability") { _ = try LocalRouteControl.decode(Data(bytes.prefix(length))) }
+        }
+        try rejects("accepts trailing capability bytes") { _ = try LocalRouteControl.decode(bytes + Data([0])) }
+        var badVersion = bytes
+        badVersion[4] = 2
+        try rejects("accepts unknown capability version") { _ = try LocalRouteControl.decode(badVersion) }
+    }
+    let offer = try LocalRouteControl.offer([routes[0]]).encode()
+    var badUTF8 = offer
+    badUTF8[8] = 0xff
+    try rejects("accepts malformed route address") { _ = try LocalRouteControl.decode(badUTF8) }
+    var badCount = offer
+    badCount[6] = 5
+    try rejects("accepts more than four route records") { _ = try LocalRouteControl.decode(badCount) }
+    var badPort = offer
+    badPort[badPort.count - 2] = 0
+    badPort[badPort.count - 1] = 0
+    try rejects("accepts zero advertised port") { _ = try LocalRouteControl.decode(badPort) }
+    for invalid in [[routes[0], routes[0]], routes + [routes[0]],
+                    [LocalRouteCandidate(address: "FD12::2", port: 48732)],
+                    [LocalRouteCandidate(address: "1.1.1.1", port: 48732)]] {
+        try rejects("encodes invalid or repeated route candidates") { _ = try LocalRouteControl.offer(invalid).encode() }
+    }
+
+    let id = UUID()
+    let invite = ConnectionInvite(host: "100.64.0.1", port: 48732, key: secret, persistentID: id)
+    let legacy = SavedHost(id: id, name: "Mac", invite: invite.url)
+    let encoded = try SecurePersistence.encodeSavedHosts([legacy])
+    let legacyArchive = try JSONSerialization.jsonObject(with: encoded) as? [[String: Any]]
+    try expect(legacyArchive?.first?["localRoutes"] == nil && legacyArchive?.first?["localRoutesUpdatedAt"] == nil,
+               "legacy archive should omit optional cache fields")
+    try expect(SecurePersistence.decodeSavedHosts(encoded) == [legacy], "legacy archive compatibility differs")
+    let stamp = Date(timeIntervalSince1970: 1_800_000_000)
+    var cached = legacy
+    cached.localRoutes = routes
+    cached.localRoutesUpdatedAt = stamp
+    let decoded = try SecurePersistence.decodeSavedHosts(SecurePersistence.encodeSavedHosts([cached]))
+    try expect(decoded == [cached], "cached route archive round trip differs")
+    try expect(decoded[0].usableLocalRoutes(now: stamp) == routes, "fresh routes missing")
+    try expect(decoded[0].usableLocalRoutes(now: stamp.addingTimeInterval(86_400)) == routes, "TTL boundary differs")
+    try expect(decoded[0].usableLocalRoutes(now: stamp.addingTimeInterval(86_401)).isEmpty, "expired routes used")
+    try expect(decoded[0].usableLocalRoutes(now: stamp.addingTimeInterval(-1)).isEmpty, "future routes used")
+    for invalidRoutes in [[LocalRouteCandidate(address: addresses[0], port: 0)],
+                          [routes[0], routes[0]], routes + [routes[0]]] {
+        cached.localRoutes = invalidRoutes
+        try rejects("decodes invalid cached route list") {
+            _ = try SecurePersistence.decodeSavedHosts(JSONEncoder().encode([cached]))
+        }
+    }
+    cached.localRoutes = routes
+    cached.localRoutesUpdatedAt = nil
+    try rejects("decodes unpaired cache fields") {
+        _ = try SecurePersistence.decodeSavedHosts(JSONEncoder().encode([cached]))
+    }
+}
+
+func testVideo() throws {
+    let avcc = Data([0, 0, 0, 2, 0x65, 0x80, 0, 0, 0, 1, 0x06])
+    let packet = VideoPacket(timestampUs: 0x0102030405060708, width: 1920, height: 1080, isKeyframe: true,
+                             parameterSets: [Data([0x67, 0x01]), Data([0x68, 0x02])], avcc: avcc)
+    let bytes = try packet.encode()
+    try expect(bytes.prefix(14) == Data([1, 2, 3, 4, 5, 6, 7, 8, 7, 128, 4, 56, 1, 2]), "video header differs from wire format")
+    let decoded = try VideoPacket.decode(bytes)
+    try expect(decoded.timestampUs == packet.timestampUs && decoded.width == packet.width && decoded.height == packet.height
+               && decoded.isKeyframe && decoded.parameterSets == packet.parameterSets && decoded.avcc == avcc,
+               "decoded video fields differ")
+    for length in 0..<bytes.count {
+        try rejects("accepts truncated packet at byte \(length)") { _ = try VideoPacket.decode(Data(bytes.prefix(length))) }
+    }
+    try rejects("accepts trailing video bytes") { _ = try VideoPacket.decode(bytes + Data([0])) }
+
+    let malformed: [(String, Int, UInt8)] = [
+        ("excess width", 8, 0xff),
+        ("unsupported flags", 12, 4),
+        ("excess parameter sets", 13, 5),
+        ("empty parameter set", 15, 0),
+        ("excess AVCC length", 25, 0xff),
+        ("empty NAL", 29, 0),
+        ("oversized NAL", 29, 0xff),
+    ]
+    for (label, offset, value) in malformed {
+        var changed = bytes
+        changed[offset] = value
+        try rejects("accepts \(label)") { _ = try VideoPacket.decode(changed) }
+    }
+
+    let hevc = VideoPacket(timestampUs: 999_001, width: 2360, height: 1532, isKeyframe: true,
+                           parameterSets: [Data([0x40, 0x01]), Data([0x42, 0x01]), Data([0x44, 0x01])],
+                           avcc: Data([0, 0, 0, 2, 0x26, 0x01]), codec: .hevc)
+    let hevcBytes = try hevc.encode()
+    try expect(hevcBytes[12] == 3, "HEVC keyframe wire flags differ")
+    let decodedHEVC = try VideoPacket.decode(hevcBytes)
+    try expect(decodedHEVC.codec == .hevc && decodedHEVC.isKeyframe
+               && decodedHEVC.parameterSets == hevc.parameterSets && decodedHEVC.avcc == hevc.avcc,
+               "decoded HEVC video packet differs")
+    var hevcDependent = hevc
+    hevcDependent.isKeyframe = false
+    hevcDependent.parameterSets = []
+    let hevcDependentBytes = try hevcDependent.encode()
+    try expect(hevcDependentBytes[12] == 2 && (try VideoPacket.decode(hevcDependentBytes)).codec == .hevc,
+               "HEVC dependent wire flags differ")
+
+    for control in [VideoCodecControl.requestHEVC, .acceptedHEVC] {
+        try expect(try VideoCodecControl.decode(control.encode()) == control, "codec control round trip differs")
+    }
+    for invalidControl in [Data(), Data([0x38, 0x52, 0x56, 0x43, 1]),
+                           Data([0x38, 0x52, 0x56, 0x43, 2, 1]),
+                           Data([0x38, 0x52, 0x56, 0x43, 1, 3]),
+                           Data([0x38, 0x52, 0x56, 0x43, 1, 1, 0])] {
+        try rejects("accepts invalid codec control") { _ = try VideoCodecControl.decode(invalidControl) }
+    }
+
+    var invalid = packet
+    invalid.height = 0
+    try rejects("encodes zero height") { _ = try invalid.encode() }
+}
+
+func testInput() throws {
+    let valid: [InputMessage] = [
+        .init(kind: "move", seq: 1, x: 0, y: 1),
+        .init(kind: "down", seq: 2, x: 1, y: 0, button: 2),
+        .init(kind: "up", seq: 3, x: 1, y: 0, button: 2),
+        .init(kind: "scroll", seq: 4, dx: -1000, dy: 1000),
+        .init(kind: "keyDown", seq: 5, keyCode: 127, modifiers: 0x00020000),
+        .init(kind: "keyUp", seq: 6, keyCode: 127),
+        .init(kind: "text", seq: 7, text: String(repeating: "é", count: 128)),
+        .init(kind: "releaseAll", seq: 8),
+    ]
+    for input in valid {
+        try input.validate()
+        try expect(JSONDecoder().decode(InputMessage.self, from: JSONEncoder().encode(input)) == input, "input JSON round trip differs")
+    }
+    let invalid: [InputMessage] = [
+        .init(kind: "releaseAll", seq: 0),
+        .init(kind: "move", seq: 1, x: 0),
+        .init(kind: "move", seq: 1, x: .nan, y: 0),
+        .init(kind: "move", seq: 1, x: 0, y: 1.01),
+        .init(kind: "up", seq: 1, x: 0, y: 0, button: 3),
+        .init(kind: "scroll", seq: 1, dx: .infinity, dy: 0),
+        .init(kind: "scroll", seq: 1, dx: 0, dy: -1001),
+        .init(kind: "keyDown", seq: 1, keyCode: 128),
+        .init(kind: "keyUp", seq: 1, keyCode: 1, modifiers: 1),
+        .init(kind: "text", seq: 1, text: ""),
+        .init(kind: "text", seq: 1, text: String(repeating: "é", count: 129)),
+        .init(kind: "unknown", seq: 1),
+    ]
+    for (index, input) in invalid.enumerated() {
+        try rejects("accepts invalid input fixture \(index + 1)") { try input.validate() }
+    }
+    var wrongVersion = valid[0]
+    wrongVersion.v = 2
+    try rejects("accepts unsupported input version") { try wrongVersion.validate() }
+}
+
+func testPointer() throws {
+    func map(_ x: Double, _ y: Double, remoteWidth: Double = 200, remoteHeight: Double = 100) -> CGPoint? {
+        PointerGeometry.normalized(x: x, y: y, viewWidth: 200, viewHeight: 200, remoteWidth: remoteWidth, remoteHeight: remoteHeight)
+    }
+    try expect(map(100, 100) == CGPoint(x: 0.5, y: 0.5), "image center maps incorrectly")
+    try expect(map(0, 50) == CGPoint.zero, "top image boundary maps incorrectly")
+    try expect(map(200, 150) == CGPoint(x: 1, y: 1), "bottom image boundary maps incorrectly")
+    try expect(map(100, 49) == nil && map(100, 151) == nil, "accepts horizontal bars")
+    try expect(map(49, 100, remoteWidth: 100, remoteHeight: 200) == nil, "accepts vertical bar")
+    try expect(map(.nan, 100) == nil && map(100, 100, remoteHeight: 0) == nil, "accepts invalid geometry")
+}
+
+func testViewport() throws {
+    let view = CGSize(width: 200, height: 200)
+    let remote = CGSize(width: 200, height: 100)
+    let fit = VideoViewport()
+    try expect(fit.imageRect(viewSize: view, remoteSize: remote) == CGRect(x: 0, y: 50, width: 200, height: 100), "fit rectangle differs")
+    try expect(fit.normalized(CGPoint(x: 100, y: 49), viewSize: view, remoteSize: remote) == nil, "letterbox accepts a touch")
+    let anchor = CGPoint(x: 70, y: 80)
+    let zoomed = fit.zoomed(to: 3, around: anchor, viewSize: view, remoteSize: remote)
+    let before = fit.normalized(anchor, viewSize: view, remoteSize: remote)!
+    let after = zoomed.normalized(anchor, viewSize: view, remoteSize: remote)!
+    try expect(abs(before.x - after.x) < 0.000001 && abs(before.y - after.y) < 0.000001, "zoom moved anchored remote pixel")
+    let shifted = zoomed.panned(by: CGPoint(x: 20, y: 10), viewSize: view, remoteSize: remote)
+    let shiftedPoint = shifted.normalized(CGPoint(x: anchor.x + 20, y: anchor.y + 10), viewSize: view, remoteSize: remote)!
+    try expect(abs(before.x - shiftedPoint.x) < 0.000001 && abs(before.y - shiftedPoint.y) < 0.000001, "pan moved wrong image direction")
+    for aspect in [remote, CGSize(width: 100, height: 200), CGSize(width: 300, height: 100)] {
+        for zoom in [1.0, 1.5, 2, 4] {
+            for delta in [-10000.0, 0, 10000] {
+                let viewport = VideoViewport(zoom: zoom).panned(by: CGPoint(x: delta, y: -delta), viewSize: view, remoteSize: aspect)
+                let rect = viewport.imageRect(viewSize: view, remoteSize: aspect)!
+                try expect(rect.width < view.width || (rect.minX <= 0.000001 && rect.maxX >= view.width - 0.000001), "pan exposes horizontal blank space")
+                try expect(rect.height < view.height || (rect.minY <= 0.000001 && rect.maxY >= view.height - 0.000001), "pan exposes vertical blank space")
+                for point in [CGPoint(x: 50, y: 50), CGPoint(x: 100, y: 100), CGPoint(x: 150, y: 150)] {
+                    if let mapped = viewport.normalized(point, viewSize: view, remoteSize: aspect) {
+                        try expect(abs(rect.minX + mapped.x * rect.width - point.x) < 0.000001 && abs(rect.minY + mapped.y * rect.height - point.y) < 0.000001, "rendered pixel and pointer differ")
+                    }
+                }
+                try expect(viewport.zoomed(to: 1, around: anchor, viewSize: view, remoteSize: aspect) == fit, "Fit did not reset pan")
+            }
+        }
+    }
+    try expect(zoomed.normalized(CGPoint(x: -1, y: 100), viewSize: view, remoteSize: remote) == nil, "offscreen touch accepted on zoomed image")
+    try expect(fit.imageRect(viewSize: .zero, remoteSize: remote) == nil, "zero-size geometry accepted")
+    try expect(fit.imageRect(viewSize: CGSize(width: CGFloat.infinity, height: 100), remoteSize: remote) == nil, "infinite geometry accepted")
+    try expect(VideoViewport(zoom: .nan, center: CGPoint(x: CGFloat.nan, y: CGFloat.infinity)).constrained(viewSize: view, remoteSize: remote) == fit, "nonfinite viewport not reset")
+    try expect(fit.zoomed(to: 99, around: anchor, viewSize: view, remoteSize: remote).zoom == 4, "zoom exceeds maximum")
+    try expect(zoomed.panned(by: CGPoint(x: CGFloat.nan, y: 0), viewSize: view, remoteSize: remote) == zoomed, "invalid pan changed viewport")
+}
+
+func testRustGuard() throws {
+    let guardrail = HostInputGuard()
+    let down = InputMessage(kind: "down", seq: 1, x: 0.5, y: 0.5, button: 0)
+    let up = InputMessage(kind: "up", seq: 2, x: 0.5, y: 0.5, button: 0)
+    try expect(!guardrail.validate(down), "authorizes input before session begins")
+    let generation = guardrail.begin()
+    try expect(generation > 0, "returns an invalid session generation")
+    try expect(!guardrail.validate(up), "accepts a sequence gap")
+    let duplicate = Data(#"{"v":1,"seq":1,"seq":1,"kind":"releaseAll"}"#.utf8)
+    try expect(!guardrail.validateJSON(duplicate), "accepts duplicate raw JSON fields")
+    let padded = Data(#"{"v":1,"seq":1,"kind":"releaseAll"}"#.utf8) + Data(repeating: 0x20, count: 4096)
+    try expect(!guardrail.validateJSON(padded), "accepts oversized raw JSON")
+    try expect(guardrail.validate(down), "rejects first valid input after malformed input")
+    try expect(!guardrail.validate(down), "accepts stale input")
+    try expect(guardrail.validate(up), "rejects ordered release")
+    let releaseAll = Data(#"{"v":1,"seq":3,"kind":"releaseAll"}"#.utf8)
+    try expect(guardrail.validateJSON(releaseAll), "rejects valid raw JSON")
+    guardrail.end()
+    try expect(!guardrail.validate(down), "authorizes input after session ends")
+    try expect(guardrail.begin() > generation, "session generation does not advance")
+    try expect(guardrail.validate(down), "new session retains old sequence")
+    guardrail.end()
+}
+
+func testChannelPayload() throws {
+    let messages: [ChannelMessage] = [
+        .video(Data([1])), .input(Data(repeating: 2, count: 4096)), .status(Data(repeating: 3, count: 65536)),
+        .ping(Data(repeating: 4, count: 128)), .pong(Data(repeating: 5, count: 128)), .ready, .disconnect,
+    ]
+    for (index, message) in messages.enumerated() {
+        try expect(message.payload.first == UInt8(index + 1), "wrong application message type")
+        try expect(ChannelMessage.parse(message.payload).payload == message.payload, "application payload round trip differs")
+        if index > 0 {
+            try rejects("accepts overlong application payload type \(index + 1)") {
+                _ = try ChannelMessage.parse(message.payload + Data([0]))
+            }
+        }
+    }
+    try rejects("accepts empty application payload") { _ = try ChannelMessage.parse(Data()) }
+    try rejects("accepts unknown application type") { _ = try ChannelMessage.parse(Data([255])) }
+}
+
+func testVideoFeedback() throws {
+    for value in [VideoFeedback.request, .accepted, .decoded(timestampUs: 42), .decoded(timestampUs: UInt64.max)] {
+        try expect(VideoFeedback.decode(value.encode()) == value, "feedback round trip differs")
+    }
+    for value in [Data(), Data(VideoFeedback.request.encode().dropLast()),
+                  VideoFeedback.request.encode() + Data([0]),
+                  Data([0x38, 0x52, 0x56, 0x46, 2, 1]),
+                  Data([0x38, 0x52, 0x56, 0x46, 1, 4]),
+                  VideoFeedback.decoded(timestampUs: 42).encode() + Data([0])] {
+        try rejects("accepts malformed or unsupported feedback") { _ = try VideoFeedback.decode(value) }
+    }
+    var credits = VideoCreditWindow()
+    try rejects("ACK without a sent frame accepted") { _ = try credits.acknowledge(timestampUs: 1, at: 0) }
+    try credits.sent(timestampUs: 1, at: 1_000_000)
+    try credits.sent(timestampUs: 2, at: 2_000_000)
+    try expect(credits.isFull && credits.count == 2, "feedback window exceeds two")
+    try rejects("third unacknowledged frame accepted") { try credits.sent(timestampUs: 3, at: 3_000_000) }
+    try rejects("out-of-order ACK accepted") { _ = try credits.acknowledge(timestampUs: 2, at: 3_000_000) }
+    try expect(credits.count == 2, "rejected ACK consumed a credit")
+    try expect(credits.oldestAgeMilliseconds(at: 12_000_000) == 11, "ACK age did not use the host clock")
+    try expect(credits.acknowledge(timestampUs: 1, at: 12_000_000) == 11, "ACK latency differs")
+    try rejects("duplicate ACK accepted") { _ = try credits.acknowledge(timestampUs: 1, at: 13_000_000) }
+    try credits.sent(timestampUs: 3, at: 14_000_000)
+    try expect(credits.contains(timestampUs: 3) && !credits.contains(timestampUs: 1), "credit identity differs")
+    _ = try credits.acknowledge(timestampUs: 2, at: 15_000_000)
+    _ = try credits.acknowledge(timestampUs: 3, at: 16_000_000)
+    try expect(credits.count == 0 && credits.oldestAgeMilliseconds(at: 17_000_000) == nil, "ACK window did not drain")
+    try rejects("old timestamp reused after drain") { try credits.sent(timestampUs: 3, at: 18_000_000) }
+    for requested in [-1, 0, 1, 2, 4, Int.max] {
+        try expect(VideoCreditWindow(maximumCount: requested).maximumCount == 2,
+                   "unrecognized credit limit changed the bound")
+    }
+    var experimental = VideoCreditWindow(maximumCount: 3)
+#if DEBUG
+    try expect(experimental.maximumCount == 3, "Debug credit comparison unavailable")
+#else
+    try expect(experimental.maximumCount == 2, "Release credit limit changed")
+#endif
+    for timestamp in 1...experimental.maximumCount {
+        try experimental.sent(timestampUs: UInt64(timestamp), at: UInt64(timestamp))
+    }
+    try expect(experimental.isFull, "configured window did not fill")
+    try rejects("configured credit bound exceeded") {
+        try experimental.sent(timestampUs: 4, at: 4)
+    }
+    try rejects("experimental window accepted out-of-order ACK") {
+        _ = try experimental.acknowledge(timestampUs: 2, at: 5)
+    }
+}
+
+func testLocalCursorControl() throws {
+    let validStates: [LocalCursorControl] = [
+        .request,
+        .accepted,
+        .state(x: 0, y: 1, kind: .arrow, visible: true),
+        .state(x: 0.375, y: 0.625, kind: .iBeam, visible: false),
+        .state(x: 1, y: 0, kind: .resizeNS, visible: true),
+    ]
+    for value in validStates {
+        let encoded = try value.encode()
+        try expect(LocalCursorControl.matches(encoded), "cursor control magic mismatch")
+        try expect(LocalCursorControl.decode(encoded) == value, "cursor control round trip differs")
+    }
+    for bad in [
+        LocalCursorControl.state(x: -0.01, y: 0.5, kind: .arrow, visible: true),
+        LocalCursorControl.state(x: 0.5, y: 1.01, kind: .arrow, visible: true),
+        LocalCursorControl.state(x: .nan, y: 0.5, kind: .arrow, visible: true),
+        LocalCursorControl.state(x: .infinity, y: 0.5, kind: .arrow, visible: true),
+    ] {
+        try rejects("encoded invalid cursor coordinates") { _ = try bad.encode() }
+    }
+    let stateBytes = try LocalCursorControl.state(x: 0.5, y: 0.5, kind: .arrow, visible: true).encode()
+    var badKind = [UInt8](stateBytes)
+    badKind[14] = 99
+    var badVisible = [UInt8](stateBytes)
+    badVisible[15] = 2
+    var badCoord = [UInt8](stateBytes)
+    let negOne = Float(-1).bitPattern
+    badCoord[6] = UInt8((negOne >> 24) & 0xff)
+    badCoord[7] = UInt8((negOne >> 16) & 0xff)
+    badCoord[8] = UInt8((negOne >> 8) & 0xff)
+    badCoord[9] = UInt8(negOne & 0xff)
+    for malformed in [
+        Data(),
+        Data([0x38, 0x52, 0x43, 0x55, 2, 1]),
+        Data([0x38, 0x52, 0x43, 0x55, 1, 9]),
+        Data([0x38, 0x52, 0x43, 0x55, 1, 1, 0]),
+        Data(stateBytes.dropLast()),
+        stateBytes + Data([0]),
+        Data(badKind),
+        Data(badVisible),
+        Data(badCoord),
+    ] {
+        try rejects("decoded malformed local cursor message") { _ = try LocalCursorControl.decode(malformed) }
+    }
+}
+
+func testScrollCoalescing() throws {
+    let first = InputMessage(kind: "scroll", seq: 1, x: 0.5, y: 0.5, dx: 3, dy: 600, modifiers: 0)
+    var next = InputMessage(kind: "scroll", seq: 2, x: 0.5, y: 0.5, dx: -2, dy: 400, modifiers: 0)
+    let merged = first.coalescedScroll(with: next)
+    try expect(merged?.dx == 1 && merged?.dy == 1000, "adjacent scroll lost its summed delta")
+    next.dy = 401
+    try expect(first.coalescedScroll(with: next) == nil, "scroll overflow must stay a separate event")
+    next.dy = -500
+    next.x = 0.6
+    try expect(first.coalescedScroll(with: next) == nil, "scroll crossed a target change")
+    next.x = first.x
+    next.modifiers = 1 << 17
+    try expect(first.coalescedScroll(with: next) == nil, "scroll crossed a modifier change")
+    next.modifiers = first.modifiers
+    next.kind = "keyUp"
+    try expect(first.coalescedScroll(with: next) == nil, "scroll swallowed a key transition")
+    next.kind = "scroll"
+    next.dy = .nan
+    try expect(first.coalescedScroll(with: next) == nil, "scroll accepted nonfinite deltas")
+}
+
+func testLoopback(advertisesRoutes: Bool) throws {
+    let parameters = SecureChannel.tcpParameters()
+    try expect((parameters.defaultProtocolStack.transportProtocol as? NWProtocolTCP.Options)?.noDelay == true,
+               "interactive TCP did not disable Nagle buffering")
+    parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+    let listener = try NWListener(using: parameters)
+    let listenerQueue = DispatchQueue(label: "com.eightremote.test-listener")
+    let bound = DispatchSemaphore(value: 0)
+    let hostReady = DispatchSemaphore(value: 0)
+    let viewerReady = DispatchSemaphore(value: 0)
+    let inputReceived = DispatchSemaphore(value: 0)
+    let pongReceived = DispatchSemaphore(value: 0)
+    let hostClosed = DispatchSemaphore(value: 0)
+    let viewerClosedLocally = DispatchSemaphore(value: 0)
+    let offerReceived = DispatchSemaphore(value: 0)
+    let input = Data(#"{"v":1,"seq":1,"kind":"releaseAll"}"#.utf8)
+    let ping = try LocalRouteControl.request.encode()
+    let routes = [LocalRouteCandidate(address: "192.168.0.2", port: 49_152)]
+    let offer = try LocalRouteControl.offer(routes).encode()
+    var host: SecureChannel?
+    var listening = false
+    listener.stateUpdateHandler = { state in
+        switch state {
+        case .ready:
+            listening = true
+            bound.signal()
+        case .failed, .cancelled:
+            listening = false
+            bound.signal()
+        default:
+            break
+        }
+    }
+    listener.newConnectionHandler = { connection in
+        let channel = SecureChannel(connection: connection, role: .host, secret: secret)
+        channel.onReady = { hostReady.signal() }
+        channel.onMessage = { message in
+            if case .input(let bytes) = message, bytes == input {
+                inputReceived.signal()
+            }
+        }
+        if advertisesRoutes {
+            channel.onPing = { [weak channel] bytes in
+                if (try? LocalRouteControl.decode(bytes)) == .request {
+                    channel?.send(.status(offer))
+                }
+            }
+        }
+        channel.onCloseClassified = { kind, _ in
+            if kind == .peerStopped { hostClosed.signal() }
+        }
+        host = channel
+        channel.start()
+    }
+    listener.start(queue: listenerQueue)
+    defer {
+        listener.cancel()
+        listenerQueue.sync { host?.close() }
+    }
+
+    let deadline = DispatchTime.now() + 5
+    func awaitSignal(_ signal: DispatchSemaphore, _ failure: String) throws {
+        try expect(signal.wait(timeout: deadline) == .success, failure)
+    }
+    try awaitSignal(bound, "loopback listener did not start")
+    guard let port = listenerQueue.sync(execute: { listening ? listener.port : nil }) else {
+        throw TestFailure.expectation("loopback listener could not bind")
+    }
+    let viewer = SecureChannel(connection: NWConnection(host: "127.0.0.1", port: port, using: SecureChannel.tcpParameters()),
+                               role: .viewer, secret: secret)
+    viewer.onReady = { viewerReady.signal() }
+    viewer.onMessage = { message in
+        if case .pong(let bytes) = message, bytes == ping {
+            pongReceived.signal()
+        }
+        if case .status(let bytes) = message,
+           !advertisesRoutes || (try? LocalRouteControl.decode(bytes)) == .offer(routes) {
+            offerReceived.signal()
+        }
+    }
+    viewer.onCloseClassified = { kind, _ in
+        if kind == .local { viewerClosedLocally.signal() }
+    }
+    viewer.start()
+    defer { viewer.close() }
+
+    try awaitSignal(viewerReady, "viewer never authenticated")
+    try awaitSignal(hostReady, "host never received encrypted ready")
+    // An older host ignores optional feedback offers and continues its session.
+    viewer.send(.status(VideoFeedback.request.encode()))
+    viewer.send(.input(input))
+    try awaitSignal(inputReceived, "host never received authenticated input")
+    viewer.send(.ping(ping))
+    try awaitSignal(pongReceived, "viewer never received matching pong")
+    if advertisesRoutes {
+        try awaitSignal(offerReceived, "viewer never received authenticated route offer")
+        viewer.send(.disconnect)
+        try awaitSignal(hostClosed, "host never classified peer disconnect")
+    } else {
+        try expect(offerReceived.wait(timeout: .now() + .milliseconds(100)) == .timedOut,
+                   "legacy behavior sent a route status")
+        try expect(viewerClosedLocally.wait(timeout: .now()) == .timedOut, "viewer closed before local action")
+        viewer.close()
+        try awaitSignal(viewerClosedLocally, "viewer never classified local close")
+    }
+}
+
+func awaitNetwork(_ signal: DispatchSemaphore, _ failure: String) throws {
+    try expect(signal.wait(timeout: .now() + 5) == .success, failure)
+}
+
+func testHeartbeatRTT() throws {
+    let relay = try RelayFixture()
+    defer { withExtendedLifetime(relay) {} }
+    let host = relay.channel(role: .host, secret: secret)
+    let viewer = relay.channel(role: .viewer, secret: secret)
+    defer { host.close(); viewer.close() }
+
+    let registered = DispatchSemaphore(value: 0)
+    let viewerReady = DispatchSemaphore(value: 0)
+    let rttReceived = DispatchSemaphore(value: 0)
+    let lock = NSLock()
+    var measuredRTT: Double?
+    viewer.onRTT = { rtt in
+        lock.withLock { measuredRTT = rtt }
+        rttReceived.signal()
+    }
+    host.onRelayReady = { registered.signal() }
+    viewer.onReady = { viewerReady.signal() }
+    host.start()
+    try awaitNetwork(registered, "heartbeat host did not register")
+    viewer.start()
+    try awaitNetwork(viewerReady, "heartbeat viewer never authenticated")
+    try awaitNetwork(rttReceived, "viewer never received heartbeat RTT")
+    let rtt = lock.withLock { measuredRTT }
+    try expect(rtt.map { $0 >= 0 && $0 < 5000 } == true, "measured RTT out of bounds")
+}
+
+func testRelayLoopback() throws {
+    let relay = try RelayFixture()
+    defer { withExtendedLifetime(relay) {} }
+    let host = relay.channel(role: .host, secret: secret)
+    let viewer = relay.channel(role: .viewer, secret: secret)
+    defer { host.close(); viewer.close() }
+    let registered = DispatchSemaphore(value: 0)
+    let hostReady = DispatchSemaphore(value: 0)
+    let viewerReady = DispatchSemaphore(value: 0)
+    let inputReceived = DispatchSemaphore(value: 0)
+    let videoReceived = DispatchSemaphore(value: 0)
+    let hostClosed = DispatchSemaphore(value: 0)
+    let viewerClosed = DispatchSemaphore(value: 0)
+    let input = Data(#"{"v":1,"seq":1,"kind":"releaseAll"}"#.utf8)
+    // A framing fixture larger than the relay's copy buffer; this is not decodable video.
+    let video = Data(repeating: 0x5a, count: 512 * 1024)
+    host.onRelayReady = { registered.signal() }
+    host.onReady = { hostReady.signal() }
+    host.onMessage = { message in
+        if case .input(let data) = message, data == input { inputReceived.signal() }
+    }
+    viewer.onReady = { viewerReady.signal() }
+    viewer.onMessage = { message in
+        if case .video(let data) = message, data == video { videoReceived.signal() }
+    }
+    host.onClose = { reason in
+        if reason == "Peer disconnected." { hostClosed.signal() }
+    }
+    viewer.onClose = { _ in viewerClosed.signal() }
+    host.start()
+    try awaitNetwork(registered, "relay never acknowledged host registration")
+    try expect(hostReady.wait(timeout: .now()) == .timedOut, "relay WAIT authorized a host without a viewer")
+    viewer.start()
+    try awaitNetwork(hostReady, "relay host never received encrypted ready")
+    try awaitNetwork(viewerReady, "relay viewer never authenticated")
+    host.send(.video(video))
+    viewer.send(.input(input))
+    try awaitNetwork(videoReceived, "relayed video payload differs or did not arrive")
+    try awaitNetwork(inputReceived, "relayed input differs or did not arrive")
+    viewer.send(.disconnect)
+    try awaitNetwork(hostClosed, "relay host did not receive disconnect")
+    try awaitNetwork(viewerClosed, "relay did not propagate host EOF")
+}
+
+func testAsyncVideoBackpressure() throws {
+    // Hold the video consumer open: input must still cross the encrypted relay,
+    // while a second dependent video packet must not reach the consumer yet.
+    for (prefetch, closeWhilePending) in [(false, false), (false, true), (true, false), (true, true)] {
+        let relay = try RelayFixture()
+        let host = relay.channel(role: .host, secret: secret)
+        let viewer = relay.channel(role: .viewer, secret: secret)
+        #if DEBUG
+        viewer.debugVideoPrefetch = prefetch
+        #endif
+        defer { host.close(); viewer.close(); withExtendedLifetime(relay) {} }
+        let registered = DispatchSemaphore(value: 0)
+        let hostReady = DispatchSemaphore(value: 0)
+        let viewerReady = DispatchSemaphore(value: 0)
+        let delivered = DispatchSemaphore(value: 0)
+        let inputReceived = DispatchSemaphore(value: 0)
+        let viewerClosed = DispatchSemaphore(value: 0)
+        let pingDelivered = DispatchSemaphore(value: 0)
+        viewer.onPing = { _ in pingDelivered.signal() }
+        let lock = NSLock()
+        var deliveries: [(Data, (Bool) -> Void)] = []
+        let input = Data(#"{"v":1,"seq":1,"kind":"scroll","dx":0,"dy":12}"#.utf8)
+        host.onRelayReady = { registered.signal() }
+        host.onReady = { hostReady.signal() }
+        host.onMessage = { message in
+            if case .input(let data) = message, data == input { inputReceived.signal() }
+        }
+        viewer.onReady = { viewerReady.signal() }
+        viewer.onClose = { _ in viewerClosed.signal() }
+        viewer.onVideo = { data, completion in
+            lock.lock(); deliveries.append((data, completion)); lock.unlock()
+            delivered.signal()
+        }
+        func delivery(_ index: Int) -> (Data, (Bool) -> Void) {
+            lock.lock(); defer { lock.unlock() }
+            return deliveries[index]
+        }
+        host.start()
+        try awaitNetwork(registered, "async video host did not register")
+        viewer.start()
+        try awaitNetwork(hostReady, "async video host not ready")
+        try awaitNetwork(viewerReady, "async video viewer not ready")
+        for byte: UInt8 in [1, 2] { host.send(.video(Data([byte]))) }
+        host.send(.ping(Data([9])))
+        for byte: UInt8 in [3, 4] { host.send(.video(Data([byte]))) }
+        try awaitNetwork(delivered, "first video not delivered")
+        try expect(delivery(0).0 == Data([1]), "first video reordered")
+        try expect(delivered.wait(timeout: .now() + 0.1) == .timedOut, "video consumer backlog exceeded one")
+        viewer.send(.input(input))
+        try awaitNetwork(inputReceived, "blocked video consumer also blocked reverse input")
+        delivery(0).1(true)
+        try awaitNetwork(delivered, "second video not resumed")
+        try expect(delivery(1).0 == Data([2]), "second video reordered")
+        // Reusing an older completion must neither close nor advance a new read.
+        delivery(0).1(false)
+        delivery(0).1(true)
+        try expect(delivered.wait(timeout: .now() + 0.1) == .timedOut, "stale completion advanced another video")
+        try expect(pingDelivered.wait(timeout: .now() + 0.1) == .timedOut, "lookahead delivered control before preceding video completion")
+        delivery(1).1(true)
+        try awaitNetwork(pingDelivered, "ordered control did not resume after video")
+        try awaitNetwork(delivered, "third video not resumed")
+        try expect(delivery(2).0 == Data([3]), "third video reordered")
+        if closeWhilePending { viewer.close() } else { delivery(2).1(false) }
+        try awaitNetwork(viewerClosed, "pending video failed to close")
+        delivery(2).1(true)
+        try expect(delivered.wait(timeout: .now() + 0.1) == .timedOut, "completion after close resumed video")
+    }
+}
+
+func testAuthenticatedInputReceiveBackpressure() throws {
+    // Real authenticated framing through the existing local relay fixture. Only
+    // the first input pauses; the remaining inputs and ping must stay unread.
+    for ending in ["resume", "close", "timeout"] {
+        let relay = try RelayFixture()
+        let host = relay.channel(role: .host, secret: secret)
+        let viewer = relay.channel(role: .viewer, secret: secret)
+        defer { host.close(); viewer.close(); withExtendedLifetime(relay) {} }
+        let registered = DispatchSemaphore(value: 0)
+        let hostReady = DispatchSemaphore(value: 0)
+        let viewerReady = DispatchSemaphore(value: 0)
+        let delivered = DispatchSemaphore(value: 0)
+        let pongReceived = DispatchSemaphore(value: 0)
+        let hostClosed = DispatchSemaphore(value: 0)
+        let lock = NSLock()
+        var inputs: [Data] = []
+        var resume: ((Bool) -> Void)?
+        var closeReason: String?
+        var fallbackInput = false
+        let expected = (1...3).map { sequence in
+            Data("{\"v\":1,\"seq\":\(sequence),\"kind\":\"releaseAll\"}".utf8)
+        }
+        let ping = Data([0x12, 0x34])
+        host.onRelayReady = { registered.signal() }
+        host.onReady = { hostReady.signal() }
+        viewer.onReady = { viewerReady.signal() }
+        host.onHostInput = { data, completion in
+            lock.lock()
+            inputs.append(data)
+            let pause = inputs.count == 1
+            if pause { resume = completion }
+            lock.unlock()
+            delivered.signal()
+            return pause
+        }
+        host.onMessage = { message in
+            if case .input = message { lock.lock(); fallbackInput = true; lock.unlock() }
+        }
+        host.onClose = { reason in
+            lock.lock(); closeReason = reason; lock.unlock()
+            hostClosed.signal()
+        }
+        viewer.onMessage = { message in
+            if case .pong(let bytes) = message, bytes == ping { pongReceived.signal() }
+        }
+        host.start()
+        try awaitNetwork(registered, "input-pause host did not register")
+        viewer.start()
+        try awaitNetwork(hostReady, "input-pause host not authenticated")
+        try awaitNetwork(viewerReady, "input-pause viewer not authenticated")
+        for input in expected { viewer.send(.input(input)) }
+        viewer.send(.ping(ping))
+        try awaitNetwork(delivered, "first authenticated input did not arrive")
+        lock.lock(); let completion = resume; let first = inputs; lock.unlock()
+        try expect(first == [expected[0]], "paused input reordered or drained further frames")
+        guard let completion else { throw TestFailure.expectation("missing input resume callback") }
+        // Stay well inside the 250ms pause cap; deterministic deadline edge
+        // behavior belongs to SecureInputReceivePause's isolated unit tests.
+        try expect(pongReceived.wait(timeout: .now() + .milliseconds(20)) == .timedOut,
+                   "ping bypassed the paused authenticated input read")
+        if ending == "resume" {
+            completion(true)
+            // Repeated callbacks must not start an extra reader or close the channel.
+            completion(false)
+            completion(true)
+            try awaitNetwork(delivered, "second input did not resume")
+            try awaitNetwork(delivered, "third input did not resume")
+            try awaitNetwork(pongReceived, "queued ping did not receive pong after input resumed")
+            lock.lock(); let received = inputs; let fallback = fallbackInput; lock.unlock()
+            try expect(received == expected && !fallback, "resumed authenticated input lost FIFO or duplicated delivery")
+            try expect(hostClosed.wait(timeout: .now()) == .timedOut,
+                       "duplicate input completion closed an active channel")
+        } else {
+            if ending == "close" { host.close() }
+            try awaitNetwork(hostClosed, "pending input did not close or time out")
+            lock.lock(); let reason = closeReason; lock.unlock()
+            try expect(reason == (ending == "timeout" ? "Input delivery timed out." : "Disconnected."),
+                       "pending input closed for an unexpected reason")
+            completion(true)
+            completion(false)
+            try expect(delivered.wait(timeout: .now() + .milliseconds(30)) == .timedOut,
+                       "stale input completion after close restarted receive")
+            lock.lock(); let received = inputs; let fallback = fallbackInput; lock.unlock()
+            try expect(received == [expected[0]] && !fallback, "closed input pause delivered queued input")
+            try expect(pongReceived.wait(timeout: .now()) == .timedOut,
+                       "closed input pause answered queued ping")
+        }
+    }
+}
+
+func testNegotiatedVideoCredits() throws {
+    let relay = try RelayFixture()
+    let host = relay.channel(role: .host, secret: secret)
+    let viewer = relay.channel(role: .viewer, secret: secret)
+    defer { host.close(); viewer.close(); withExtendedLifetime(relay) {} }
+    let registered = DispatchSemaphore(value: 0)
+    let delivered = DispatchSemaphore(value: 0)
+    let hostClosed = DispatchSemaphore(value: 0)
+    let inputReceived = DispatchSemaphore(value: 0)
+    let stateQueue = DispatchQueue(label: "8Remote.test.video-credits")
+    let lock = NSLock()
+    var deliveries: [(UInt64, (Bool) -> Void)] = []
+    var invalidOrder = false
+    var legacyDone = false
+    var requested = false
+    var accepted = false
+    var viewerAccepted = false
+    var credits = VideoCreditWindow()
+    var nextTimestamp: UInt64 = 1
+    var maximumOutstanding = 0
+    let input = Data(#"{"v":1,"seq":1,"kind":"releaseAll"}"#.utf8)
+
+    func pump() {
+        while accepted && !credits.isFull && nextTimestamp <= 4 {
+            let timestamp = nextTimestamp
+            do { try credits.sent(timestampUs: timestamp, at: DispatchTime.now().uptimeNanoseconds) }
+            catch { host.close(); return }
+            maximumOutstanding = max(maximumOutstanding, credits.count)
+            nextTimestamp += 1
+            var payload = Data(); payload.appendBE(timestamp)
+            host.send(.video(payload))
+        }
+    }
+    func negotiate() {
+        guard legacyDone, requested, !accepted else { return }
+        accepted = true
+        host.send(.status(VideoFeedback.accepted.encode())) { success in
+            if success { stateQueue.async { pump() } }
+            else { host.close() }
+        }
+    }
+    host.onRelayReady = { registered.signal() }
+    host.onReady = {
+        // A pre-negotiation startup frame must appear before accepted and must
+        // never consume the new protocol's credits.
+        host.send(.video(Data([0]))) { success in
+            stateQueue.async { legacyDone = success; negotiate() }
+        }
+    }
+    host.onMessage = { message in
+        if case .input(let data) = message, data == input { inputReceived.signal(); return }
+        guard case .status(let data) = message else { return }
+        stateQueue.sync {
+            do {
+                switch try VideoFeedback.decode(data) {
+                case .request:
+                    guard !requested else { throw TestFailure.expectation("duplicate request") }
+                    requested = true; negotiate()
+                case .decoded(let timestamp):
+                    guard accepted else { throw TestFailure.expectation("early ACK") }
+                    _ = try credits.acknowledge(timestampUs: timestamp, at: DispatchTime.now().uptimeNanoseconds)
+                    pump()
+                case .accepted: throw TestFailure.expectation("wrong feedback direction")
+                }
+            } catch { host.close() }
+        }
+    }
+    host.onClose = { _ in hostClosed.signal() }
+    viewer.onReady = { viewer.send(.status(VideoFeedback.request.encode())) }
+    viewer.onMessage = { message in
+        guard case .status(let data) = message else { return }
+        if (try? VideoFeedback.decode(data)) == .accepted && !viewerAccepted { viewerAccepted = true }
+        else { lock.lock(); invalidOrder = true; lock.unlock() }
+    }
+    viewer.onVideo = { data, completion in
+        if data == Data([0]) {
+            if viewerAccepted { lock.lock(); invalidOrder = true; lock.unlock() }
+            completion(true)
+            return
+        }
+        var reader = ByteReader(data: data)
+        let timestamp: UInt64 = (try? reader.integer()) ?? 0
+        lock.lock()
+        if !viewerAccepted { invalidOrder = true }
+        deliveries.append((timestamp, completion))
+        lock.unlock()
+        delivered.signal()
+    }
+    func delivery(_ index: Int) -> (UInt64, (Bool) -> Void) {
+        lock.lock(); defer { lock.unlock() }
+        return deliveries[index]
+    }
+    host.start()
+    try awaitNetwork(registered, "credit host did not register")
+    viewer.start()
+    try awaitNetwork(delivered, "negotiated first frame not delivered")
+    try expect(delivery(0).0 == 1, "first credited frame reordered")
+    try expect(stateQueue.sync { credits.count == 2 && nextTimestamp == 3 }, "producer ignored the two-frame credit limit")
+    viewer.send(.input(input))
+    try awaitNetwork(inputReceived, "reverse input blocked while credits exhausted")
+    for index in 0..<2 {
+        let current = delivery(index)
+        viewer.send(.status(VideoFeedback.decoded(timestampUs: current.0).encode()))
+        current.1(true)
+        try awaitNetwork(delivered, "ACK failed to resume bounded delivery")
+        try expect(delivery(index + 1).0 == UInt64(index + 2), "credited frames reordered")
+    }
+    viewer.send(.status(VideoFeedback.decoded(timestampUs: 999).encode()))
+    try awaitNetwork(hostClosed, "out-of-window ACK did not close the session")
+    lock.lock(); let badOrder = invalidOrder; lock.unlock()
+    try expect(!badOrder, "negotiation crossed the legacy/new video boundary")
+    try expect(stateQueue.sync { maximumOutstanding == 2 }, "credit high-water mark differs")
+    delivery(2).1(true)
+}
+
+func testRelayWrongTicket() throws {
+    let relay = try RelayFixture()
+    defer { withExtendedLifetime(relay) {} }
+    let host = relay.channel(role: .host, secret: secret)
+    let wrong = relay.channel(role: .viewer, secret: secret, ticket: wrongSecret.base64URL)
+    let viewer = relay.channel(role: .viewer, secret: secret)
+    defer { host.close(); wrong.close(); viewer.close() }
+    let registered = DispatchSemaphore(value: 0)
+    let rejected = DispatchSemaphore(value: 0)
+    let unauthorized = DispatchSemaphore(value: 0)
+    let hostReady = DispatchSemaphore(value: 0)
+    let viewerReady = DispatchSemaphore(value: 0)
+    host.onRelayReady = { registered.signal() }
+    host.onReady = { hostReady.signal() }
+    wrong.onReady = { unauthorized.signal() }
+    wrong.onClose = { reason in
+        if reason == "Relay rejected the session or the host is unavailable." { rejected.signal() }
+    }
+    viewer.onReady = { viewerReady.signal() }
+    host.start()
+    try awaitNetwork(registered, "relay host registration failed")
+    wrong.start()
+    try awaitNetwork(rejected, "relay accepted a wrong routing ticket")
+    try expect(unauthorized.wait(timeout: .now()) == .timedOut, "wrong ticket authorized a viewer")
+    try expect(hostReady.wait(timeout: .now()) == .timedOut, "wrong ticket consumed host registration")
+    viewer.start()
+    try awaitNetwork(viewerReady, "wrong ticket prevented the legitimate viewer from joining")
+    try awaitNetwork(hostReady, "legitimate viewer did not authorize host")
+}
+
+func testRelayWrongSecret() throws {
+    let relay = try RelayFixture()
+    defer { withExtendedLifetime(relay) {} }
+    let host = relay.channel(role: .host, secret: secret)
+    let viewer = relay.channel(role: .viewer, secret: wrongSecret)
+    defer { host.close(); viewer.close() }
+    let registered = DispatchSemaphore(value: 0)
+    let unauthorized = DispatchSemaphore(value: 0)
+    let hostClosed = DispatchSemaphore(value: 0)
+    let viewerClosed = DispatchSemaphore(value: 0)
+    host.onRelayReady = { registered.signal() }
+    host.onReady = { unauthorized.signal() }
+    viewer.onReady = { unauthorized.signal() }
+    host.onCloseClassified = { kind, reason in
+        if kind == .protocolViolation && reason == "Authentication failed." { hostClosed.signal() }
+    }
+    viewer.onClose = { _ in viewerClosed.signal() }
+    host.start()
+    try awaitNetwork(registered, "relay host registration failed")
+    viewer.start()
+    try awaitNetwork(hostClosed, "relay ticket bypassed media authentication")
+    try awaitNetwork(viewerClosed, "failed authentication did not close the viewer")
+    try expect(unauthorized.wait(timeout: .now()) == .timedOut, "wrong media key authorized a session")
+}
+
+func testTCPParameters() throws {
+    #if DEBUG
+    let environment = ProcessInfo.processInfo.environment
+    let expectedInteractiveVideo = environment["EIGHTREMOTE_INTERACTIVE_VIDEO"] == "1"
+    let expectedAckStretchingDisabled = environment["EIGHTREMOTE_TCP_MORE_ACKS"] != "0"
+    #else
+    let expectedInteractiveVideo = false
+    let expectedAckStretchingDisabled = true
+    #endif
+    let parameters = SecureChannel.tcpParameters()
+    try expect(SecureChannel.interactiveVideoRequested == expectedInteractiveVideo, "incorrect interactive video opt-in")
+    #if DEBUG
+    let expectedServiceClass = QuicReplayTransport.trialServiceClass(environment: environment)
+        ?? (expectedInteractiveVideo ? .interactiveVideo : .bestEffort)
+    for (name, expected) in [("bestEffort", NWParameters.ServiceClass.bestEffort),
+                              ("responsiveData", .responsiveData), ("interactiveVideo", .interactiveVideo)] {
+        try expect(QuicReplayTransport.trialServiceClass(environment: ["EIGHTREMOTE_TRIAL_SERVICE_CLASS": name]) == expected,
+                   "incorrect explicit trial service class")
+    }
+    try expect(QuicReplayTransport.trialServiceClass(environment: ["EIGHTREMOTE_TRIAL_SERVICE_CLASS": "responsiveAV"]) == nil,
+               "unsupported trial service class accepted")
+    #else
+    let expectedServiceClass: NWParameters.ServiceClass = .bestEffort
+    #endif
+    try expect(parameters.serviceClass == expectedServiceClass, "incorrect TCP service class")
+    guard let tcp = parameters.defaultProtocolStack.transportProtocol as? NWProtocolTCP.Options else {
+        throw TestFailure.expectation("TCP transport options missing")
+    }
+    try expect(tcp.noDelay, "TCP noDelay disabled")
+    try expect(tcp.disableAckStretching == expectedAckStretchingDisabled, "incorrect ACK stretching setting")
+}
+
+func testLiveQuicServiceClass() throws {
+    #if DEBUG
+    let live = ["EIGHTREMOTE_TEST_QUIC": "1", "EIGHTREMOTE_TEST_QUIC_LIVE": "1"]
+    try expect(try QuicReplayTransport.liveServiceClass(environment: live) == .responsiveData,
+               "live QUIC did not default to responsive data")
+    for (name, expected) in [("bestEffort", NWParameters.ServiceClass.bestEffort),
+                              ("responsiveData", .responsiveData), ("interactiveVideo", .interactiveVideo)] {
+        var environment = live
+        environment["EIGHTREMOTE_TRIAL_SERVICE_CLASS"] = name
+        try expect(try QuicReplayTransport.liveServiceClass(environment: environment) == expected,
+                   "live QUIC explicit service class was not retained")
+    }
+    var invalid = live
+    invalid["EIGHTREMOTE_TRIAL_SERVICE_CLASS"] = "responsiveAV"
+    try rejects("live QUIC accepts unsupported service class") {
+        _ = try QuicReplayTransport.liveServiceClass(environment: invalid)
+    }
+    for environment in [[:], ["EIGHTREMOTE_TEST_QUIC": "1"],
+                         ["EIGHTREMOTE_TEST_QUIC_LIVE": "1"],
+                         ["EIGHTREMOTE_TEST_QUIC": "1", "EIGHTREMOTE_TEST_QUIC_LIVE": "0"]] {
+        try expect(try QuicReplayTransport.liveServiceClass(environment: environment) == nil,
+                   "unrelated transport inherited live QUIC default")
+        var overridden = environment
+        overridden["EIGHTREMOTE_TRIAL_SERVICE_CLASS"] = "bestEffort"
+        try rejects("non-live QUIC accepts live service-class override") {
+            _ = try QuicReplayTransport.liveServiceClass(environment: overridden)
+        }
+    }
+    #endif
+}
+
+var tests: [(String, () throws -> Void)] = [
+    ("Handshake authentication", testHandshake),
+    ("AEAD direction and sequence", testCipher),
+    ("Pairing invites", testInvites),
+    ("Saved host credentials and archive bounds", testSavedHosts),
+    ("Local route capabilities and cached hints", testLocalRoutes),
+    ("Video wire format", testVideo),
+    ("Input validation", testInput),
+    ("Aspect-fit pointer mapping", testPointer),
+    ("Zoomed viewport and pointer mapping", testViewport),
+    ("Rust input guard FFI", testRustGuard),
+    ("Application payload bounds", testChannelPayload),
+    ("TCP service class respects Debug opt-in", testTCPParameters),
+    ("Live QUIC service class remains scoped", testLiveQuicServiceClass),
+    ("Scroll batching preserves deltas and transitions", testScrollCoalescing),
+    ("Video feedback parsing and bounded credits", testVideoFeedback),
+    ("Local cursor control encoding and bounds", testLocalCursorControl),
+]
+
+guard CommandLine.arguments.dropFirst().allSatisfy({ $0 == "--network" }) else {
+    fputs("Usage: test-shared [--network]\n", stderr)
+    exit(2)
+}
+if CommandLine.arguments.contains("--network") {
+    tests.append(("SecureChannel legacy capability ping compatibility", { try testLoopback(advertisesRoutes: false) }))
+    tests.append(("SecureChannel authenticated local-route offer", { try testLoopback(advertisesRoutes: true) }))
+    tests.append(("SecureChannel through Rust relay", testRelayLoopback))
+    tests.append(("Bounded async video preserves responsive input", testAsyncVideoBackpressure))
+    tests.append(("Authenticated host input pauses and resumes FIFO receive", testAuthenticatedInputReceiveBackpressure))
+    tests.append(("Negotiated decoded-frame credits through relay", testNegotiatedVideoCredits))
+    tests.append(("Relay rejects wrong routing ticket", testRelayWrongTicket))
+    tests.append(("Relay cannot bypass media authentication", testRelayWrongSecret))
+    tests.append(("SecureChannel live heartbeat RTT callback", testHeartbeatRTT))
+} else {
+    print("SKIP TCP and Rust relay integration (opt in with --network)")
+}
+
+var passed = 0
+for (name, test) in tests {
+    do {
+        try test()
+        passed += 1
+        print("PASS \(name)")
+    } catch TestFailure.expectation(let message) {
+        print("FAIL \(name): \(message)")
+    } catch {
+        print("FAIL \(name): unexpected error type \(type(of: error))")
+    }
+}
+print("\(passed)/\(tests.count) passed")
+exit(passed == tests.count ? 0 : 1)

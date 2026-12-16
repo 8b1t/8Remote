@@ -1,0 +1,21 @@
+name: Ask for help
+description: Get help with setup or using 8Remote.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This report will be public. Keep invites, QR codes, network addresses, private screenshots, credentials and signing material out of the report. Use a [private security report](https://github.com/8b1t/8Remote/security/advisories/new) for vulnerabilities.
+  - type: input
+    id: device
+    attributes:
+      label: Device type, OS and app version
+      placeholder: Mac and iPad, OS versions and 8Remote version
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: What would you like help with?
+      description: Describe the step that is unclear or did not work.
+    validations:
+      required: true

@@ -1,0 +1,97 @@
+name: EightRemote
+options:
+  bundleIdPrefix: com.eightremote
+  deploymentTarget:
+    macOS: '15.0'
+    iOS: '17.0'
+settings:
+  base:
+    SWIFT_VERSION: '5.0'
+    MARKETING_VERSION: '0.1.0'
+    CURRENT_PROJECT_VERSION: 1
+    CODE_SIGN_STYLE: Automatic
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
+    GENERATE_INFOPLIST_FILE: YES
+    ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+    ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+    INFOPLIST_KEY_NSHumanReadableCopyright: 'Copyright 2026 8Remote'
+    INFOPLIST_KEY_NSLocalNetworkUsageDescription: '8Remote connects your paired devices to share your Mac screen and remote input.'
+targets:
+  EightRemoteHost:
+    type: application
+    platform: macOS
+    sources:
+      - apple/Shared
+      - apple/UI
+      - apple/MacHost
+      - path: apple/Viewer
+        excludes: [MobileHost.swift]
+    settings:
+      configs:
+        Release:
+          ENABLE_HARDENED_RUNTIME: YES
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.eightremote.host
+        PRODUCT_NAME: EightRemoteHost
+        INFOPLIST_KEY_CFBundleDisplayName: 8Remote
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) EIGHTREMOTE_UNIFIED_MAC"
+        INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.productivity
+        ENABLE_APP_SANDBOX: NO
+        ARCHS: arm64
+        LIBRARY_SEARCH_PATHS: ['$(inherited)', '$(SRCROOT)/target/release']
+        OTHER_LDFLAGS: ['$(inherited)', '-leightremote_core']
+    dependencies:
+      - sdk: Security.framework
+      - sdk: SystemConfiguration.framework
+  EightRemoteViewerMac:
+    type: application
+    platform: macOS
+    sources:
+      - path: apple/Shared
+        excludes: [RustCore.swift]
+      - apple/UI
+      - apple/Viewer
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.eightremote.viewer.mac
+        PRODUCT_NAME: EightRemoteViewerMac
+        INFOPLIST_KEY_CFBundleDisplayName: 8Remote Viewer
+        INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.productivity
+        ENABLE_APP_SANDBOX: NO
+        ARCHS: arm64
+  EightRemoteViewer:
+    type: application
+    platform: iOS
+    sources:
+      - path: apple/Shared
+        excludes: [RustCore.swift]
+      - apple/UI
+      - apple/Viewer
+      - apple/MacHost/HostVideoEncoder.swift
+    settings:
+      configs:
+        Release:
+          EXCLUDED_SOURCE_FILE_NAMES: "MobileHost.swift HostVideoEncoder.swift"
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.eightremote.viewer
+        PRODUCT_NAME: EightRemoteViewer
+        INFOPLIST_KEY_CFBundleDisplayName: 8Remote
+        TARGETED_DEVICE_FAMILY: '1,2'
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UIRequiresFullScreen: NO
+        INFOPLIST_FILE: apple/iOSViewer-Info.plist
+        INFOPLIST_KEY_UISupportedInterfaceOrientations: 'UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight'
+schemes:
+  EightRemoteHost:
+    build:
+      targets:
+        EightRemoteHost: all
+  EightRemoteViewerMac:
+    build:
+      targets:
+        EightRemoteViewerMac: all
+  EightRemoteViewer:
+    build:
+      targets:
+        EightRemoteViewer: all

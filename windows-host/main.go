@@ -1,0 +1,388 @@
+package main
+
+import (
+	"encoding/base64"
+	"flag"
+	"fmt"
+	"net"
+	"os"
+	"os/signal"
+	"runtime/debug"
+	"strings"
+	"sync"
+	"syscall"
+)
+
+type HostConfig struct {
+	HostAddress        string
+	Port               int
+	MaxWidth           int
+	MaxHeight          int
+	FPS                int
+	Bitrate            int
+	Profile            string
+	AllowInput         bool
+	RelayAddress       string
+	NoQR               bool
+	NoPause            bool
+	TestSecretB64URL   string
+	TestAnnexBPath     string
+	TestWidth          int
+	TestHeight         int
+	TestReadyMarker    bool
+	HookStreamControls func(onFeedbackReq func(), onDecodedACK func(uint64))
+}
+
+func presetDimensionsAndBitrate(quality string, fps int) (int, int, int, error) {
+	var w, h, baseMbps int
+	switch strings.ToLower(quality) {
+	case "720p":
+		w, h, baseMbps = 1280, 720, 4
+	case "1080p", "balanced":
+		w, h, baseMbps = 1920, 1080, 8
+	case "1440p", "sharper":
+		w, h, baseMbps = 2560, 1440, 12
+	case "ipad":
+		w, h, baseMbps = 2360, 1534, 16
+	case "native", "4k":
+		w, h, baseMbps = 3840, 2160, 24
+	default:
+		return 0, 0, 0, fmt.Errorf("unknown quality %q (use 720p, 1080p, 1440p, ipad, native)", quality)
+	}
+	if fps <= 60 {
+		return w, h, baseMbps * 3 / 2 * 1_000_000, nil
+	}
+	return w, h, baseMbps * 2 * 1_000_000, nil
+}
+
+func detectLocalIPv4Candidates() (lan []string, tailscale []string) {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return nil, nil
+	}
+	for _, ifc := range ifaces {
+		if ifc.Flags&net.FlagUp == 0 || ifc.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addrs, err := ifc.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, addr := range addrs {
+			ipNet, ok := addr.(*net.IPNet)
+			if !ok {
+				continue
+			}
+			ip4 := ipNet.IP.To4()
+			if ip4 == nil || ip4.IsLinkLocalUnicast() {
+				continue
+			}
+			if ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127 {
+				tailscale = append(tailscale, ip4.String())
+			} else if ip4[0] == 10 || (ip4[0] == 172 && ip4[1] >= 16 && ip4[1] <= 31) || (ip4[0] == 192 && ip4[1] == 168) {
+				lan = append(lan, ip4.String())
+			}
+		}
+	}
+	return lan, tailscale
+}
+
+func main() {
+	preparePlatformConsole()
+
+	hostFlag := flag.String("host", "", "Advertised IPv4/IPv6 host address for direct invites (auto-detected if empty)")
+	portFlag := flag.Int("port", 48732, "TCP listen port (1..65535)")
+	qualityFlag := flag.String("quality", "1080p", "Stream preset: 720p, 1080p, 1440p, ipad, native")
+	fpsFlag := flag.Int("fps", 60, "Target frame rate: 30, 60, or 120")
+	bitrateFlag := flag.Int("bitrate", 0, "Optional bitrate override in Mbps (2..48)")
+	profileFlag := flag.String("profile", "high", "H.264 profile: high, main, or base")
+	allowInputFlag := flag.Bool("allow-input", false, "Allow remote mouse/keyboard input from authenticated viewer")
+	relayFlag := flag.String("relay", "", "Optional 8Remote relay host:port instead of direct TCP listener")
+	noQRFlag := flag.Bool("no-qr", false, "Do not print terminal QR code")
+	noPauseFlag := flag.Bool("no-pause", false, "Exit immediately on disconnect or error without waiting for Enter")
+	testSecretFlag := flag.String("test-secret", "", "")
+	testAnnexBFlag := flag.String("test-annexb", "", "")
+	testSizeFlag := flag.String("test-size", "320x180", "")
+	flag.Parse()
+
+	initHostLog(*testAnnexBFlag == "")
+	defer closeHostLog()
+
+	if *portFlag < 1 || *portFlag > 65535 {
+		fmt.Fprintln(os.Stderr, "Error: --port must be 1..65535")
+		os.Exit(2)
+	}
+	if *fpsFlag != 30 && *fpsFlag != 60 && *fpsFlag != 120 {
+		fmt.Fprintln(os.Stderr, "Error: --fps must be 30, 60, or 120")
+		os.Exit(2)
+	}
+	maxW, maxH, bitrate, err := presetDimensionsAndBitrate(*qualityFlag, *fpsFlag)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "Error:", err)
+		os.Exit(2)
+	}
+	if *bitrateFlag != 0 {
+		if *bitrateFlag < 2 || *bitrateFlag > 48 {
+			fmt.Fprintln(os.Stderr, "Error: --bitrate must be 2..48 Mbps")
+			os.Exit(2)
+		}
+		bitrate = *bitrateFlag * 1_000_000
+	}
+	prof := strings.ToLower(strings.TrimSpace(*profileFlag))
+	switch prof {
+	case "high", "main", "base", "baseline":
+		if prof == "baseline" {
+			prof = "base"
+		}
+	default:
+		fmt.Fprintf(os.Stderr, "Error: unsupported --profile %q (use high, main, or base)\n", *profileFlag)
+		os.Exit(2)
+	}
+
+	var testW, testH int
+	_, _ = fmt.Sscanf(*testSizeFlag, "%dx%d", &testW, &testH)
+
+	var secret []byte
+	if *testSecretFlag != "" {
+		secret, err = base64.RawURLEncoding.DecodeString(*testSecretFlag)
+		if err != nil || len(secret) != 32 {
+			fmt.Fprintln(os.Stderr, "Error: invalid --test-secret")
+			os.Exit(2)
+		}
+	} else {
+		secret, err = randomBytes(32)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "Error generating session key:", err)
+			os.Exit(1)
+		}
+	}
+
+	cfg := HostConfig{
+		HostAddress:    strings.TrimSpace(*hostFlag),
+		Port:           *portFlag,
+		MaxWidth:       maxW,
+		MaxHeight:      maxH,
+		FPS:            *fpsFlag,
+		Bitrate:        bitrate,
+		Profile:        prof,
+		AllowInput:     *allowInputFlag,
+		RelayAddress:   strings.TrimSpace(*relayFlag),
+		NoQR:           *noQRFlag,
+		NoPause:        *noPauseFlag,
+		TestAnnexBPath: *testAnnexBFlag,
+		TestWidth:      testW,
+		TestHeight:     testH,
+	}
+
+	input := NewWindowsInput()
+	defer input.ReleaseAll()
+
+	defer func() {
+		if r := recover(); r != nil {
+			hostLogf("FATAL PANIC: %v\n%s", r, string(debug.Stack()))
+			input.ReleaseAll()
+			pauseBeforeExitOnWindows(cfg)
+			os.Exit(1)
+		}
+	}()
+
+	hostLogf("Config: quality=%s max=%dx%d fps=%d bitrate=%dMbps profile=%s allowInput=%v port=%d",
+		*qualityFlag, cfg.MaxWidth, cfg.MaxHeight, cfg.FPS, cfg.Bitrate/1_000_000, cfg.Profile, cfg.AllowInput, cfg.Port)
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+
+	if cfg.RelayAddress != "" {
+		runRelayHost(cfg, secret, input, sigCh)
+		return
+	}
+	runDirectHost(cfg, secret, input, sigCh)
+}
+
+func printInvite(inviteURL string, allowInput bool, noQR bool) {
+	fmt.Println("================================================================")
+	fmt.Printf("  8Remote Host (Windows) | Remote input: %s\n", map[bool]string{true: "ENABLED", false: "OFF (view-only)"}[allowInput])
+	fmt.Println("================================================================")
+	if !noQR {
+		if qr, err := RenderTerminalQR(inviteURL); err == nil {
+			fmt.Println("Scan with 8Remote on iPad/iPhone -> Add Mac -> Scan QR:")
+			fmt.Print(qr)
+		}
+	}
+	fmt.Println("Invite URL:")
+	fmt.Println(inviteURL)
+	fmt.Println("Waiting for authenticated viewer... (Press Ctrl+C to stop)")
+}
+
+func runDirectHost(cfg HostConfig, secret []byte, input *WindowsInput, sigCh <-chan os.Signal) {
+	listenAddr := fmt.Sprintf("0.0.0.0:%d", cfg.Port)
+	ln, err := net.Listen("tcp", listenAddr)
+	if err != nil {
+		hostLogf("Failed to listen on %s: %v", listenAddr, err)
+		pauseBeforeExitOnWindows(cfg)
+		os.Exit(1)
+	}
+	defer ln.Close()
+
+	actualPort := ln.Addr().(*net.TCPAddr).Port
+	advertised := cfg.HostAddress
+	lanIPs, tsIPs := detectLocalIPv4Candidates()
+	if advertised == "" {
+		switch {
+		case len(tsIPs) > 0:
+			advertised = tsIPs[0]
+		case len(lanIPs) > 0:
+			advertised = lanIPs[0]
+		default:
+			advertised = "127.0.0.1"
+		}
+	}
+	if len(lanIPs) > 0 || len(tsIPs) > 0 {
+		hostLogf("Detected addresses | LAN: %v | Tailscale: %v | listening on 0.0.0.0:%d", lanIPs, tsIPs, actualPort)
+	} else {
+		hostLogf("Listening on 0.0.0.0:%d (advertised=%s)", actualPort, advertised)
+	}
+	inv := ConnectionInvite{Host: advertised, Port: uint16(actualPort), Key: secret}
+	invURL, err := inv.URL()
+	if err != nil {
+		hostLogf("Invite build error: %v", err)
+		pauseBeforeExitOnWindows(cfg)
+		os.Exit(1)
+	}
+	printInvite(invURL, cfg.AllowInput, cfg.NoQR)
+
+	go func() {
+		<-sigCh
+		hostLogf("Stopping host on interrupt and releasing any held inputs...")
+		input.ReleaseAll()
+		_ = ln.Close()
+		os.Exit(0)
+	}()
+
+	conn, err := acceptPrivateViewer(ln)
+	if err != nil {
+		hostLogf("Accept failed: %v", err)
+		pauseBeforeExitOnWindows(cfg)
+		return
+	}
+	_ = ln.Close() // Accept one viewer for this single-use invite.
+	serveConnection(cfg, conn, secret, "", input, nil)
+	pauseBeforeExitOnWindows(cfg)
+}
+
+func runRelayHost(cfg HostConfig, secret []byte, input *WindowsInput, sigCh <-chan os.Signal) {
+	roomRaw, err := randomBytes(16)
+	if err != nil {
+		os.Exit(1)
+	}
+	ticketRaw, err := randomBytes(32)
+	if err != nil {
+		os.Exit(1)
+	}
+	room := base64.RawURLEncoding.EncodeToString(roomRaw)
+	ticket := base64.RawURLEncoding.EncodeToString(ticketRaw)
+	relayHost, relayPortStr, err := net.SplitHostPort(cfg.RelayAddress)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "Invalid --relay host:port:", err)
+		os.Exit(2)
+	}
+	var relayPort uint16
+	_, _ = fmt.Sscanf(relayPortStr, "%d", &relayPort)
+	inv := ConnectionInvite{
+		Host:   relayHost,
+		Port:   relayPort,
+		Key:    secret,
+		Relay:  true,
+		Room:   room,
+		Ticket: ticket,
+	}
+	invURL, err := inv.URL()
+	if err != nil {
+		hostLogf("Relay invite error: %v", err)
+		pauseBeforeExitOnWindows(cfg)
+		os.Exit(1)
+	}
+
+	conn, err := net.Dial("tcp", cfg.RelayAddress)
+	if err != nil {
+		hostLogf("Failed to connect to relay %s: %v", cfg.RelayAddress, err)
+		pauseBeforeExitOnWindows(cfg)
+		os.Exit(1)
+	}
+	go func() {
+		<-sigCh
+		hostLogf("Stopping relay host on interrupt and releasing inputs...")
+		input.ReleaseAll()
+		_ = conn.Close()
+		os.Exit(0)
+	}()
+
+	hostLogf("Connecting to relay %s...", cfg.RelayAddress)
+	prelude := fmt.Sprintf("8REMOTE1 host %s %s\n", room, ticket)
+	var printed bool
+	serveConnection(cfg, conn, secret, prelude, input, func() {
+		if !printed {
+			printed = true
+			printInvite(invURL, cfg.AllowInput, cfg.NoQR)
+		}
+	})
+	pauseBeforeExitOnWindows(cfg)
+}
+
+func serveConnection(cfg HostConfig, conn net.Conn, secret []byte, relayPrelude string, input *WindowsInput, onRelayWait func()) {
+	stopStream := make(chan struct{})
+	var stopOnce sync.Once
+	var mu sync.Mutex
+	var onFeedbackReq func()
+	var onDecodedACK func(uint64)
+	var fbRequested bool
+
+	cfgCopy := cfg
+	cfgCopy.HookStreamControls = func(req func(), ack func(uint64)) {
+		mu.Lock()
+		onFeedbackReq = req
+		onDecodedACK = ack
+		pendingReq := fbRequested
+		mu.Unlock()
+		if pendingReq && req != nil {
+			req()
+		}
+	}
+
+	var ch *HostChannel
+	ch = NewHostChannel(conn, secret, SessionCallbacks{
+		OnRelayWait: onRelayWait,
+		OnReady: func() {
+			hostLogf("Viewer authenticated")
+			go runLiveStreamLoop(cfgCopy, ch, stopStream)
+		},
+		OnFeedbackReq: func() {
+			mu.Lock()
+			fbRequested = true
+			fn := onFeedbackReq
+			mu.Unlock()
+			if fn != nil {
+				fn()
+			}
+		},
+		OnDecodedACK: func(ts uint64) {
+			mu.Lock()
+			fn := onDecodedACK
+			mu.Unlock()
+			if fn != nil {
+				fn(ts)
+			}
+		},
+		OnInput: func(msg InputMessage) {
+			if cfg.AllowInput {
+				input.Apply(msg)
+			}
+		},
+		OnDisconnect: func(reason string) {
+			input.ReleaseAll()
+			stopOnce.Do(func() { close(stopStream) })
+			hostLogf("Session closed: %s", reason)
+		},
+	})
+	ch.Run(relayPrelude)
+}

@@ -1,0 +1,991 @@
+import Foundation
+import CoreGraphics
+import Security
+import Darwin
+
+/// Literal local candidates learned only over an authenticated reusable session.
+enum LocalRouteAddress {
+    static func normalized(_ literal: String) -> String? {
+        guard literal.utf8.count <= 45 else { return nil }
+        let octets = literal.split(separator: ".", omittingEmptySubsequences: false).compactMap { UInt8($0) }
+        if octets.count == 4, octets.map(String.init).joined(separator: ".") == literal {
+            return octets[0] == 10 || (octets[0] == 172 && (16...31).contains(octets[1]))
+                || (octets[0] == 192 && octets[1] == 168) ? literal : nil
+        }
+        guard !literal.isEmpty, literal.utf8.allSatisfy({
+            (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0) || $0 == 58
+        }) else { return nil }
+        var address = in6_addr()
+        guard literal.withCString({ inet_pton(AF_INET6, $0, &address) }) == 1,
+              withUnsafeBytes(of: address, { $0[0] & 0xfe == 0xfc }) else { return nil }
+        var output = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+        guard inet_ntop(AF_INET6, &address, &output, socklen_t(output.count)) != nil else { return nil }
+        return String(cString: output)
+    }
+}
+
+struct LocalRouteCandidate: Codable, Hashable {
+    let address: String
+    let port: UInt16
+
+    func validated() throws -> Self {
+        guard port > 0, let normalized = LocalRouteAddress.normalized(address), normalized == address else {
+            throw RemoteError.invalid("Invalid local route candidate.")
+        }
+        return self
+    }
+}
+
+/// Request inside an authenticated ping; offers inside status only after opt-in.
+/// Legacy peers echo the ping, which the new Viewer ignores without changing video.
+enum LocalRouteControl: Equatable {
+    case request
+    case offer([LocalRouteCandidate])
+    private static let magic = Data([0x38, 0x52, 0x4c, 0x52]) // 8RLR
+
+    static func matches(_ data: Data) -> Bool { data.starts(with: magic) }
+
+    static func validatedCandidates(_ routes: [LocalRouteCandidate]) throws -> [LocalRouteCandidate] {
+        guard routes.count <= 4 else { throw RemoteError.invalid("Too many local route candidates.") }
+        let valid = try routes.map { try $0.validated() }
+        guard Set(valid.map { "\($0.address)|\($0.port)" }).count == valid.count else {
+            throw RemoteError.invalid("Repeated local route candidate.")
+        }
+        return valid
+    }
+
+    func encode() throws -> Data {
+        var data = Self.magic
+        data.append(1)
+        switch self {
+        case .request: data.append(1)
+        case .offer(let routes):
+            let valid = try Self.validatedCandidates(routes)
+            data.append(2)
+            data.append(UInt8(valid.count))
+            for route in valid {
+                let address = Data(route.address.utf8)
+                data.append(UInt8(address.count))
+                data.append(address)
+                data.appendBE(route.port)
+            }
+        }
+        return data
+    }
+
+    static func decode(_ data: Data) throws -> Self {
+        guard (6...199).contains(data.count) else { throw RemoteError.invalid("Invalid local route message size.") }
+        let bytes = [UInt8](data)
+        guard matches(data), bytes[4] == 1 else {
+            throw RemoteError.invalid("Invalid local route message.")
+        }
+        if bytes[5] == 1, bytes.count == 6 { return .request }
+        guard bytes[5] == 2, bytes.count >= 7, bytes[6] <= 4 else {
+            throw RemoteError.invalid("Invalid local route message.")
+        }
+        var offset = 7
+        var routes: [LocalRouteCandidate] = []
+        for _ in 0..<Int(bytes[6]) {
+            guard offset < bytes.count else { throw RemoteError.invalid("Truncated local route.") }
+            let length = Int(bytes[offset]); offset += 1
+            guard (1...45).contains(length), offset + length + 2 <= bytes.count,
+                  let address = String(bytes: bytes[offset..<(offset + length)], encoding: .utf8) else {
+                throw RemoteError.invalid("Invalid local route address.")
+            }
+            offset += length
+            let port = UInt16(bytes[offset]) << 8 | UInt16(bytes[offset + 1]); offset += 2
+            routes.append(LocalRouteCandidate(address: address, port: port))
+        }
+        guard offset == bytes.count else { throw RemoteError.invalid("Trailing local route bytes.") }
+        return .offer(try validatedCandidates(routes))
+    }
+}
+
+enum LocalCursorKind: UInt8, Equatable, Sendable {
+    case arrow = 0
+    case iBeam = 1
+    case pointingHand = 2
+    case openHand = 3
+    case closedHand = 4
+    case crosshair = 5
+    case resizeEW = 6
+    case resizeNS = 7
+}
+
+/// Request inside an authenticated ping; accepted and cursor updates inside encrypted status.
+/// Legacy peers echo the ping, which the new Viewer ignores and keeps remote cursor rendering.
+enum LocalCursorControl: Equatable, Sendable {
+    case request
+    case accepted
+    case state(x: Float, y: Float, kind: LocalCursorKind, visible: Bool)
+
+    private static let magic = Data([0x38, 0x52, 0x43, 0x55]) // 8RCU
+
+    static func matches(_ data: Data) -> Bool { data.starts(with: magic) }
+
+    func encode() throws -> Data {
+        var data = Self.magic
+        data.append(1)
+        switch self {
+        case .request:
+            data.append(1)
+        case .accepted:
+            data.append(2)
+        case .state(let x, let y, let kind, let visible):
+            guard x.isFinite, y.isFinite, (0...1).contains(x), (0...1).contains(y) else {
+                throw RemoteError.invalid("Invalid local cursor coordinates.")
+            }
+            data.append(3)
+            data.appendBE(x.bitPattern)
+            data.appendBE(y.bitPattern)
+            data.append(kind.rawValue)
+            data.append(visible ? 1 : 0)
+        }
+        return data
+    }
+
+    static func decode(_ data: Data) throws -> Self {
+        guard (6...16).contains(data.count), matches(data) else {
+            throw RemoteError.invalid("Invalid local cursor message.")
+        }
+        let bytes = [UInt8](data)
+        guard bytes[4] == 1 else { throw RemoteError.invalid("Unsupported local cursor version.") }
+        switch bytes[5] {
+        case 1:
+            guard bytes.count == 6 else { throw RemoteError.invalid("Invalid local cursor request.") }
+            return .request
+        case 2:
+            guard bytes.count == 6 else { throw RemoteError.invalid("Invalid local cursor acceptance.") }
+            return .accepted
+        case 3:
+            guard bytes.count == 16 else { throw RemoteError.invalid("Invalid local cursor state.") }
+            let rawX = UInt32(bytes[6]) << 24 | UInt32(bytes[7]) << 16 | UInt32(bytes[8]) << 8 | UInt32(bytes[9])
+            let rawY = UInt32(bytes[10]) << 24 | UInt32(bytes[11]) << 16 | UInt32(bytes[12]) << 8 | UInt32(bytes[13])
+            let x = Float(bitPattern: rawX)
+            let y = Float(bitPattern: rawY)
+            guard x.isFinite, y.isFinite, (0...1).contains(x), (0...1).contains(y),
+                  let kind = LocalCursorKind(rawValue: bytes[14]), bytes[15] <= 1 else {
+                throw RemoteError.invalid("Invalid local cursor state values.")
+            }
+            return .state(x: x, y: y, kind: kind, visible: bytes[15] == 1)
+        default:
+            throw RemoteError.invalid("Unknown local cursor command.")
+        }
+    }
+}
+
+enum VideoCodec: UInt8, Codable, Equatable, Sendable {
+    case h264 = 0
+    case hevc = 1
+
+    var label: String {
+        switch self {
+        case .h264: return "H.264"
+        case .hevc: return "HEVC"
+        }
+    }
+}
+
+/// Request inside an authenticated ping; accepted inside encrypted status.
+/// Legacy hosts echo the ping, which the viewer ignores and keeps H.264.
+enum VideoCodecControl: Equatable, Sendable {
+    case requestHEVC
+    case acceptedHEVC
+
+    private static let magic = Data([0x38, 0x52, 0x56, 0x43]) // 8RVC
+
+    static func matches(_ data: Data) -> Bool { data.starts(with: magic) }
+
+    func encode() -> Data {
+        var data = Self.magic
+        data.append(1) // version 1
+        switch self {
+        case .requestHEVC: data.append(1)
+        case .acceptedHEVC: data.append(2)
+        }
+        return data
+    }
+
+    static func decode(_ data: Data) throws -> Self {
+        guard data.count == 6, matches(data) else {
+            throw RemoteError.invalid("Invalid video codec message.")
+        }
+        let bytes = [UInt8](data)
+        guard bytes[4] == 1 else { throw RemoteError.invalid("Unsupported video codec version.") }
+        switch bytes[5] {
+        case 1: return .requestHEVC
+        case 2: return .acceptedHEVC
+        default: throw RemoteError.invalid("Unknown video codec command.")
+        }
+    }
+}
+
+#if DEBUG
+import CryptoKit
+
+// BEGIN DirectLANTestAddress
+/// An explicit private literal for a diagnostic transport override, never a saved credential.
+enum DirectLANTestAddress {
+    static func normalized(_ literal: String) -> String? {
+        let octets = literal.split(separator: ".", omittingEmptySubsequences: false).compactMap { UInt8($0) }
+        if octets.count == 4, octets.map(String.init).joined(separator: ".") == literal {
+            return octets[0] == 10 || (octets[0] == 172 && (16...31).contains(octets[1]))
+                || (octets[0] == 192 && octets[1] == 168) ? literal : nil
+        }
+        // No DNS, zone IDs, URL brackets, embedded IPv4, or global/link-local IPv6.
+        guard !literal.isEmpty, literal.utf8.allSatisfy({
+            (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0) || $0 == 58
+        }) else { return nil }
+        var address = in6_addr()
+        guard literal.withCString({ inet_pton(AF_INET6, $0, &address) }) == 1,
+              withUnsafeBytes(of: address, { $0[0] & 0xfe == 0xfc }) else { return nil }
+        var output = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+        guard inet_ntop(AF_INET6, &address, &output, socklen_t(output.count)) != nil else { return nil }
+        return String(cString: output)
+    }
+}
+// END DirectLANTestAddress
+
+// BEGIN ScrollResponseMarker
+// Test-only pixels; this is not a wire-protocol extension or a presentation clock.
+enum ScrollResponseMarker {
+    // Diagnostic provenance only; never an authorization or trust decision.
+    static func eventSourceTag(runID: UInt16) -> Int64 {
+        0x38520000 | Int64(runID)
+    }
+
+    static let columns = 16
+    static let rows = 5
+    // Coordinates in the captured main display, top-left origin.
+    static let normalizedRect = CGRect(x: 0.10, y: 0.16, width: 0.40, height: 0.16)
+
+    static func cells(runID: UInt16, verticalPixels: UInt16) -> [Bool] {
+        let payload: [UInt8] = [0x8e, 0x60, UInt8(runID >> 8), UInt8(runID & 255),
+                                UInt8(verticalPixels >> 8), UInt8(verticalPixels & 255)]
+        let checksum = crc(payload)
+        let bytes = payload + [UInt8(checksum >> 8), UInt8(checksum & 255)]
+        var result: [Bool] = []
+        result.reserveCapacity(columns * rows)
+        for byte in bytes {
+            for bit in 0..<8 { result.append(byte & (UInt8(1) << (7 - bit)) != 0) }
+        }
+        for column in 0..<columns { result.append(column % 2 == 1) }
+        return result
+    }
+
+    static func decode(luma: [UInt8], runID: UInt16) -> UInt16? {
+        guard runID != 0, luma.count == columns * rows else { return nil }
+        let black = (0..<8).map { Double(luma[64 + 2 * $0]) }.reduce(0, +) / 8
+        let white = (0..<8).map { Double(luma[65 + 2 * $0]) }.reduce(0, +) / 8
+        let contrast = white - black
+        guard contrast >= 100 else { return nil }
+        let low = black + contrast * 0.25
+        let high = white - contrast * 0.25
+        for index in 64..<80 {
+            let sample = Double(luma[index])
+            guard index % 2 == 0 ? sample <= low : sample >= high else { return nil }
+        }
+        var bytes = [UInt8](repeating: 0, count: 8)
+        for index in 0..<64 {
+            let sample = Double(luma[index])
+            guard sample <= low || sample >= high else { return nil }
+            if sample >= high { bytes[index / 8] |= 1 << (7 - index % 8) }
+        }
+        guard bytes[0] == 0x8e, bytes[1] == 0x60,
+              UInt16(bytes[2]) << 8 | UInt16(bytes[3]) == runID,
+              crc(Array(bytes.prefix(6))) == UInt16(bytes[6]) << 8 | UInt16(bytes[7]) else { return nil }
+        return UInt16(bytes[4]) << 8 | UInt16(bytes[5])
+    }
+
+    private static func crc(_ bytes: [UInt8]) -> UInt16 {
+        var result: UInt16 = 0xffff
+        for byte in bytes {
+            result ^= UInt16(byte) << 8
+            for _ in 0..<8 { result = result & 0x8000 != 0 ? (result << 1) ^ 0x1021 : result << 1 }
+        }
+        return result
+    }
+}
+// END ScrollResponseMarker
+#endif
+
+enum RemoteError: Error, LocalizedError {
+    case invalid(String)
+    var errorDescription: String? { if case .invalid(let message) = self { return message }; return nil }
+}
+
+struct ConnectionInvite: Equatable {
+    var host: String
+    var port: UInt16
+    var key: Data
+    var relay: Bool = false
+    var room: String? = nil
+    var ticket: String? = nil
+    var persistentID: UUID? = nil
+
+    var url: String {
+        var components = URLComponents()
+        components.scheme = "eightremote"
+        components.host = "connect"
+        components.queryItems = [URLQueryItem(name: "v", value: "1"), URLQueryItem(name: "host", value: host), URLQueryItem(name: "port", value: String(port)), URLQueryItem(name: "key", value: key.base64URL)]
+        if relay {
+            components.queryItems?.append(contentsOf: [URLQueryItem(name: "relay", value: "1"), URLQueryItem(name: "room", value: room), URLQueryItem(name: "ticket", value: ticket)])
+        }
+        if let persistentID { components.queryItems?.append(URLQueryItem(name: "persist", value: persistentID.uuidString)) }
+        return components.string ?? ""
+    }
+
+    /// Human-readable destination without credentials (safe to show in confirmation prompts).
+    var displayEndpoint: String {
+        let address = host.contains(":") && !host.hasPrefix("[") ? "[\(host)]" : host
+        return relay ? "\(address):\(port) (via relay)" : "\(address):\(port)"
+    }
+
+    static func make(host: String, port: UInt16) throws -> Self {
+        guard !host.isEmpty, port > 0 else { throw RemoteError.invalid("Enter an address and port.") }
+        return Self(host: host, port: port, key: try randomBytes(count: 32))
+    }
+
+    static func parse(_ value: String) throws -> Self {
+        guard value.utf8.count <= 4096, let parts = URLComponents(string: value.trimmingCharacters(in: .whitespacesAndNewlines)), parts.scheme == "eightremote", parts.host == "connect", parts.user == nil, parts.password == nil, parts.fragment == nil, parts.path.isEmpty else { throw RemoteError.invalid("Invalid 8Remote invitation.") }
+        let items = parts.queryItems ?? []
+        let allowed: Set<String> = ["v", "host", "port", "key", "relay", "room", "ticket", "persist"]
+        var values: [String: String] = [:]
+        for item in items {
+            guard allowed.contains(item.name), values[item.name] == nil, let value = item.value else { throw RemoteError.invalid("Invalid or repeated invitation field.") }
+            values[item.name] = value
+        }
+        guard values["v"] == "1", let host = values["host"], !host.isEmpty, host.utf8.count <= 253,
+              !host.unicodeScalars.contains(where: { CharacterSet.whitespacesAndNewlines.contains($0) || CharacterSet.controlCharacters.contains($0) }),
+              let portText = values["port"], let port = UInt16(portText), port > 0,
+              let keyText = values["key"], let key = Data(base64URL: keyText), key.count == 32 else { throw RemoteError.invalid("Invitation address, version or key is invalid.") }
+        guard values["relay"] == nil || values["relay"] == "1" else { throw RemoteError.invalid("Unsupported relay mode.") }
+        let relay = values["relay"] == "1"
+        var persistentID: UUID?
+        if let persistent = values["persist"] {
+            guard !relay, let id = UUID(uuidString: persistent), persistent.uppercased() == id.uuidString else {
+                throw RemoteError.invalid("Invalid reusable host invitation.")
+            }
+            persistentID = id
+        }
+        if relay {
+            guard let room = values["room"], let ticket = values["ticket"], room.count == 22, ticket.count == 43,
+                  Data(base64URL: room)?.count == 16, Data(base64URL: ticket)?.count == 32 else { throw RemoteError.invalid("Relay invitation is incomplete.") }
+        } else if values["room"] != nil || values["ticket"] != nil { throw RemoteError.invalid("Unexpected relay fields.") }
+        return Self(host: host, port: port, key: key, relay: relay, room: values["room"], ticket: values["ticket"], persistentID: persistentID)
+    }
+}
+
+struct PersistentHostIdentity: Codable, Equatable {
+    let id: UUID
+    let key: Data
+}
+
+struct SavedHost: Codable, Equatable, Identifiable {
+    var id: UUID
+    var name: String
+    // A credential, never a diagnostic string or a label for display.
+    var invite: String
+    var localRoutes: [LocalRouteCandidate]? = nil
+    var localRoutesUpdatedAt: Date? = nil
+
+    func usableLocalRoutes(now: Date = Date()) -> [LocalRouteCandidate] {
+        guard let valid = try? validated(), let stamp = valid.localRoutesUpdatedAt,
+              now.timeIntervalSince(stamp) >= 0, now.timeIntervalSince(stamp) <= 86_400 else { return [] }
+        return valid.localRoutes ?? []
+    }
+
+    func validated() throws -> SavedHost {
+        let parsed = try ConnectionInvite.parse(invite)
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard parsed.persistentID == id, !parsed.relay,
+              !trimmed.isEmpty, trimmed.count <= 64,
+              !trimmed.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
+            throw RemoteError.invalid("The saved host name or reusable invitation is invalid.")
+        }
+        guard (localRoutes == nil) == (localRoutesUpdatedAt == nil) else {
+            throw RemoteError.invalid("Incomplete saved local routes.")
+        }
+        let routes = try localRoutes.map { try LocalRouteControl.validatedCandidates($0) }
+        guard localRoutesUpdatedAt.map({ $0.timeIntervalSince1970.isFinite && $0.timeIntervalSince1970 > 0 }) ?? true else {
+            throw RemoteError.invalid("Invalid saved local routes.")
+        }
+        return Self(id: id, name: trimmed, invite: parsed.url, localRoutes: routes,
+                    localRoutesUpdatedAt: localRoutesUpdatedAt)
+    }
+}
+
+/// Synchronous Keychain operations; callers run them off the main/UI thread.
+/// There is no preferences, file, cloud-sync or plaintext fallback for credentials.
+enum SecurePersistence {
+    private static let lock = NSLock()
+    private static let service = "com.eightremote.saved-access.v1"
+    private static let hostAccount = "host-identity"
+    private static let viewerAccount = "viewer-hosts"
+    private static let maximumArchiveBytes = 192 * 1024
+
+    static func hostIdentity(existingOnly: Bool = false) throws -> PersistentHostIdentity {
+        lock.lock()
+        defer { lock.unlock() }
+        if let data = try read(hostAccount, withoutAuthenticationUI: existingOnly) { return try decodeIdentity(data) }
+        guard !existingOnly else { throw RemoteError.invalid("Saved sharing resume requires an existing pairing.") }
+        let identity = PersistentHostIdentity(id: UUID(), key: try randomBytes(count: 32))
+        let status = add(try JSONEncoder().encode(identity), account: hostAccount)
+        // A second app process may have created the identity since our read.
+        if status == errSecDuplicateItem, let data = try read(hostAccount) { return try decodeIdentity(data) }
+        try check(status)
+        return identity
+    }
+
+    static func resetHostIdentity() throws -> PersistentHostIdentity {
+        lock.lock()
+        defer { lock.unlock() }
+        let identity = PersistentHostIdentity(id: UUID(), key: try randomBytes(count: 32))
+        try write(try JSONEncoder().encode(identity), account: hostAccount)
+        return identity
+    }
+
+    static func savedHosts() throws -> [SavedHost] {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let data = try read(viewerAccount) else { return [] }
+        return try decodeSavedHosts(data)
+    }
+
+    static func saveHosts(_ hosts: [SavedHost]) throws {
+        let data = try encodeSavedHosts(hosts)
+        lock.lock()
+        defer { lock.unlock() }
+        if hosts.isEmpty {
+            let status = SecItemDelete(query(viewerAccount) as CFDictionary)
+            if status != errSecItemNotFound { try check(status) }
+        } else {
+            try write(data, account: viewerAccount)
+        }
+    }
+
+    /// Updates hints without resurrecting a forgotten host or overwriting a newer credential/name.
+    static func updateLocalRoutes(id: UUID, expectedInvite: String, routes: [LocalRouteCandidate], updatedAt: Date) throws {
+        let expected = try ConnectionInvite.parse(expectedInvite).url
+        lock.lock()
+        defer { lock.unlock() }
+        guard let data = try read(viewerAccount) else { return }
+        var hosts = try decodeSavedHosts(data)
+        guard let index = hosts.firstIndex(where: { $0.id == id && $0.invite == expected }) else { return }
+        hosts[index].localRoutes = routes
+        hosts[index].localRoutesUpdatedAt = updatedAt
+        let encoded = try encodeSavedHosts(hosts)
+        try write(encoded, account: viewerAccount)
+    }
+
+    static func encodeSavedHosts(_ hosts: [SavedHost]) throws -> Data {
+        guard hosts.count <= 32, Set(hosts.map(\.id)).count == hosts.count else {
+            throw RemoteError.invalid("Save up to 32 distinct hosts.")
+        }
+        let data = try JSONEncoder().encode(hosts.map { try $0.validated() })
+        guard data.count <= maximumArchiveBytes else { throw RemoteError.invalid("Saved hosts are too large.") }
+        return data
+    }
+
+    static func decodeSavedHosts(_ data: Data) throws -> [SavedHost] {
+        guard data.count <= maximumArchiveBytes else { throw RemoteError.invalid("Saved hosts are too large.") }
+        do {
+            let hosts = try JSONDecoder().decode([SavedHost].self, from: data)
+            _ = try encodeSavedHosts(hosts)
+            return try hosts.map { try $0.validated() }
+        } catch {
+            throw RemoteError.invalid("Saved hosts could not be read. Keychain contents were left unchanged.")
+        }
+    }
+
+    private static func decodeIdentity(_ data: Data) throws -> PersistentHostIdentity {
+        guard data.count <= 4096,
+              let identity = try? JSONDecoder().decode(PersistentHostIdentity.self, from: data),
+              identity.key.count == 32 else {
+            throw RemoteError.invalid("The saved host key is invalid. Reset Pairing before sharing again.")
+        }
+        return identity
+    }
+
+    private static func query(_ account: String) -> [String: Any] {
+        // macOS uses the login Keychain and its application-access ACL. This
+        // also supports unsigned development builds without inventing entitlements.
+        [kSecClass as String: kSecClassGenericPassword,
+         kSecAttrService as String: service, kSecAttrAccount as String: account]
+    }
+
+    private static func read(_ account: String, withoutAuthenticationUI: Bool = false) throws -> Data? {
+        var attributes = query(account)
+        attributes[kSecReturnData as String] = true
+        attributes[kSecMatchLimit as String] = kSecMatchLimitOne
+        if withoutAuthenticationUI { attributes[kSecUseAuthenticationUI as String] = kSecUseAuthenticationUIFail }
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(attributes as CFDictionary, &item)
+        if status == errSecItemNotFound { return nil }
+        try check(status)
+        guard let data = item as? Data else { throw RemoteError.invalid("Keychain returned an invalid credential.") }
+        return data
+    }
+
+    private static func add(_ data: Data, account: String) -> OSStatus {
+        var attributes = query(account)
+        attributes[kSecValueData as String] = data
+        #if !os(macOS)
+        attributes[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        attributes[kSecAttrSynchronizable as String] = false
+        #endif
+        return SecItemAdd(attributes as CFDictionary, nil)
+    }
+
+    private static func write(_ data: Data, account: String) throws {
+        let status = SecItemUpdate(query(account) as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+        if status == errSecItemNotFound { try check(add(data, account: account)) }
+        else { try check(status) }
+    }
+
+    private static func check(_ status: OSStatus) throws {
+        guard status == errSecSuccess else {
+            throw RemoteError.invalid("Keychain access failed (\(status)). Unlock the device and allow access if prompted.")
+        }
+    }
+}
+
+func randomBytes(count: Int) throws -> Data {
+    var bytes = [UInt8](repeating: 0, count: count)
+    guard SecRandomCopyBytes(kSecRandomDefault, count, &bytes) == errSecSuccess else { throw RemoteError.invalid("Secure random generation failed.") }
+    return Data(bytes)
+}
+
+extension Data {
+    var base64URL: String { base64EncodedString().replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "") }
+    init?(base64URL: String) {
+        guard base64URL.utf8.allSatisfy({ (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || $0 == 45 || $0 == 95 }) else { return nil }
+        var value = base64URL.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+        value += String(repeating: "=", count: (4 - value.count % 4) % 4)
+        self.init(base64Encoded: value)
+        guard self.base64URL == base64URL else { return nil }
+    }
+    mutating func appendBE<T: FixedWidthInteger>(_ value: T) {
+        var v = value.bigEndian
+        Swift.withUnsafeBytes(of: &v) { append(contentsOf: $0) }
+    }
+}
+
+struct InputMessage: Codable, Equatable {
+    var v: Int = 1
+    var seq: UInt64
+    var kind: String
+    var x: Double?
+    var y: Double?
+    var button: Int?
+    var keyCode: UInt16?
+    var text: String?
+    var dx: Double?
+    var dy: Double?
+    var modifiers: UInt64?
+    init(kind: String, seq: UInt64, x: Double? = nil, y: Double? = nil, button: Int? = nil, keyCode: UInt16? = nil, text: String? = nil, dx: Double? = nil, dy: Double? = nil, modifiers: UInt64? = nil) {
+        self.kind = kind; self.seq = seq; self.x = x; self.y = y; self.button = button; self.keyCode = keyCode; self.text = text; self.dx = dx; self.dy = dy; self.modifiers = modifiers
+    }
+    func validate() throws {
+        guard v == 1, seq > 0 else { throw RemoteError.invalid("Invalid input version or sequence.") }
+        if let flags = modifiers, flags & ~UInt64(0x00FF0000) != 0 { throw RemoteError.invalid("Unsupported modifiers.") }
+        if let x, !x.isFinite || !(0...1).contains(x) { throw RemoteError.invalid("Invalid pointer coordinate.") }
+        if let y, !y.isFinite || !(0...1).contains(y) { throw RemoteError.invalid("Invalid pointer coordinate.") }
+        if let button, !(0...2).contains(button) { throw RemoteError.invalid("Invalid button.") }
+        if let keyCode, keyCode > 127 { throw RemoteError.invalid("Invalid key.") }
+        if let text, text.utf8.count > 256 { throw RemoteError.invalid("Text is too long.") }
+        for value in [dx, dy].compactMap({ $0 }) { if !value.isFinite || abs(value) > 1000 { throw RemoteError.invalid("Invalid scroll.") } }
+        switch kind {
+        case "move": guard x != nil && y != nil else { throw RemoteError.invalid("Missing coordinates.") }
+        case "down", "up": guard x != nil && y != nil && button != nil else { throw RemoteError.invalid("Missing pointer fields.") }
+        case "scroll": guard dx != nil && dy != nil else { throw RemoteError.invalid("Missing scroll fields.") }
+        case "keyDown", "keyUp": guard keyCode != nil else { throw RemoteError.invalid("Missing key.") }
+        case "text": guard text != nil && !(text?.isEmpty ?? true) else { throw RemoteError.invalid("Missing text.") }
+        case "releaseAll": break
+        default: throw RemoteError.invalid("Unknown input kind.")
+        }
+    }
+}
+
+/// A normalized remote-image center shared by rendering and pointer conversion.
+struct VideoViewport: Equatable {
+    var zoom: Double = 1
+    var center: CGPoint = CGPoint(x: 0.5, y: 0.5)
+    static let maximumZoom = 4.0
+
+    private func scaledSize(viewSize: CGSize, remoteSize: CGSize) -> CGSize? {
+        guard viewSize.width.isFinite, viewSize.height.isFinite,
+              remoteSize.width.isFinite, remoteSize.height.isFinite,
+              viewSize.width > 0, viewSize.height > 0,
+              remoteSize.width > 0, remoteSize.height > 0 else { return nil }
+        let fit = min(viewSize.width / remoteSize.width, viewSize.height / remoteSize.height)
+        let boundedZoom = zoom.isFinite ? min(max(zoom, 1), Self.maximumZoom) : 1
+        let size = CGSize(width: remoteSize.width * fit * boundedZoom,
+                          height: remoteSize.height * fit * boundedZoom)
+        guard size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0 else { return nil }
+        return size
+    }
+
+    func constrained(viewSize: CGSize, remoteSize: CGSize) -> VideoViewport {
+        guard let size = scaledSize(viewSize: viewSize, remoteSize: remoteSize) else { return Self() }
+        func axis(_ value: CGFloat, view: CGFloat, image: CGFloat) -> CGFloat {
+            guard image > view else { return 0.5 }
+            let margin = view / (2 * image)
+            return min(max(value.isFinite ? value : 0.5, margin), 1 - margin)
+        }
+        return Self(zoom: zoom.isFinite ? min(max(zoom, 1), Self.maximumZoom) : 1,
+                    center: CGPoint(x: axis(center.x, view: viewSize.width, image: size.width),
+                                    y: axis(center.y, view: viewSize.height, image: size.height)))
+    }
+
+    func imageRect(viewSize: CGSize, remoteSize: CGSize) -> CGRect? {
+        guard let size = scaledSize(viewSize: viewSize, remoteSize: remoteSize) else { return nil }
+        let viewport = constrained(viewSize: viewSize, remoteSize: remoteSize)
+        return CGRect(x: viewSize.width / 2 - viewport.center.x * size.width,
+                      y: viewSize.height / 2 - viewport.center.y * size.height,
+                      width: size.width, height: size.height)
+    }
+
+    func normalized(_ point: CGPoint, viewSize: CGSize, remoteSize: CGSize) -> CGPoint? {
+        guard point.x.isFinite, point.y.isFinite,
+              let rect = imageRect(viewSize: viewSize, remoteSize: remoteSize),
+              point.x >= 0, point.y >= 0, point.x <= viewSize.width, point.y <= viewSize.height,
+              point.x >= rect.minX, point.y >= rect.minY,
+              point.x <= rect.maxX, point.y <= rect.maxY else { return nil }
+        return CGPoint(x: min(max((point.x - rect.minX) / rect.width, 0), 1),
+                       y: min(max((point.y - rect.minY) / rect.height, 0), 1))
+    }
+
+    func zoomed(to newZoom: Double, around point: CGPoint, viewSize: CGSize, remoteSize: CGSize) -> VideoViewport {
+        let current = constrained(viewSize: viewSize, remoteSize: remoteSize)
+        guard newZoom.isFinite,
+              let oldRect = current.imageRect(viewSize: viewSize, remoteSize: remoteSize) else { return current }
+        let anchor = current.normalized(point, viewSize: viewSize, remoteSize: remoteSize) == nil
+            ? CGPoint(x: viewSize.width / 2, y: viewSize.height / 2) : point
+        var next = Self(zoom: min(max(newZoom, 1), Self.maximumZoom))
+        guard let size = next.scaledSize(viewSize: viewSize, remoteSize: remoteSize) else { return current }
+        next.center = CGPoint(x: (anchor.x - oldRect.minX) / oldRect.width + (viewSize.width / 2 - anchor.x) / size.width,
+                              y: (anchor.y - oldRect.minY) / oldRect.height + (viewSize.height / 2 - anchor.y) / size.height)
+        return next.constrained(viewSize: viewSize, remoteSize: remoteSize)
+    }
+
+    func panned(by translation: CGPoint, viewSize: CGSize, remoteSize: CGSize) -> VideoViewport {
+        var next = constrained(viewSize: viewSize, remoteSize: remoteSize)
+        guard translation.x.isFinite, translation.y.isFinite,
+              let size = next.scaledSize(viewSize: viewSize, remoteSize: remoteSize) else { return next }
+        next.center.x -= translation.x / size.width
+        next.center.y -= translation.y / size.height
+        return next.constrained(viewSize: viewSize, remoteSize: remoteSize)
+    }
+}
+
+enum PointerGeometry {
+    static func normalized(x: Double, y: Double, viewWidth: Double, viewHeight: Double, remoteWidth: Double, remoteHeight: Double) -> CGPoint? {
+        guard [x,y,viewWidth,viewHeight,remoteWidth,remoteHeight].allSatisfy(\.isFinite), viewWidth > 0, viewHeight > 0, remoteWidth > 0, remoteHeight > 0 else { return nil }
+        let scale = min(viewWidth / remoteWidth, viewHeight / remoteHeight)
+        let width = remoteWidth * scale, height = remoteHeight * scale
+        let nx = (x - (viewWidth - width)/2) / width, ny = (y - (viewHeight - height)/2) / height
+        guard (0...1).contains(nx), (0...1).contains(ny) else { return nil }
+        return CGPoint(x: nx, y: ny)
+    }
+}
+
+struct VideoPacket {
+    var timestampUs: UInt64
+    var width: UInt16
+    var height: UInt16
+    var isKeyframe: Bool
+    var parameterSets: [Data]
+    var avcc: Data
+    var codec: VideoCodec = .h264
+    static let maximumBytes = 8 * 1024 * 1024 - 64
+    func encode() throws -> Data {
+        guard width > 0, height > 0, width <= 8192, height <= 8192, parameterSets.count <= 4, !avcc.isEmpty, avcc.count <= Self.maximumBytes else { throw RemoteError.invalid("Invalid video packet.") }
+        var data = Data()
+        data.appendBE(timestampUs); data.appendBE(width); data.appendBE(height)
+        let flags: UInt8 = (isKeyframe ? 1 : 0) | (codec == .hevc ? 2 : 0)
+        data.append(flags); data.append(UInt8(parameterSets.count))
+        for set in parameterSets {
+            guard !set.isEmpty, set.count <= 65535 else { throw RemoteError.invalid("Invalid video parameter set.") }
+            data.appendBE(UInt16(set.count)); data.append(set)
+        }
+        data.appendBE(UInt32(avcc.count)); data.append(avcc)
+        guard data.count <= Self.maximumBytes else { throw RemoteError.invalid("Video packet too large.") }
+        return data
+    }
+    static func decode(_ data: Data) throws -> Self {
+        guard data.count <= Self.maximumBytes else { throw RemoteError.invalid("Video packet too large.") }
+        var reader = ByteReader(data: data)
+        let timestamp: UInt64 = try reader.integer(), width: UInt16 = try reader.integer(), height: UInt16 = try reader.integer()
+        let flags: UInt8 = try reader.integer(), count: UInt8 = try reader.integer()
+        guard flags <= 3, count <= 4, width > 0, height > 0, width <= 8192, height <= 8192 else { throw RemoteError.invalid("Invalid video header.") }
+        var sets: [Data] = []
+        for _ in 0..<count {
+            let length: UInt16 = try reader.integer()
+            guard length > 0 else { throw RemoteError.invalid("Empty parameter set.") }
+            sets.append(try reader.bytes(Int(length)))
+        }
+        let length: UInt32 = try reader.integer()
+        guard length > 0 else { throw RemoteError.invalid("Empty video frame.") }
+        let avcc = try reader.bytes(Int(length))
+        guard reader.remaining == 0 else { throw RemoteError.invalid("Trailing video bytes.") }
+        var nalReader = ByteReader(data: avcc)
+        while nalReader.remaining > 0 {
+            let length: UInt32 = try nalReader.integer()
+            guard length > 0 else { throw RemoteError.invalid("Empty NAL unit.") }
+            _ = try nalReader.bytes(Int(length))
+        }
+        return Self(timestampUs: timestamp, width: width, height: height, isKeyframe: (flags & 1) != 0,
+                    parameterSets: sets, avcc: avcc, codec: (flags & 2) != 0 ? .hevc : .h264)
+    }
+}
+
+
+#if DEBUG
+// BEGIN TransportReplayProtocol
+/// Explicit opt-in control for a synthetic, authenticated transport-only diagnostic.
+/// Receipt acknowledgements are never decode or presentation acknowledgements.
+enum TransportReplayControl: Equatable {
+    case request
+    case begin(runID: UInt64, frameLimit: UInt32, framesPerSecond: UInt16, fixtureSHA256: Data)
+    case ready
+    case ack(UInt64)
+    case finish(UInt32)
+
+    private static let header = Data([0x38, 0x52, 0x54, 0x52, 1]) // 8RTR, version 1
+
+    func encode() -> Data {
+        var data = Self.header
+        switch self {
+        case .request: data.append(1)
+        case .begin(let runID, let frameLimit, let fps, let digest):
+            data.append(2); data.appendBE(runID); data.appendBE(frameLimit); data.appendBE(fps); data.append(digest)
+        case .ready: data.append(3)
+        case .ack(let timestamp): data.append(4); data.appendBE(timestamp)
+        case .finish(let count): data.append(5); data.appendBE(count)
+        }
+        return data
+    }
+
+    static func decode(_ data: Data) throws -> Self {
+        guard data.count <= 52 else { throw RemoteError.invalid("Oversized transport test control.") }
+        var reader = ByteReader(data: data)
+        guard try reader.bytes(header.count) == header else {
+            throw RemoteError.invalid("Invalid transport test control.")
+        }
+        let tag: UInt8 = try reader.integer()
+        let result: Self
+        switch tag {
+        case 1: result = .request
+        case 2:
+            let runID: UInt64 = try reader.integer()
+            let limit: UInt32 = try reader.integer(), fps: UInt16 = try reader.integer()
+            let digest = try reader.bytes(32)
+            guard runID > 0, (600...2700).contains(limit), fps == 60 else {
+                throw RemoteError.invalid("Invalid transport test limits.")
+            }
+            result = .begin(runID: runID, frameLimit: limit, framesPerSecond: fps, fixtureSHA256: digest)
+        case 3: result = .ready
+        case 4:
+            let timestamp: UInt64 = try reader.integer()
+            guard timestamp > 0 else { throw RemoteError.invalid("Invalid transport receipt timestamp.") }
+            result = .ack(timestamp)
+        case 5:
+            let count: UInt32 = try reader.integer()
+            guard (1...2700).contains(count) else { throw RemoteError.invalid("Invalid transport test completion.") }
+            result = .finish(count)
+        default: throw RemoteError.invalid("Unknown transport test control.")
+        }
+        guard reader.remaining == 0 else { throw RemoteError.invalid("Trailing transport test control bytes.") }
+        return result
+    }
+}
+
+/// Bounded H.264 fixture generated from synthetic pixels, never a captured desktop.
+struct TransportReplayFixture {
+    static let maximumBytes = 64 * 1024 * 1024
+    static let maximumFrameBytes = 2 * 1024 * 1024
+    static let maximumFrames = 600
+    static let mediaRecoveryMaximumFrames = 1800
+    private static let header = Data([0x38, 0x52, 0x46, 0x58, 1]) // 8RFX, version 1
+    let packets: [VideoPacket]
+    let digest: Data
+    private let forMediaRecovery: Bool
+
+    init(packets: [VideoPacket], forMediaRecovery: Bool = false) throws {
+        let archive = try Self.archive(packets, forMediaRecovery: forMediaRecovery)
+        self.packets = packets
+        self.forMediaRecovery = forMediaRecovery
+        digest = Data(SHA256.hash(data: archive))
+    }
+
+    func encode() throws -> Data { try Self.archive(packets, forMediaRecovery: forMediaRecovery) }
+
+    private static func archive(_ packets: [VideoPacket], forMediaRecovery: Bool) throws -> Data {
+        let frameLimit = forMediaRecovery ? mediaRecoveryMaximumFrames : maximumFrames
+        guard (1...frameLimit).contains(packets.count), let first = packets.first,
+              first.isKeyframe, first.parameterSets.count >= 2 else {
+            throw RemoteError.invalid("Transport fixture needs a bounded sequence starting with a keyframe.")
+        }
+        var data = header
+        data.appendBE(UInt16(packets.count))
+        var previous: UInt64?
+        for packet in packets {
+            guard packet.width == first.width, packet.height == first.height,
+                  previous.map({ packet.timestampUs > $0 }) ?? true else {
+                throw RemoteError.invalid("Transport fixture dimensions or timestamp order changed.")
+            }
+            let encoded = try packet.encode()
+            guard encoded.count <= maximumFrameBytes, data.count + 4 + encoded.count <= maximumBytes else {
+                throw RemoteError.invalid("Transport fixture exceeds its memory bound.")
+            }
+            _ = try VideoPacket.decode(encoded)
+            data.appendBE(UInt32(encoded.count)); data.append(encoded)
+            previous = packet.timestampUs
+        }
+        return data
+    }
+
+    static func decode(_ data: Data, forMediaRecovery: Bool = false) throws -> Self {
+        guard data.count <= maximumBytes else { throw RemoteError.invalid("Transport fixture is too large.") }
+        var reader = ByteReader(data: data)
+        guard try reader.bytes(header.count) == header else { throw RemoteError.invalid("Invalid transport fixture header.") }
+        let count: UInt16 = try reader.integer()
+        let frameLimit = forMediaRecovery ? mediaRecoveryMaximumFrames : maximumFrames
+        guard (1...frameLimit).contains(Int(count)) else { throw RemoteError.invalid("Invalid transport fixture count.") }
+        var packets: [VideoPacket] = []
+        packets.reserveCapacity(Int(count))
+        for _ in 0..<count {
+            let length: UInt32 = try reader.integer()
+            guard length > 0, length <= maximumFrameBytes else { throw RemoteError.invalid("Invalid transport fixture frame length.") }
+            packets.append(try VideoPacket.decode(reader.bytes(Int(length))))
+        }
+        guard reader.remaining == 0 else { throw RemoteError.invalid("Trailing transport fixture bytes.") }
+        return try Self(packets: packets, forMediaRecovery: forMediaRecovery)
+    }
+}
+// END TransportReplayProtocol
+#endif
+
+struct ByteReader {
+    let data: Data
+    private var offset = 0
+    init(data: Data) { self.data = data }
+    var remaining: Int { data.count - offset }
+    mutating func integer<T: FixedWidthInteger>() throws -> T {
+        let raw = try bytes(MemoryLayout<T>.size)
+        return raw.reduce(T.zero) { ($0 << 8) | T($1) }
+    }
+    mutating func bytes(_ count: Int) throws -> Data {
+        guard count >= 0, count <= remaining else { throw RemoteError.invalid("Truncated packet.") }
+        let start = data.index(data.startIndex, offsetBy: offset)
+        let end = data.index(start, offsetBy: count)
+        offset += count
+        return Data(data[start..<end])
+    }
+}
+
+extension InputMessage {
+    func coalescedScroll(with next: InputMessage) -> InputMessage? {
+        guard kind == "scroll", next.kind == "scroll",
+              x == next.x, y == next.y, modifiers == next.modifiers,
+              let dx, let dy, let nextX = next.dx, let nextY = next.dy else { return nil }
+        let mergedX = dx + nextX
+        let mergedY = dy + nextY
+        guard (-1000...1000).contains(mergedX), (-1000...1000).contains(mergedY) else { return nil }
+
+        var merged = self
+        merged.dx = mergedX
+        merged.dy = mergedY
+        return merged
+    }
+}
+
+/// Negotiated feedback carried inside authenticated status messages. Timestamps
+/// are echoed identifiers; only the host's monotonic clock measures ACK time.
+enum VideoFeedback: Equatable {
+    case request
+    case accepted
+    case decoded(timestampUs: UInt64)
+
+    private static let header = Data([0x38, 0x52, 0x56, 0x46, 1]) // 8RVF, version 1
+
+    func encode() -> Data {
+        var data = Self.header
+        switch self {
+        case .request: data.append(1)
+        case .accepted: data.append(2)
+        case .decoded(let timestamp): data.append(3); data.appendBE(timestamp)
+        }
+        return data
+    }
+
+    static func decode(_ data: Data) throws -> Self {
+        guard data.count == 6 || data.count == 14, data.prefix(5) == header else {
+            throw RemoteError.invalid("Invalid video feedback.")
+        }
+        var reader = ByteReader(data: data)
+        _ = try reader.bytes(5)
+        let kind: UInt8 = try reader.integer()
+        switch kind {
+        case 1 where reader.remaining == 0: return .request
+        case 2 where reader.remaining == 0: return .accepted
+        case 3 where reader.remaining == 8: return .decoded(timestampUs: try reader.integer())
+        default: throw RemoteError.invalid("Invalid video feedback.")
+        }
+    }
+}
+
+/// Two sent frames may await successful remote decoding. A bounded Debug-only
+/// comparison permits three. The producer separately counts encode/prepared slots.
+struct VideoCreditWindow {
+    private struct Entry { let timestamp: UInt64; let sentAt: UInt64 }
+    private var outstanding: [Entry] = []
+    private var lastTimestamp: UInt64?
+    private var lastSentAt: UInt64?
+    let maximumCount: Int
+
+    init(maximumCount requestedCount: Int = 2) {
+#if DEBUG
+        maximumCount = requestedCount == 3 ? 3 : 2
+#else
+        maximumCount = 2
+#endif
+    }
+
+    // Opt-in budget shared by encoder submissions, staged outputs and decoded ACKs.
+    init(nativePipelineCapacity: Int) {
+        precondition((2...6).contains(nativePipelineCapacity))
+        maximumCount = nativePipelineCapacity
+    }
+
+    var count: Int { outstanding.count }
+    var isFull: Bool { count >= maximumCount }
+
+    func contains(timestampUs: UInt64) -> Bool {
+        outstanding.contains { $0.timestamp == timestampUs }
+    }
+
+    mutating func sent(timestampUs: UInt64, at now: UInt64) throws {
+        guard !isFull, lastTimestamp.map({ timestampUs > $0 }) ?? true,
+              lastSentAt.map({ now >= $0 }) ?? true else {
+            throw RemoteError.invalid("Video feedback window exceeded.")
+        }
+        outstanding.append(Entry(timestamp: timestampUs, sentAt: now))
+        lastTimestamp = timestampUs
+        lastSentAt = now
+    }
+
+    mutating func acknowledge(timestampUs: UInt64, at now: UInt64) throws -> Double {
+        guard let first = outstanding.first, first.timestamp == timestampUs, now >= first.sentAt else {
+            throw RemoteError.invalid("Unexpected video acknowledgment.")
+        }
+        outstanding.removeFirst()
+        return Double(now - first.sentAt) / 1_000_000
+    }
+
+    func oldestAgeMilliseconds(at now: UInt64) -> Double? {
+        guard let first = outstanding.first, now >= first.sentAt else { return nil }
+        return Double(now - first.sentAt) / 1_000_000
+    }
+}

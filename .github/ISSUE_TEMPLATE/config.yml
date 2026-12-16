@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Private security report
+    url: https://github.com/8b1t/8Remote/security/advisories/new
+    about: Use this for a potential vulnerability. Keep all live credentials private.
+  - name: Setup and troubleshooting
+    url: https://8b1t.github.io/8remote-site/support.html
+    about: Get help with pairing, input permissions, and reconnecting.

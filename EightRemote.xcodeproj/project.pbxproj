@@ -1,0 +1,755 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		08B36E3F1467654C7EB4D4E8 /* VideoDecoder.swift in Sources */ = {isa = PBXBuildFile; fileRef = BF76A9B9DB107F20412A34E0 /* VideoDecoder.swift */; };
+		6AB1FABC26E6A5E413B70A9A /* DebugQuicMediaClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5161C6A32ADF11E3935F867A /* DebugQuicMediaClient.swift */; };
+		1338EA87A8ED1E9B0F7BF9CF /* RemoteSurface.swift in Sources */ = {isa = PBXBuildFile; fileRef = 894BEA39DB70BDE6A94021FD /* RemoteSurface.swift */; };
+		23CABB1E851A17D8400668CC /* RemoteSurface.swift in Sources */ = {isa = PBXBuildFile; fileRef = 894BEA39DB70BDE6A94021FD /* RemoteSurface.swift */; };
+		2A50C70AE8696CE8D4222393 /* CryptoSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = B7F5A97550544A5F47620F0F /* CryptoSession.swift */; };
+		3A0FC1EA6A82D4BFBB2C1F08 /* HostVideoEncoder.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3105C52ED279D942D14C4625 /* HostVideoEncoder.swift */; };
+		3FFAE2713C9CFAEB05B10AFC /* HostSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = 166149C02A9CF23405B0F524 /* HostSession.swift */; };
+		44856D1FDDB4F1E583431273 /* ViewerSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = 30679541FEC9D04C10A7DA86 /* ViewerSession.swift */; };
+		44D28ABF642547010C552A4D /* Protocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = F8C81DE96A79A747540ABFB1 /* Protocol.swift */; };
+		4517F4DD30825205F3AC117A /* VideoRenderer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 80CF6E32E0CEFF72F427B391 /* VideoRenderer.swift */; };
+		460389E1EC4594F436277824 /* VideoDecoder.swift in Sources */ = {isa = PBXBuildFile; fileRef = BF76A9B9DB107F20412A34E0 /* VideoDecoder.swift */; };
+		0E40C8F7136AA0A1C700990D /* DebugQuicMediaClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5161C6A32ADF11E3935F867A /* DebugQuicMediaClient.swift */; };
+		4B3C4923BA335EFA0479B97E /* Protocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = F8C81DE96A79A747540ABFB1 /* Protocol.swift */; };
+		5199243F98CF2C31C5A07FCE /* HostInput.swift in Sources */ = {isa = PBXBuildFile; fileRef = 04275236788ADCC44A9F7889 /* HostInput.swift */; };
+		544EC1B4D6DAAA43990CFE60 /* SecureChannel.swift in Sources */ = {isa = PBXBuildFile; fileRef = E60428B749833032748E1B84 /* SecureChannel.swift */; };
+		65062362087B857C13664205 /* RustCore.swift in Sources */ = {isa = PBXBuildFile; fileRef = E9F9726C3637970F9E38DB81 /* RustCore.swift */; };
+		6C2B139592A8A8386143B9B3 /* EightRemoteViewerApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6423E639C35478E9B235A6E9 /* EightRemoteViewerApp.swift */; };
+		774D5FFABD5397C1AC0AB43C /* HostCapture.swift in Sources */ = {isa = PBXBuildFile; fileRef = A90249E81F019E8BFE2BB177 /* HostCapture.swift */; };
+		783648B5E93E3DAAD53E63E2 /* Protocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = F8C81DE96A79A747540ABFB1 /* Protocol.swift */; };
+		89B410830FE7964F776ED6D3 /* CryptoSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = B7F5A97550544A5F47620F0F /* CryptoSession.swift */; };
+		90EAAE9F89878B9ED7F4450B /* ViewerSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = 30679541FEC9D04C10A7DA86 /* ViewerSession.swift */; };
+		9700DC29F0D001837B31EF83 /* EightRemoteViewerApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6423E639C35478E9B235A6E9 /* EightRemoteViewerApp.swift */; };
+		9B4EF6D1D176DD4259DAB080 /* SecureChannel.swift in Sources */ = {isa = PBXBuildFile; fileRef = E60428B749833032748E1B84 /* SecureChannel.swift */; };
+		AAE7A720BF0D5796092355FB /* Security.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = D63CBDA76937B9F4C801DDFA /* Security.framework */; };
+		B3F60CDD2F812F6CEA528F7A /* CryptoSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = B7F5A97550544A5F47620F0F /* CryptoSession.swift */; };
+		C65164E6C10F7CD2EFA7EE44 /* VideoRenderer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 80CF6E32E0CEFF72F427B391 /* VideoRenderer.swift */; };
+		CE707284EF5E66B9DA0E5811 /* EightRemoteHostApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = BDD56AF3C1FC3A6762EA2F31 /* EightRemoteHostApp.swift */; };
+		D4FD06570EA3AB355E8F6167 /* SecureChannel.swift in Sources */ = {isa = PBXBuildFile; fileRef = E60428B749833032748E1B84 /* SecureChannel.swift */; };
+		DAECD0C8A697A2B56D432C79 /* SystemConfiguration.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 7ED15A57E7DDDAB1B2C43711 /* SystemConfiguration.framework */; };
+		2A0F6CBDEF3AF019C7F98D35 /* DebugDatagramCodec.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1C19DBB87AA0F1CAEA69E330 /* DebugDatagramCodec.swift */; };
+		F276416B6DB3C97CF46128F3 /* DebugQuicMediaEndpoint.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5058A9D8D6F465B94414F47D /* DebugQuicMediaEndpoint.swift */; };
+		C4F71F1B7B680E48966037F4 /* DebugQuicMediaWire.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6C96163A39800EED1A95FF77 /* DebugQuicMediaWire.swift */; };
+		831B717F7326921E56251798 /* DebugMediaRecovery.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1D748AE62D2483D409FF5CF /* DebugMediaRecovery.swift */; };
+		827E1D38F8EFC6C8ABA40480 /* DebugDatagramCodec.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1C19DBB87AA0F1CAEA69E330 /* DebugDatagramCodec.swift */; };
+		136022A54474A8EE05B7651F /* DebugQuicMediaEndpoint.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5058A9D8D6F465B94414F47D /* DebugQuicMediaEndpoint.swift */; };
+		A3302504AB62A7ACF4D9B5B3 /* DebugQuicMediaWire.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6C96163A39800EED1A95FF77 /* DebugQuicMediaWire.swift */; };
+		2D1541A3A79E5A4711A1AEF1 /* DebugMediaRecovery.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1D748AE62D2483D409FF5CF /* DebugMediaRecovery.swift */; };
+		E56C85196C843C9A42CD7DF4 /* DebugDatagramCodec.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1C19DBB87AA0F1CAEA69E330 /* DebugDatagramCodec.swift */; };
+		D8825B738461744CBDE10656 /* DebugQuicMediaEndpoint.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5058A9D8D6F465B94414F47D /* DebugQuicMediaEndpoint.swift */; };
+		1F8F164C28B41D95D83520B5 /* DebugQuicMediaWire.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6C96163A39800EED1A95FF77 /* DebugQuicMediaWire.swift */; };
+		6348C67E74FE00A0EABC835A /* DebugMediaRecovery.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1D748AE62D2483D409FF5CF /* DebugMediaRecovery.swift */; };
+		0BCAC6D5E24AB4103D6C6DDE /* DebugDatagramTransport.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6C159DA4912854259B6714A1 /* DebugDatagramTransport.swift */; };
+		65D85109315A8927CA303D60 /* DebugDatagramTransport.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6C159DA4912854259B6714A1 /* DebugDatagramTransport.swift */; };
+		CC3D8103BA2B52732A140FE2 /* DebugDatagramTransport.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6C159DA4912854259B6714A1 /* DebugDatagramTransport.swift */; };
+		B246CF273C37BB441CBCF4BD /* DebugQuicMediaClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5161C6A32ADF11E3935F867A /* DebugQuicMediaClient.swift */; };
+		B014F95F35E89FFB3C7EA9AC /* EightRemoteViewerApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6423E639C35478E9B235A6E9 /* EightRemoteViewerApp.swift */; };
+		BF67A0C47F04E713160F9929 /* RemoteSurface.swift in Sources */ = {isa = PBXBuildFile; fileRef = 894BEA39DB70BDE6A94021FD /* RemoteSurface.swift */; };
+		ED06DF4228E4D480ABF5768F /* VideoDecoder.swift in Sources */ = {isa = PBXBuildFile; fileRef = BF76A9B9DB107F20412A34E0 /* VideoDecoder.swift */; };
+		21117D9DCDE320CFFFF6BC5D /* VideoRenderer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 80CF6E32E0CEFF72F427B391 /* VideoRenderer.swift */; };
+		B2FE9FEA9C22D45C12ED87D6 /* ViewerSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = 30679541FEC9D04C10A7DA86 /* ViewerSession.swift */; };
+		9DB827F5170241C79E1BB888 /* MobileHost.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3AAD671F0E7A0CC5ED6549D6 /* MobileHost.swift */; };
+		531A1DD11AEF88B456621A62 /* HostVideoEncoder.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3105C52ED279D942D14C4625 /* HostVideoEncoder.swift */; };
+		AFBB819A475DC2253F74DAC9 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 0DBBA64321860B2BF3E6E4B6 /* Assets.xcassets */; };
+		329D93FFA95B0B8BDEFA7CA2 /* EightRemoteStyle.swift in Sources */ = {isa = PBXBuildFile; fileRef = BD3CC467D1C178D1778281F1 /* EightRemoteStyle.swift */; };
+		AC284AC7D92DE4D41CE02758 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 0DBBA64321860B2BF3E6E4B6 /* Assets.xcassets */; };
+		D51DE8C9115351697BABA414 /* EightRemoteStyle.swift in Sources */ = {isa = PBXBuildFile; fileRef = BD3CC467D1C178D1778281F1 /* EightRemoteStyle.swift */; };
+		587F8AD51FC2B3B58669B4CD /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 0DBBA64321860B2BF3E6E4B6 /* Assets.xcassets */; };
+		C0E3597DF1E2B9A5CB236528 /* EightRemoteStyle.swift in Sources */ = {isa = PBXBuildFile; fileRef = BD3CC467D1C178D1778281F1 /* EightRemoteStyle.swift */; };
+		94198DB2372BF88E17915727 /* EightRemoteHelp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 04D9FDEDDF9E36FA17B70777 /* EightRemoteHelp.swift */; };
+		EB5734AA7A2F06C08CEED5F7 /* EightRemoteHelp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 04D9FDEDDF9E36FA17B70777 /* EightRemoteHelp.swift */; };
+		88624192A7E59D5D52C434F2 /* EightRemoteHelp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 04D9FDEDDF9E36FA17B70777 /* EightRemoteHelp.swift */; };
+		C070D3FA4C21F59B0D9D3A42 /* Guide.json in Resources */ = {isa = PBXBuildFile; fileRef = F9699C24C15E35DF72174264 /* Guide.json */; };
+		CF2F80EEC13554C3F2B1E659 /* Guide.json in Resources */ = {isa = PBXBuildFile; fileRef = F9699C24C15E35DF72174264 /* Guide.json */; };
+		0D58CB916BC0B5E9F1B34146 /* Guide.json in Resources */ = {isa = PBXBuildFile; fileRef = F9699C24C15E35DF72174264 /* Guide.json */; };
+		9DD7BA5EFFD21591178DCB42 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = A5EBC4321DD955851E2B50CF /* PrivacyInfo.xcprivacy */; };
+		165C55D1320D70C2343FFCD3 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = A5EBC4321DD955851E2B50CF /* PrivacyInfo.xcprivacy */; };
+		E27586151B5FED90258A2D43 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = A5EBC4321DD955851E2B50CF /* PrivacyInfo.xcprivacy */; };
+		E2417E3E3E0162F7512370CC /* ThirdPartyNotices.txt in Resources */ = {isa = PBXBuildFile; fileRef = C02650256A27D4E72011AFD1 /* ThirdPartyNotices.txt */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		04275236788ADCC44A9F7889 /* HostInput.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostInput.swift; sourceTree = "<group>"; };
+		0F21EABD8303FA7F62AB9923 /* EightRemoteHost.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = EightRemoteHost.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		166149C02A9CF23405B0F524 /* HostSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostSession.swift; sourceTree = "<group>"; };
+		30679541FEC9D04C10A7DA86 /* ViewerSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ViewerSession.swift; sourceTree = "<group>"; };
+		3105C52ED279D942D14C4625 /* HostVideoEncoder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostVideoEncoder.swift; sourceTree = "<group>"; };
+		6423E639C35478E9B235A6E9 /* EightRemoteViewerApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EightRemoteViewerApp.swift; sourceTree = "<group>"; };
+		7ED15A57E7DDDAB1B2C43711 /* SystemConfiguration.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = SystemConfiguration.framework; path = System/Library/Frameworks/SystemConfiguration.framework; sourceTree = SDKROOT; };
+		80CF6E32E0CEFF72F427B391 /* VideoRenderer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VideoRenderer.swift; sourceTree = "<group>"; };
+		894BEA39DB70BDE6A94021FD /* RemoteSurface.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteSurface.swift; sourceTree = "<group>"; };
+		8F585F8B697AE940B78A6D75 /* EightRemoteViewerMac.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = EightRemoteViewerMac.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		A90249E81F019E8BFE2BB177 /* HostCapture.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostCapture.swift; sourceTree = "<group>"; };
+		AB240D4D4C877BC33C23DFE5 /* EightRemoteViewer.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = EightRemoteViewer.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		B7F5A97550544A5F47620F0F /* CryptoSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CryptoSession.swift; sourceTree = "<group>"; };
+		BDD56AF3C1FC3A6762EA2F31 /* EightRemoteHostApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EightRemoteHostApp.swift; sourceTree = "<group>"; };
+		BF76A9B9DB107F20412A34E0 /* VideoDecoder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VideoDecoder.swift; sourceTree = "<group>"; };
+		5161C6A32ADF11E3935F867A /* DebugQuicMediaClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DebugQuicMediaClient.swift; sourceTree = "<group>"; };
+		D63CBDA76937B9F4C801DDFA /* Security.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Security.framework; path = System/Library/Frameworks/Security.framework; sourceTree = SDKROOT; };
+		E60428B749833032748E1B84 /* SecureChannel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SecureChannel.swift; sourceTree = "<group>"; };
+		E9F9726C3637970F9E38DB81 /* RustCore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RustCore.swift; sourceTree = "<group>"; };
+		F8C81DE96A79A747540ABFB1 /* Protocol.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Protocol.swift; sourceTree = "<group>"; };
+		1C19DBB87AA0F1CAEA69E330 /* DebugDatagramCodec.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DebugDatagramCodec.swift; sourceTree = "<group>"; };
+		5058A9D8D6F465B94414F47D /* DebugQuicMediaEndpoint.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DebugQuicMediaEndpoint.swift; sourceTree = "<group>"; };
+		6C96163A39800EED1A95FF77 /* DebugQuicMediaWire.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DebugQuicMediaWire.swift; sourceTree = "<group>"; };
+		D1D748AE62D2483D409FF5CF /* DebugMediaRecovery.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DebugMediaRecovery.swift; sourceTree = "<group>"; };
+		6C159DA4912854259B6714A1 /* DebugDatagramTransport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DebugDatagramTransport.swift; sourceTree = "<group>"; };
+		3AAD671F0E7A0CC5ED6549D6 /* MobileHost.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileHost.swift; sourceTree = "<group>"; };
+		0DBBA64321860B2BF3E6E4B6 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		BD3CC467D1C178D1778281F1 /* EightRemoteStyle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EightRemoteStyle.swift; sourceTree = "<group>"; };
+		04D9FDEDDF9E36FA17B70777 /* EightRemoteHelp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EightRemoteHelp.swift; sourceTree = "<group>"; };
+		F9699C24C15E35DF72174264 /* Guide.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = Guide.json; sourceTree = "<group>"; };
+		A5EBC4321DD955851E2B50CF /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
+		C02650256A27D4E72011AFD1 /* ThirdPartyNotices.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = ThirdPartyNotices.txt; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		0430B90BBEBE0FAFDDB607C3 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				AAE7A720BF0D5796092355FB /* Security.framework in Frameworks */,
+				DAECD0C8A697A2B56D432C79 /* SystemConfiguration.framework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		2B83ADF0963DDB271AF0EB47 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				0F21EABD8303FA7F62AB9923 /* EightRemoteHost.app */,
+				AB240D4D4C877BC33C23DFE5 /* EightRemoteViewer.app */,
+				8F585F8B697AE940B78A6D75 /* EightRemoteViewerMac.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		482326C7F6A8B9F4B10F6DC1 /* Shared */ = {
+			isa = PBXGroup;
+			children = (
+				B7F5A97550544A5F47620F0F /* CryptoSession.swift */,
+				F8C81DE96A79A747540ABFB1 /* Protocol.swift */,
+				E9F9726C3637970F9E38DB81 /* RustCore.swift */,
+				E60428B749833032748E1B84 /* SecureChannel.swift */,
+				6C159DA4912854259B6714A1 /* DebugDatagramTransport.swift */,
+				1C19DBB87AA0F1CAEA69E330 /* DebugDatagramCodec.swift */,
+				5058A9D8D6F465B94414F47D /* DebugQuicMediaEndpoint.swift */,
+				6C96163A39800EED1A95FF77 /* DebugQuicMediaWire.swift */,
+				D1D748AE62D2483D409FF5CF /* DebugMediaRecovery.swift */,
+			);
+			name = Shared;
+			path = apple/Shared;
+			sourceTree = "<group>";
+		};
+		647C034E15D8538756D5827E = {
+			isa = PBXGroup;
+			children = (
+				FF0CC7C4FB4BF499EBDDFA12 /* MacHost */,
+				482326C7F6A8B9F4B10F6DC1 /* Shared */,
+				39AC1E949DDF3FEA81285484 /* UI */,
+				FBF4B2614FC427DC2A18203D /* Viewer */,
+				91E15C66ABA97B51ED1298DB /* Frameworks */,
+				2B83ADF0963DDB271AF0EB47 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		91E15C66ABA97B51ED1298DB /* Frameworks */ = {
+			isa = PBXGroup;
+			children = (
+				D63CBDA76937B9F4C801DDFA /* Security.framework */,
+				7ED15A57E7DDDAB1B2C43711 /* SystemConfiguration.framework */,
+			);
+			name = Frameworks;
+			sourceTree = "<group>";
+		};
+		FBF4B2614FC427DC2A18203D /* Viewer */ = {
+			isa = PBXGroup;
+			children = (
+				6423E639C35478E9B235A6E9 /* EightRemoteViewerApp.swift */,
+				894BEA39DB70BDE6A94021FD /* RemoteSurface.swift */,
+				BF76A9B9DB107F20412A34E0 /* VideoDecoder.swift */,
+				5161C6A32ADF11E3935F867A /* DebugQuicMediaClient.swift */,
+				80CF6E32E0CEFF72F427B391 /* VideoRenderer.swift */,
+				30679541FEC9D04C10A7DA86 /* ViewerSession.swift */,
+				3AAD671F0E7A0CC5ED6549D6 /* MobileHost.swift */,
+			);
+			name = Viewer;
+			path = apple/Viewer;
+			sourceTree = "<group>";
+		};
+		FF0CC7C4FB4BF499EBDDFA12 /* MacHost */ = {
+			isa = PBXGroup;
+			children = (
+				BDD56AF3C1FC3A6762EA2F31 /* EightRemoteHostApp.swift */,
+				A90249E81F019E8BFE2BB177 /* HostCapture.swift */,
+				04275236788ADCC44A9F7889 /* HostInput.swift */,
+				C02650256A27D4E72011AFD1 /* ThirdPartyNotices.txt */,
+				166149C02A9CF23405B0F524 /* HostSession.swift */,
+				3105C52ED279D942D14C4625 /* HostVideoEncoder.swift */,
+			);
+			name = MacHost;
+			path = apple/MacHost;
+			sourceTree = "<group>";
+		};
+		39AC1E949DDF3FEA81285484 /* UI */ = {
+			isa = PBXGroup;
+			children = (
+				BD3CC467D1C178D1778281F1 /* EightRemoteStyle.swift */,
+				A5EBC4321DD955851E2B50CF /* PrivacyInfo.xcprivacy */,
+				F9699C24C15E35DF72174264 /* Guide.json */,
+				04D9FDEDDF9E36FA17B70777 /* EightRemoteHelp.swift */,
+				0DBBA64321860B2BF3E6E4B6 /* Assets.xcassets */,
+			);
+			name = UI;
+			path = apple/UI;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		450BE28374EB9C4FA109460B /* EightRemoteViewerMac */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 39D163816325BF68E04CFAFD /* Build configuration list for PBXNativeTarget "EightRemoteViewerMac" */;
+			buildPhases = (
+				10A748B041DCC67F555DA578 /* Sources */,
+				338ED971D89587AF7C66A8FA /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = EightRemoteViewerMac;
+			packageProductDependencies = (
+			);
+			productName = EightRemoteViewerMac;
+			productReference = 8F585F8B697AE940B78A6D75 /* EightRemoteViewerMac.app */;
+			productType = "com.apple.product-type.application";
+		};
+		8EBE9D0325B9073549DE12A6 /* EightRemoteHost */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 42A240A75DFD40ACC52A7440 /* Build configuration list for PBXNativeTarget "EightRemoteHost" */;
+			buildPhases = (
+				C3388FD8AC3702E75551D0EC /* Sources */,
+				0430B90BBEBE0FAFDDB607C3 /* Frameworks */,
+				062543520E9CE51E179FAF46 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = EightRemoteHost;
+			packageProductDependencies = (
+			);
+			productName = EightRemoteHost;
+			productReference = 0F21EABD8303FA7F62AB9923 /* EightRemoteHost.app */;
+			productType = "com.apple.product-type.application";
+		};
+		BE28CC2D3CCA17408E546C82 /* EightRemoteViewer */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 1F208873B123D9B12F7A2B16 /* Build configuration list for PBXNativeTarget "EightRemoteViewer" */;
+			buildPhases = (
+				02228347BC8D11F5040F3514 /* Sources */,
+				6C4148DF2A3787E9971D2AE4 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = EightRemoteViewer;
+			packageProductDependencies = (
+			);
+			productName = EightRemoteViewer;
+			productReference = AB240D4D4C877BC33C23DFE5 /* EightRemoteViewer.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		32C76457B17C2D0927AB6D53 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastUpgradeCheck = 1430;
+				TargetAttributes = {
+					450BE28374EB9C4FA109460B = {
+						ProvisioningStyle = Automatic;
+					};
+					8EBE9D0325B9073549DE12A6 = {
+						ProvisioningStyle = Automatic;
+					};
+					BE28CC2D3CCA17408E546C82 = {
+						ProvisioningStyle = Automatic;
+					};
+				};
+			};
+			buildConfigurationList = 264E91F616099AED65C1B2AF /* Build configuration list for PBXProject "EightRemote" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				Base,
+				en,
+			);
+			mainGroup = 647C034E15D8538756D5827E;
+			minimizedProjectReferenceProxies = 1;
+			preferredProjectObjectVersion = 77;
+			productRefGroup = 2B83ADF0963DDB271AF0EB47 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				8EBE9D0325B9073549DE12A6 /* EightRemoteHost */,
+				450BE28374EB9C4FA109460B /* EightRemoteViewerMac */,
+				BE28CC2D3CCA17408E546C82 /* EightRemoteViewer */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		338ED971D89587AF7C66A8FA /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				AFBB819A475DC2253F74DAC9 /* Assets.xcassets in Resources */,
+				165C55D1320D70C2343FFCD3 /* PrivacyInfo.xcprivacy in Resources */,
+				CF2F80EEC13554C3F2B1E659 /* Guide.json in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		062543520E9CE51E179FAF46 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				AC284AC7D92DE4D41CE02758 /* Assets.xcassets in Resources */,
+				E2417E3E3E0162F7512370CC /* ThirdPartyNotices.txt in Resources */,
+				9DD7BA5EFFD21591178DCB42 /* PrivacyInfo.xcprivacy in Resources */,
+				C070D3FA4C21F59B0D9D3A42 /* Guide.json in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		6C4148DF2A3787E9971D2AE4 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				587F8AD51FC2B3B58669B4CD /* Assets.xcassets in Resources */,
+				E27586151B5FED90258A2D43 /* PrivacyInfo.xcprivacy in Resources */,
+				0D58CB916BC0B5E9F1B34146 /* Guide.json in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		02228347BC8D11F5040F3514 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				C0E3597DF1E2B9A5CB236528 /* EightRemoteStyle.swift in Sources */,
+				94198DB2372BF88E17915727 /* EightRemoteHelp.swift in Sources */,
+				9DB827F5170241C79E1BB888 /* MobileHost.swift in Sources */,
+				531A1DD11AEF88B456621A62 /* HostVideoEncoder.swift in Sources */,
+				2A50C70AE8696CE8D4222393 /* CryptoSession.swift in Sources */,
+				9700DC29F0D001837B31EF83 /* EightRemoteViewerApp.swift in Sources */,
+				44D28ABF642547010C552A4D /* Protocol.swift in Sources */,
+				23CABB1E851A17D8400668CC /* RemoteSurface.swift in Sources */,
+				9B4EF6D1D176DD4259DAB080 /* SecureChannel.swift in Sources */,
+				0BCAC6D5E24AB4103D6C6DDE /* DebugDatagramTransport.swift in Sources */,
+				2A0F6CBDEF3AF019C7F98D35 /* DebugDatagramCodec.swift in Sources */,
+				F276416B6DB3C97CF46128F3 /* DebugQuicMediaEndpoint.swift in Sources */,
+				C4F71F1B7B680E48966037F4 /* DebugQuicMediaWire.swift in Sources */,
+				831B717F7326921E56251798 /* DebugMediaRecovery.swift in Sources */,
+				08B36E3F1467654C7EB4D4E8 /* VideoDecoder.swift in Sources */,
+				6AB1FABC26E6A5E413B70A9A /* DebugQuicMediaClient.swift in Sources */,
+				C65164E6C10F7CD2EFA7EE44 /* VideoRenderer.swift in Sources */,
+				90EAAE9F89878B9ED7F4450B /* ViewerSession.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		10A748B041DCC67F555DA578 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				329D93FFA95B0B8BDEFA7CA2 /* EightRemoteStyle.swift in Sources */,
+				EB5734AA7A2F06C08CEED5F7 /* EightRemoteHelp.swift in Sources */,
+				B3F60CDD2F812F6CEA528F7A /* CryptoSession.swift in Sources */,
+				6C2B139592A8A8386143B9B3 /* EightRemoteViewerApp.swift in Sources */,
+				783648B5E93E3DAAD53E63E2 /* Protocol.swift in Sources */,
+				1338EA87A8ED1E9B0F7BF9CF /* RemoteSurface.swift in Sources */,
+				D4FD06570EA3AB355E8F6167 /* SecureChannel.swift in Sources */,
+				65D85109315A8927CA303D60 /* DebugDatagramTransport.swift in Sources */,
+				827E1D38F8EFC6C8ABA40480 /* DebugDatagramCodec.swift in Sources */,
+				136022A54474A8EE05B7651F /* DebugQuicMediaEndpoint.swift in Sources */,
+				A3302504AB62A7ACF4D9B5B3 /* DebugQuicMediaWire.swift in Sources */,
+				2D1541A3A79E5A4711A1AEF1 /* DebugMediaRecovery.swift in Sources */,
+				460389E1EC4594F436277824 /* VideoDecoder.swift in Sources */,
+				0E40C8F7136AA0A1C700990D /* DebugQuicMediaClient.swift in Sources */,
+				4517F4DD30825205F3AC117A /* VideoRenderer.swift in Sources */,
+				44856D1FDDB4F1E583431273 /* ViewerSession.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		C3388FD8AC3702E75551D0EC /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				D51DE8C9115351697BABA414 /* EightRemoteStyle.swift in Sources */,
+				88624192A7E59D5D52C434F2 /* EightRemoteHelp.swift in Sources */,
+				B246CF273C37BB441CBCF4BD /* DebugQuicMediaClient.swift in Sources */,
+				B014F95F35E89FFB3C7EA9AC /* EightRemoteViewerApp.swift in Sources */,
+				BF67A0C47F04E713160F9929 /* RemoteSurface.swift in Sources */,
+				ED06DF4228E4D480ABF5768F /* VideoDecoder.swift in Sources */,
+				21117D9DCDE320CFFFF6BC5D /* VideoRenderer.swift in Sources */,
+				B2FE9FEA9C22D45C12ED87D6 /* ViewerSession.swift in Sources */,
+				89B410830FE7964F776ED6D3 /* CryptoSession.swift in Sources */,
+				CE707284EF5E66B9DA0E5811 /* EightRemoteHostApp.swift in Sources */,
+				774D5FFABD5397C1AC0AB43C /* HostCapture.swift in Sources */,
+				5199243F98CF2C31C5A07FCE /* HostInput.swift in Sources */,
+				3FFAE2713C9CFAEB05B10AFC /* HostSession.swift in Sources */,
+				3A0FC1EA6A82D4BFBB2C1F08 /* HostVideoEncoder.swift in Sources */,
+				4B3C4923BA335EFA0479B97E /* Protocol.swift in Sources */,
+				65062362087B857C13664205 /* RustCore.swift in Sources */,
+				544EC1B4D6DAAA43990CFE60 /* SecureChannel.swift in Sources */,
+				CC3D8103BA2B52732A140FE2 /* DebugDatagramTransport.swift in Sources */,
+				E56C85196C843C9A42CD7DF4 /* DebugDatagramCodec.swift in Sources */,
+				D8825B738461744CBDE10656 /* DebugQuicMediaEndpoint.swift in Sources */,
+				1F8F164C28B41D95D83520B5 /* DebugQuicMediaWire.swift in Sources */,
+				6348C67E74FE00A0EABC835A /* DebugMediaRecovery.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		1077F5F7DE924E92433A3011 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ENABLE_HARDENED_RUNTIME = YES;
+				ARCHS = arm64;
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				COMBINE_HIDPI_IMAGES = YES;
+				ENABLE_APP_SANDBOX = NO;
+				INFOPLIST_KEY_CFBundleDisplayName = 8Remote;
+				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.productivity";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				LIBRARY_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(SRCROOT)/target/release",
+				);
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-leightremote_core",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.eightremote.host;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) EIGHTREMOTE_UNIFIED_MAC";
+				PRODUCT_NAME = EightRemoteHost;
+				SDKROOT = macosx;
+			};
+			name = Release;
+		};
+		25E298C784CD2BE1BA831C03 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				CODE_SIGN_STYLE = Automatic;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 1;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"DEBUG=1",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_NSHumanReadableCopyright = "Copyright 2026 8Remote";
+				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "8Remote connects your paired devices to share your Mac screen and remote input.";
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MACOSX_DEPLOYMENT_TARGET = 15.0;
+				MARKETING_VERSION = 0.1.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		4A92579BF0D2F4E186865A35 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ARCHS = arm64;
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				COMBINE_HIDPI_IMAGES = YES;
+				ENABLE_APP_SANDBOX = NO;
+				INFOPLIST_KEY_CFBundleDisplayName = "8Remote Viewer";
+				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.productivity";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.eightremote.viewer.mac;
+				PRODUCT_NAME = EightRemoteViewerMac;
+				SDKROOT = macosx;
+			};
+			name = Debug;
+		};
+		589729498C9CAE602C78EE68 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+
+				INFOPLIST_KEY_CFBundleDisplayName = 8Remote;
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_UIRequiresFullScreen = NO;
+				INFOPLIST_FILE = "apple/iOSViewer-Info.plist";
+				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.eightremote.viewer;
+				PRODUCT_NAME = EightRemoteViewer;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		5BA51D99C42D6A8CCEDCBB55 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ARCHS = arm64;
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				COMBINE_HIDPI_IMAGES = YES;
+				ENABLE_APP_SANDBOX = NO;
+				INFOPLIST_KEY_CFBundleDisplayName = 8Remote;
+				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.productivity";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				LIBRARY_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(SRCROOT)/target/release",
+				);
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-leightremote_core",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.eightremote.host;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) EIGHTREMOTE_UNIFIED_MAC";
+				PRODUCT_NAME = EightRemoteHost;
+				SDKROOT = macosx;
+			};
+			name = Debug;
+		};
+		86BE2036089053705E8F3DBC /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ARCHS = arm64;
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				COMBINE_HIDPI_IMAGES = YES;
+				ENABLE_APP_SANDBOX = NO;
+				INFOPLIST_KEY_CFBundleDisplayName = "8Remote Viewer";
+				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.productivity";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.eightremote.viewer.mac;
+				PRODUCT_NAME = EightRemoteViewerMac;
+				SDKROOT = macosx;
+			};
+			name = Release;
+		};
+		BF6CF922E5CAD58333FE88D6 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				CODE_SIGN_STYLE = Automatic;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 1;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_NSHumanReadableCopyright = "Copyright 2026 8Remote";
+				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "8Remote connects your paired devices to share your Mac screen and remote input.";
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MACOSX_DEPLOYMENT_TARGET = 15.0;
+				MARKETING_VERSION = 0.1.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
+		EE6FB8594C4FDF42F7DEB092 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				EXCLUDED_SOURCE_FILE_NAMES = "MobileHost.swift HostVideoEncoder.swift";
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+
+				INFOPLIST_KEY_CFBundleDisplayName = 8Remote;
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_UIRequiresFullScreen = NO;
+				INFOPLIST_FILE = "apple/iOSViewer-Info.plist";
+				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.eightremote.viewer;
+				PRODUCT_NAME = EightRemoteViewer;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		1F208873B123D9B12F7A2B16 /* Build configuration list for PBXNativeTarget "EightRemoteViewer" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				589729498C9CAE602C78EE68 /* Debug */,
+				EE6FB8594C4FDF42F7DEB092 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		264E91F616099AED65C1B2AF /* Build configuration list for PBXProject "EightRemote" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				25E298C784CD2BE1BA831C03 /* Debug */,
+				BF6CF922E5CAD58333FE88D6 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		39D163816325BF68E04CFAFD /* Build configuration list for PBXNativeTarget "EightRemoteViewerMac" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				4A92579BF0D2F4E186865A35 /* Debug */,
+				86BE2036089053705E8F3DBC /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		42A240A75DFD40ACC52A7440 /* Build configuration list for PBXNativeTarget "EightRemoteHost" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				5BA51D99C42D6A8CCEDCBB55 /* Debug */,
+				1077F5F7DE924E92433A3011 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = 32C76457B17C2D0927AB6D53 /* Project object */;
+}

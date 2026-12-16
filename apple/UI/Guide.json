@@ -1,0 +1,78 @@
+{
+  "privacy": {
+    "title": "Privacy policy",
+    "intro": "8Remote connects devices you choose. The developer does not receive your remote screen, keystrokes, pairing keys, or an analytics feed when you use the apps.",
+    "sections": [
+      [
+        "What travels between devices",
+        "When you share, the Mac streams its main display to the connected viewer. Anything visible on that display, including notifications and private documents, may be visible to the viewer. When you allow remote input, the viewer can send pointer movements, taps, scrolling, key events and text to the Mac. The apps do not save a recording of your session or keep a history of what you type."
+      ],
+      [
+        "Pairing and permissions",
+        "The Mac uses Screen Recording permission to share its display. Accessibility permission lets the Mac apply remote input when you allow it. Local Network access lets the apps connect to nearby devices. The iPhone or iPad camera is optional and reads pairing QR codes on the device. 8Remote does not save or upload camera images. You can paste an invite instead."
+      ],
+      [
+        "Invites and your clipboard",
+        "An invite is a credential. Copying one puts it on the system clipboard. Other apps with clipboard access, clipboard managers and devices using Universal Clipboard may receive it. The Mac tries to clear its own unchanged invite after two minutes. This does not revoke the invite or remove other copies. Paste only into a trusted viewer."
+      ],
+      [
+        "What stays on your devices",
+        "The apps store preferences such as video quality and connection options locally. The Mac can remember its VPN address and port. Saved names, pairing credentials and local routes are kept in the device Keychain. The Mac may store a local marker to clear an invite left on the clipboard after an unexpected quit. Performance counters are computed locally. The developer runs no account service, advertising SDK, or usage analytics service for these apps."
+      ],
+      [
+        "Connections and services you choose",
+        "8Remote encrypts session content between paired devices. Local networks, VPN providers and a relay you configure can observe connection metadata such as addresses, timing and traffic volume. A relay can also see a routing ticket. Use a relay only on a trusted private network. The developer does not run a public relay. A VPN or relay operator’s own data practices apply."
+      ],
+      [
+        "Ending access and deleting data",
+        "Disconnect ends the current viewing session. For a saved pairing, use Stop Sharing on the Mac to pause access, or Reset Pairing to revoke all copies of that pairing. Use Forget on each viewer to remove its saved entry. Turning off remote input keeps the session view-only. You can revoke permissions in system settings. Remove saved entries before uninstalling because Keychain items can outlive an installation."
+      ],
+      [
+        "Support and this website",
+        "Opening a website or creating a support issue is optional. GitHub hosts the site and processes visitors’ network requests. A public issue can show your GitHub username and anything you choose to share. The maintainer uses reports to answer questions and fix problems. GitHub may retain reports and revisions. Never include an invite, QR code, private screen, credentials or network addresses. For a privacy request, use the support page to request contact without posting personal details."
+      ],
+      [
+        "Scope and changes",
+        "This policy covers the 8Remote apps for iPhone, iPad and Mac. It also describes the support site. Updates will appear on this page with a revised date."
+      ]
+    ]
+  },
+  "support": {
+    "title": "Help & support",
+    "intro": "Start with 8Remote on an Apple silicon Mac running macOS 15 or later and an iPhone or iPad running iOS or iPadOS 17 or later. Keep the Mac awake and unlocked.",
+    "sections": [
+      [
+        "Connect for the first time",
+        "Put both devices on the same trusted network. Open 8Remote on the Mac, select Share, and grant Screen Recording when prompted. Reopen the app if macOS asks. Select Start Sharing, then QR Code. In Hosts on the viewer, tap the scanner beside the invite field (use the plus button if needed). Scanning a valid code starts the connection. You can also choose Copy Invite on the Mac, paste it into the viewer and choose Connect. Allow Local Network access when prompted."
+      ],
+      [
+        "Control the Mac",
+        "On the Mac, allow Accessibility access for 8Remote and turn on Allow remote input. Tap to click, drag to select, scroll with two fingers, or tap with two fingers for a secondary click. Open Keyboard for text and special keys. You can also use a compatible physical keyboard or pointer. The Mac always controls whether remote input is allowed."
+      ],
+      [
+        "Move around a larger screen",
+        "Use the zoom controls to enlarge text. Turn on Pan to move the picture locally, then turn it off to control the Mac. Fit resets the view. Trackpad mode lets you move the pointer with one finger and tap to click. Look in the extra controls menu on a small screen."
+      ],
+      [
+        "Reconnect away from home",
+        "Install and connect Tailscale separately on both devices. Before starting a new share on the Mac, open Connection and enable Reusable connection over Tailscale. Connect with the new invite, then choose Save Mac. Later, choose Connect beside that Mac. For a direct local route, enable Allow local connections on the Mac and Prefer local network on the viewer. The Mac must stay awake, unlocked and sharing."
+      ],
+      [
+        "If you can’t connect",
+        "Check that the Mac still shows Stop Sharing. Verify Local Network access on the viewer. Guest networks can block connections between devices. For one-time sharing, end the old session, start sharing again and use a fresh invite. For a saved Mac, check the VPN on both devices. If you reset pairing, forget the old entry and pair again."
+      ],
+      [
+        "If the screen is blank or controls do nothing",
+        "Check Screen Recording on the Mac, then quit and reopen 8Remote if prompted. If you can see the Mac but can’t click, check Allow remote input, Accessibility and Pan. If motion is uneven, try Balanced at 60 fps in the Mac video settings before you start sharing."
+      ],
+      [
+        "Disconnect or revoke access",
+        "Use Disconnect on the viewer. To pause all access, select Stop Sharing on the Mac. A reusable invite remains valid until you use Reset Pairing on the Mac. If an invite was exposed, stop sharing immediately and reset any reusable pairing. Forget removes the local saved entry only."
+      ],
+      [
+        "Contact the maintainer",
+        "Use the support link below for the 8Remote project on GitHub. Include your device type, OS version, app version, and the steps that trigger the problem. GitHub issues are public when the repository is public. Leave out invitations, QR codes, addresses, private screenshots, passwords and keys. For a privacy question, request contact without including personal details."
+      ]
+    ]
+  }
+}
