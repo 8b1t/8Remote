@@ -3,10 +3,10 @@
 Requires macOS 15 or later on a Mac with Apple silicon.
 
 1. Drag 8Remote into Applications, then eject the disk image.
-2. Open 8Remote from Applications. Choose Share to show this Mac, or Connect to view another Mac.
-3. To share, grant Screen Recording when prompted. Reopen 8Remote if macOS requests it.
-4. Select Start Sharing. On a trusted local network, choose QR Code and scan it inside 8Remote on an iPhone or iPad. You can also copy the invite to the viewer.
-5. To enable control, grant Accessibility access and turn on Allow remote input on the sharing Mac. Leave it off for view-only sessions.
+2. Open 8Remote from Applications. The first time, macOS asks you to confirm opening an app downloaded from the internet; choose Open. Choose Share to show this Mac, or Connect to view another Mac.
+3. To share, grant Screen Recording when prompted. Reopen 8Remote if macOS requests it. macOS may ask again from time to time whether 8Remote can keep recording the screen; someone at the Mac has to allow it.
+4. Select Start Sharing. On a trusted local network, choose QR Code and scan it inside 8Remote on an iPhone or iPad. You can also copy the invite to the viewer. One-time sharing needs private IPv4 addresses (10.x, 172.16-31.x or 192.168.x) on a network that lets devices reach each other; guest and public networks often block this.
+5. To enable control, allow 8Remote to control the Mac and turn on Allow remote input on the sharing Mac. Leave it off for view-only sessions. In System Settings > Privacy & Security the permission is Accessibility on macOS 15 and 26, and Device Control and Data Access on macOS 27.0 to 27.2. On macOS 27.3 and later, open System & App Protection Override, click +, choose 8Remote and allow it to control this Mac. 8Remote has been tested on macOS 15; the steps for macOS 26 and 27 come from Apple's notes and developer reports and have not been tested.
 
 Anyone with a valid invite and a route to your Mac can attempt to connect. Keep invites and QR codes private. Stop Sharing pauses access. Reset Pairing revokes a reusable pairing.
 

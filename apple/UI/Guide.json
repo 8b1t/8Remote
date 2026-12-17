@@ -9,7 +9,7 @@
       ],
       [
         "Pairing and permissions",
-        "The Mac uses Screen Recording permission to share its display. Accessibility permission lets the Mac apply remote input when you allow it. Local Network access lets the apps connect to nearby devices. The iPhone or iPad camera is optional and reads pairing QR codes on the device. 8Remote does not save or upload camera images. You can paste an invite instead."
+        "The Mac uses Screen Recording permission to share its display. The control permission (Accessibility, or on newer macOS Device Control and Data Access or System & App Protection Override) lets the Mac apply remote input when you allow it. Local Network access lets the apps connect to nearby devices. The iPhone or iPad camera is optional and reads pairing QR codes on the device. 8Remote does not save or upload camera images. You can paste an invite instead."
       ],
       [
         "Invites and your clipboard",
@@ -21,7 +21,7 @@
       ],
       [
         "Connections and services you choose",
-        "8Remote encrypts session content between paired devices. Local networks, VPN providers and a relay you configure can observe connection metadata such as addresses, timing and traffic volume. A relay can also see a routing ticket. Use a relay only on a trusted private network. The developer does not run a public relay. A VPN or relay operator’s own data practices apply."
+        "8Remote encrypts session content between paired devices. Local networks, VPN providers such as Tailscale, and a relay you configure can observe connection metadata such as addresses, timing and traffic volume. A relay can also see a routing ticket. Use a relay only on a trusted private network. The developer does not run a public relay. A VPN or relay operator’s own data practices apply."
       ],
       [
         "Ending access and deleting data",
@@ -43,11 +43,11 @@
     "sections": [
       [
         "Connect for the first time",
-        "Put both devices on the same trusted network. Open 8Remote on the Mac, select Share, and grant Screen Recording when prompted. Reopen the app if macOS asks. Select Start Sharing, then QR Code. In Hosts on the viewer, tap the scanner beside the invite field (use the plus button if needed). Scanning a valid code starts the connection. You can also choose Copy Invite on the Mac, paste it into the viewer and choose Connect. Allow Local Network access when prompted."
+        "Put both devices on the same trusted Wi-Fi or Ethernet network. One-time sharing needs private IPv4 addresses (10.x, 172.16–31.x or 192.168.x) and a network that lets devices reach each other; guest and public networks often block this. Open 8Remote on the Mac, select Share, and grant Screen Recording when prompted. Reopen the app if macOS asks. Select Start Sharing, then QR Code. In Hosts on the viewer, tap the scanner beside the invite field (use the plus button if needed). Scanning a valid code starts the connection. You can also choose Copy Invite on the Mac, paste it into the viewer and choose Connect. Allow Local Network access when prompted."
       ],
       [
         "Control the Mac",
-        "On the Mac, allow Accessibility access for 8Remote and turn on Allow remote input. Tap to click, drag to select, scroll with two fingers, or tap with two fingers for a secondary click. Open Keyboard for text and special keys. You can also use a compatible physical keyboard or pointer. The Mac always controls whether remote input is allowed."
+        "On the Mac, allow 8Remote to control the Mac, then turn on Allow remote input. In Privacy & Security this is Accessibility on macOS 15 and 26, and Device Control and Data Access on macOS 27.0 to 27.2. On macOS 27.3 and later, open System & App Protection Override, click +, choose 8Remote and allow it to control this Mac; macOS may ask for your password and may show an indicator while 8Remote is controlling the Mac. 8Remote has been tested on macOS 15; the steps for macOS 26 and 27 come from Apple's notes and developer reports. Tap to click, drag to select, scroll with two fingers, or tap with two fingers for a secondary click. Open Keyboard for text and special keys. You can also use a compatible physical keyboard or pointer. The Mac always controls whether remote input is allowed."
       ],
       [
         "Move around a larger screen",
@@ -59,11 +59,11 @@
       ],
       [
         "If you can’t connect",
-        "Check that the Mac still shows Stop Sharing. Verify Local Network access on the viewer. Guest networks can block connections between devices. For one-time sharing, end the old session, start sharing again and use a fresh invite. For a saved Mac, check the VPN on both devices. If you reset pairing, forget the old entry and pair again."
+        "Check that the Mac still shows Stop Sharing. Verify Local Network access on the viewer. Guest networks can block connections between devices. If the Mac asks you to connect to a local network or says its network address is not private, one-time sharing cannot run on that network (for example one with only IPv6 or public addresses); use another network, or a reusable connection over Tailscale. For one-time sharing, end the old session, start sharing again and use a fresh invite. For a saved Mac, check the VPN on both devices. If you reset pairing, forget the old entry and pair again."
       ],
       [
         "If the screen is blank or controls do nothing",
-        "Check Screen Recording on the Mac, then quit and reopen 8Remote if prompted. If you can see the Mac but can’t click, check Allow remote input, Accessibility and Pan. If motion is uneven, try Balanced at 60 fps in the Mac video settings before you start sharing."
+        "Check Screen Recording on the Mac, then quit and reopen 8Remote if prompted. macOS may ask again from time to time whether 8Remote can keep recording the screen; someone at the Mac has to allow it. If you can see the Mac but can’t click, check Allow remote input, the control permission shown under Permissions on the Mac, and Pan. If motion is uneven, try Balanced at 60 fps in the Mac video settings before you start sharing."
       ],
       [
         "Disconnect or revoke access",

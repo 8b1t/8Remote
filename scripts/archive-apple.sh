@@ -22,11 +22,12 @@ case "$1" in
         [[ ! -e "$target" ]] || { echo "Archive exists. Move it to a backup first."; exit 1; }
         identity=$(security find-identity -v -p codesigning | awk -v t="($team)" '/"Developer ID Application:/ && index($0, t) { print $2 }')
         [[ "$identity" =~ ^[A-Fa-f0-9]{40}$ ]] || { echo "A unique matching Developer ID Application identity is required." >&2; exit 1; }
-        python3 scripts/make-mac-notices.py --check
         # Rust panic locations can otherwise carry the absolute checkout path into
         # the distributed Mach-O. The encoded form preserves paths containing spaces.
         CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$PWD=." \
           cargo build --locked --offline --release -p eightremote-core
+        # The notices are checked against the crates this build bundled, the standard library's included.
+        python3 scripts/make-mac-notices.py --check
         xcodebuild -scheme EightRemoteHost -destination 'generic/platform=macOS' -derivedDataPath .build/ship/Mac \
           -archivePath "$target" DEVELOPMENT_TEAM="$team" CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY="$identity" \
           ENABLE_HARDENED_RUNTIME=YES OTHER_CODE_SIGN_FLAGS=--timestamp PRODUCT_NAME=8Remote PRODUCT_MODULE_NAME=EightRemoteHost \

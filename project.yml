@@ -33,6 +33,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.eightremote.host
         PRODUCT_NAME: EightRemoteHost
+        INFOPLIST_FILE: apple/MacHost-Info.plist
         INFOPLIST_KEY_CFBundleDisplayName: 8Remote
         SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) EIGHTREMOTE_UNIFIED_MAC"
         INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.productivity
