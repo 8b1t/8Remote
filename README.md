@@ -8,9 +8,9 @@ Control a Mac from your iPhone, iPad or another Mac. Share one display, pair wit
 
 ## Use the apps
 
-1. Open **Share** on the Mac. Grant Screen Recording, then choose **Start Sharing** on a trusted local network.
+1. Open **Share** on the Mac. Grant Screen Recording, then choose **Start Sharing** on a trusted local network. One-time sharing needs private IPv4 addresses on a network that lets devices reach each other.
 2. Show **QR Code** and scan it inside 8Remote on your iPhone or iPad. Alternatively, choose **Copy Invite** and paste it into the viewer.
-3. To control the Mac, grant Accessibility and enable **Allow remote input**. Tap to click, drag to select, scroll with two fingers, or use a compatible keyboard and pointer. The Mac can keep a session view-only.
+3. To control the Mac, allow 8Remote to control it and enable **Allow remote input**. The permission is Accessibility on macOS 15 and 26, Device Control and Data Access on macOS 27.0 to 27.2, and System & App Protection Override (added with **+**) on macOS 27.3 and later. Tap to click, drag to select, scroll with two fingers, or use a compatible keyboard and pointer. The Mac can keep a session view-only.
 4. Choose **Disconnect** on the viewer to end a session. Choose **Stop Sharing** on the Mac to stop listening.
 
 For later access, connect both devices to your own Tailscale network. Enable the reusable pairing option on the Mac before starting a share, pair once, then choose **Save Mac**. The Mac must remain awake, unlocked and sharing. **Forget** removes a saved entry from one viewer. **Reset Pairing** on the Mac revokes the reusable pairing everywhere.

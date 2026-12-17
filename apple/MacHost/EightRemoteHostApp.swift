@@ -457,7 +457,7 @@ private extension HostView {
                     Text("Allow remote input")
                         .font(.subheadline.weight(.semibold))
                     if !session.canControl {
-                        Text("Needs Accessibility permission.")
+                        Text("Needs \(HostInputPermission.listName()) permission.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     } else if session.syntheticVideoRequested {
@@ -533,9 +533,10 @@ private extension HostView {
                                   purpose: "Required to share this Mac's screen.",
                                   request: session.requestCapturePermission, pane: "Privacy_ScreenCapture")
                     Divider().opacity(0.45)
-                    permissionRow("Accessibility", granted: session.canControl,
-                                  purpose: "Required for remote input.",
-                                  request: session.requestControlPermission, pane: "Privacy_Accessibility")
+                    permissionRow(HostInputPermission.listName(), granted: session.canControl,
+                                  purpose: HostInputPermission.guidance(),
+                                  request: session.requestControlPermission,
+                                  pane: HostInputPermission.settingsPane())
                 }
             }
 
@@ -634,7 +635,7 @@ private extension HostView {
     }
 
     private func permissionRow(_ title: String, granted: Bool, purpose: String,
-                               request: @escaping () -> Void, pane: String) -> some View {
+                               request: @escaping () -> Void, pane: String?) -> some View {
         HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(title).font(.subheadline)

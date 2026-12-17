@@ -267,6 +267,19 @@ private actor ViewerSavedHosts {
     }
 }
 
+// BEGIN ViewerScenePolicy
+/// Whether the Viewer keeps its connection in a scene phase. iOS makes the scene inactive while a system
+/// alert is up (the first-run Local Network and camera questions), and for Control Center and the app
+/// switcher; closing the connection then cancelled the first connection a scanned invite started. On iOS
+/// the connection therefore ends only in the background. Pressed keys and buttons are still released as
+/// soon as the scene deactivates (RemoteSurface). On the Mac the connection still follows the active scene.
+enum ViewerScenePolicy {
+    static func keepsConnection(_ phase: ScenePhase, iOS: Bool) -> Bool {
+        iOS ? phase != .background : phase == .active
+    }
+}
+// END ViewerScenePolicy
+
 enum ViewerRoutePersistence {
     static func update(pairing: SavedHost, routes: [LocalRouteCandidate], updatedAt: Date) async {
         await ViewerSavedHosts.shared.updateLocalRoutes(pairing: pairing, routes: routes, updatedAt: updatedAt)
@@ -521,8 +534,10 @@ struct ViewerWindow: View {
                 #endif
                 #if os(iOS)
                 if phase == .background { showingQRScanner = false }
+                session.setSceneActive(ViewerScenePolicy.keepsConnection(phase, iOS: true))
+                #else
+                session.setSceneActive(ViewerScenePolicy.keepsConnection(phase, iOS: false))
                 #endif
-                session.setSceneActive(phase == .active)
                 if phase == .active { loadSavedHosts() }
             }
             .onDisappear {

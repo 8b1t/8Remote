@@ -859,6 +859,41 @@ final class HostSystemStopWatch: NSObject {
 }
 // END HostSystemStopEvents
 
+// BEGIN HostInputPermission
+/// The permission remote input needs, and where macOS keeps it. macOS 27.0 renamed the Accessibility list
+/// "Device Control and Data Access". macOS 27.3 moved apps that control the Mac to "System & App Protection
+/// Override", which holds both Accessibility trust and the permission to post input events, and there the
+/// request shows no prompt: the user adds the app with +. Only macOS 15 has been tested; the 27.x names and
+/// steps come from Apple's notes and developer reports, not from a run on those versions. Developers report that
+/// the PostEvent preflight can keep the answer from launch, so a grant made there may show only after a relaunch.
+enum HostInputPermission {
+    /// Whether macOS lets this app post the viewer's keyboard and mouse events. Either service allows posting,
+    /// and the system still decides each event, so this check decides only what the Host offers.
+    static func granted() -> Bool { AXIsProcessTrusted() || CGPreflightPostEventAccess() }
+
+    static func listName(_ version: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion) -> String {
+        if usesOverrideList(version) { return "System & App Protection Override" }
+        return version.majorVersion >= 27 ? "Device Control and Data Access" : "Accessibility"
+    }
+
+    /// The Privacy & Security section to open; nil opens Privacy & Security itself.
+    static func settingsPane(_ version: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion) -> String? {
+        usesOverrideList(version) ? nil : "Privacy_Accessibility"
+    }
+
+    static func guidance(_ version: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion) -> String {
+        guard usesOverrideList(version) else { return "Required for remote input." }
+        return "Required for remote input. Click Request, then in Privacy & Security open System & App Protection "
+            + "Override, click +, choose 8Remote and allow it to control this Mac. If 8Remote still shows as not "
+            + "allowed, quit and reopen it."
+    }
+
+    private static func usesOverrideList(_ version: OperatingSystemVersion) -> Bool {
+        version.majorVersion > 27 || (version.majorVersion == 27 && version.minorVersion >= 3)
+    }
+}
+// END HostInputPermission
+
 /// A single bounded worker for an initial fixed-port conflict. Its caller owns
 /// listener identity, exact bind parameters, and the readiness/stop lifecycle.
 @MainActor
@@ -1094,7 +1129,7 @@ final class HostSession: ObservableObject {
     @Published private(set) var resettingPairing = false
     @Published private(set) var isQuitting = false
     @Published private(set) var canCapture = CGPreflightScreenCaptureAccess()
-    @Published private(set) var canControl = AXIsProcessTrusted()
+    @Published private(set) var canControl = HostInputPermission.granted()
     @Published private(set) var controlEnabled = false
     /// Remote input was turned off because macOS could not create a keyboard or mouse event.
     @Published private(set) var inputEventFailed = false
@@ -1394,7 +1429,7 @@ final class HostSession: ObservableObject {
         #if DEBUG
         let controlCheckStart = trace.map { _ in DispatchTime.now().uptimeNanoseconds }
         #endif
-        let controlAllowed = AXIsProcessTrusted()
+        let controlAllowed = HostInputPermission.granted()
         #if DEBUG
         if let controlCheckStart { trace?.recordMainWork(kind: 2, startNs: controlCheckStart) }
         #endif
@@ -1425,8 +1460,9 @@ final class HostSession: ObservableObject {
         refreshPermissions()
     }
 
-    func openSettings(_ pane: String) {
-        guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?" + pane) else { return }
+    func openSettings(_ pane: String?) {
+        let section = pane.map { "?" + $0 } ?? ""
+        guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.security" + section) else { return }
         NSWorkspace.shared.open(url)
     }
 
@@ -1443,7 +1479,7 @@ final class HostSession: ObservableObject {
             return
         }
         #endif
-        let allowed = enabled && sharing && canControl && AXIsProcessTrusted()
+        let allowed = enabled && sharing && canControl && HostInputPermission.granted()
         if controlEnabled != allowed {
             inputDelivery?.controlChanged()
             HostLifecycleLog.record(.remoteInputChanged, allowed ? 1 : 0)
@@ -1877,7 +1913,7 @@ final class HostSession: ObservableObject {
         }
         tearDownCandidate()
         invite = listenerInvite
-        if !AXIsProcessTrusted() {
+        if !HostInputPermission.granted() {
             canControl = false
             setControlEnabled(false)
         }
@@ -3078,7 +3114,7 @@ final class HostSession: ObservableObject {
         let repeatedBackspace = input?.observeValidatedInput(decoded) ?? false
         if decoded.kind == "scroll" { inputSample.scrolls += 1 }
         guard delivery.permitsPosting(ticket), controlEnabled, hasSentFrame else { return }
-        guard AXIsProcessTrusted() else {
+        guard HostInputPermission.granted() else {
             canControl = false
             setControlEnabled(false)
             return
