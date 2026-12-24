@@ -220,7 +220,7 @@ func encodeQRMatrix(text string) ([][]bool, error) {
 
 	for _, r0 := range spec.alignCenters {
 		for _, c0 := range spec.alignCenters {
-			if reserved[r0][c0] {
+			if (r0 == 6 && c0 == 6) || (r0 == 6 && c0 == n-7) || (r0 == n-7 && c0 == 6) {
 				continue
 			}
 			for dr := -2; dr <= 2; dr++ {
@@ -352,20 +352,23 @@ func applyFormatBits(m [][]bool, mask int) {
 	}
 	bits := ((data << 10) | rem) ^ 0x5412
 	n := len(m)
+	bit := func(pos int) bool { return ((bits >> pos) & 1) != 0 }
+	// Copy 1 (around top-left finder): bits 14..9, 8, 7, 6, 5..0.
 	for i := 0; i <= 5; i++ {
-		m[8][i] = ((bits >> i) & 1) != 0
+		m[8][i] = bit(14 - i)
 	}
-	m[8][7] = ((bits >> 6) & 1) != 0
-	m[8][8] = ((bits >> 7) & 1) != 0
-	m[7][8] = ((bits >> 8) & 1) != 0
-	for i := 9; i < 15; i++ {
-		m[14-i][8] = ((bits >> i) & 1) != 0
+	m[8][7] = bit(8)
+	m[8][8] = bit(7)
+	m[7][8] = bit(6)
+	for i := 0; i <= 5; i++ {
+		m[5-i][8] = bit(5 - i)
+	}
+	// Copy 2 (bottom-left 7 bits 14..8; top-right 8 bits 7..0). (n-8, 8) stays dark.
+	for i := 0; i < 7; i++ {
+		m[n-1-i][8] = bit(14 - i)
 	}
 	for i := 0; i < 8; i++ {
-		m[n-1-i][8] = ((bits >> i) & 1) != 0
-	}
-	for i := 8; i < 15; i++ {
-		m[8][n-15+i] = ((bits >> i) & 1) != 0
+		m[8][n-8+i] = bit(7 - i)
 	}
 }
 
@@ -420,14 +423,18 @@ func qrPenalty(m [][]bool) int {
 	return penalty
 }
 
-// RenderTerminalQR renders a high-contrast inverted/standard white-quiet-zone QR code using Unicode half blocks.
+// RenderTerminalQR renders a scannable QR code with an ISO 4-module quiet zone using Unicode half blocks.
 func RenderTerminalQR(text string) (string, error) {
+	return renderTerminalQR(text, consoleSupportsANSI())
+}
+
+func renderTerminalQR(text string, useANSI bool) (string, error) {
 	m, err := encodeQRMatrix(text)
 	if err != nil {
 		return "", err
 	}
 	n := len(m)
-	quiet := 2
+	quiet := 4
 	total := n + quiet*2
 	isDark := func(r, c int) bool {
 		r -= quiet
@@ -437,26 +444,44 @@ func RenderTerminalQR(text string) (string, error) {
 		}
 		return m[r][c]
 	}
-	// In terminal with dark background: foreground = bright white, background = black.
-	// Using "white" cells for light modules and spaces for dark modules makes a crisp black-on-white scannable QR!
 	var sb strings.Builder
 	for r := 0; r < total; r += 2 {
+		if useANSI {
+			// Black foreground on bright white background avoids dark line-spacing hairlines.
+			sb.WriteString("\x1b[30;107m")
+		}
 		for c := 0; c < total; c++ {
-			topLight := !isDark(r, c)
-			botLight := true
+			topDark := isDark(r, c)
+			botDark := false
 			if r+1 < total {
-				botLight = !isDark(r+1, c)
+				botDark = isDark(r+1, c)
 			}
-			switch {
-			case topLight && botLight:
-				sb.WriteRune('█')
-			case topLight && !botLight:
-				sb.WriteRune('▀')
-			case !topLight && botLight:
-				sb.WriteRune('▄')
-			default:
-				sb.WriteRune(' ')
+			if useANSI {
+				switch {
+				case topDark && botDark:
+					sb.WriteRune('█')
+				case topDark && !botDark:
+					sb.WriteRune('▀')
+				case !topDark && botDark:
+					sb.WriteRune('▄')
+				default:
+					sb.WriteRune(' ')
+				}
+			} else {
+				switch {
+				case !topDark && !botDark:
+					sb.WriteRune('█')
+				case !topDark && botDark:
+					sb.WriteRune('▀')
+				case topDark && !botDark:
+					sb.WriteRune('▄')
+				default:
+					sb.WriteRune(' ')
+				}
 			}
+		}
+		if useANSI {
+			sb.WriteString("\x1b[0m")
 		}
 		sb.WriteByte('\n')
 	}

@@ -17,6 +17,11 @@ func (w *WindowsInput) ReleaseAll()        {}
 func preparePlatformConsole()           {}
 func pauseBeforeExitOnWindows(HostConfig) {}
 
+func consoleSupportsANSI() bool {
+	fi, err := os.Stdout.Stat()
+	return err == nil && (fi.Mode()&os.ModeCharDevice) != 0
+}
+
 func newPlatformKeepAwake(enabled bool) (*KeepAwake, error) {
 	return startKeepAwake(enabled, nil)
 }

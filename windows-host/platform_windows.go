@@ -20,7 +20,10 @@ var (
 	procSetConsoleMode          = modKernel32.NewProc("SetConsoleMode")
 	procSetConsoleOutputCP      = modKernel32.NewProc("SetConsoleOutputCP")
 	procSetThreadExecutionState = modKernel32.NewProc("SetThreadExecutionState")
+	consoleANSI                 bool
 )
+
+func consoleSupportsANSI() bool { return consoleANSI }
 
 func newPlatformKeepAwake(enabled bool) (*KeepAwake, error) {
 	return startKeepAwake(enabled, func(flags uint32) uint32 {
@@ -41,7 +44,10 @@ func preparePlatformConsole() {
 		var mode uint32
 		r, _, _ := procGetConsoleMode.Call(h, uintptr(unsafe.Pointer(&mode)))
 		if r != 0 {
-			_, _, _ = procSetConsoleMode.Call(h, uintptr(mode|0x0004)) // ENABLE_VIRTUAL_TERMINAL_PROCESSING
+			r2, _, _ := procSetConsoleMode.Call(h, uintptr(mode|0x0004)) // ENABLE_VIRTUAL_TERMINAL_PROCESSING
+			if r2 != 0 {
+				consoleANSI = true
+			}
 		}
 	}
 }
