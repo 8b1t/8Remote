@@ -22,6 +22,7 @@ type HostConfig struct {
 	Bitrate            int
 	Profile            string
 	AllowInput         bool
+	KeepAwake          bool
 	RelayAddress       string
 	NoQR               bool
 	NoPause            bool
@@ -97,6 +98,7 @@ func main() {
 	bitrateFlag := flag.Int("bitrate", 0, "Optional bitrate override in Mbps (2..48)")
 	profileFlag := flag.String("profile", "high", "H.264 profile: high, main, or base")
 	allowInputFlag := flag.Bool("allow-input", false, "Allow remote mouse/keyboard input from authenticated viewer")
+	keepAwakeFlag := flag.Bool("keep-awake", false, "Keep this PC and its display awake while sharing")
 	relayFlag := flag.String("relay", "", "Optional 8Remote relay host:port instead of direct TCP listener")
 	noQRFlag := flag.Bool("no-qr", false, "Do not print terminal QR code")
 	noPauseFlag := flag.Bool("no-pause", false, "Exit immediately on disconnect or error without waiting for Enter")
@@ -166,6 +168,7 @@ func main() {
 		Bitrate:        bitrate,
 		Profile:        prof,
 		AllowInput:     *allowInputFlag,
+		KeepAwake:      *keepAwakeFlag,
 		RelayAddress:   strings.TrimSpace(*relayFlag),
 		NoQR:           *noQRFlag,
 		NoPause:        *noPauseFlag,
@@ -177,31 +180,42 @@ func main() {
 	input := NewWindowsInput()
 	defer input.ReleaseAll()
 
+	awake, awakeErr := newPlatformKeepAwake(cfg.KeepAwake)
+	defer awake.Release()
+	if awakeErr != nil {
+		hostLogf("Warning: could not enable keep-awake: %v", awakeErr)
+	} else if awake.Active() {
+		hostLogf("Keep awake enabled (preventing idle display and system sleep)")
+	}
+
 	defer func() {
 		if r := recover(); r != nil {
 			hostLogf("FATAL PANIC: %v\n%s", r, string(debug.Stack()))
 			input.ReleaseAll()
+			awake.Release()
 			pauseBeforeExitOnWindows(cfg)
 			os.Exit(1)
 		}
 	}()
 
-	hostLogf("Config: quality=%s max=%dx%d fps=%d bitrate=%dMbps profile=%s allowInput=%v port=%d",
-		*qualityFlag, cfg.MaxWidth, cfg.MaxHeight, cfg.FPS, cfg.Bitrate/1_000_000, cfg.Profile, cfg.AllowInput, cfg.Port)
+	hostLogf("Config: quality=%s max=%dx%d fps=%d bitrate=%dMbps profile=%s allowInput=%v keepAwake=%v port=%d",
+		*qualityFlag, cfg.MaxWidth, cfg.MaxHeight, cfg.FPS, cfg.Bitrate/1_000_000, cfg.Profile, cfg.AllowInput, awake.Active(), cfg.Port)
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 
 	if cfg.RelayAddress != "" {
-		runRelayHost(cfg, secret, input, sigCh)
+		runRelayHost(cfg, secret, input, awake, sigCh)
 		return
 	}
-	runDirectHost(cfg, secret, input, sigCh)
+	runDirectHost(cfg, secret, input, awake, sigCh)
 }
 
-func printInvite(inviteURL string, allowInput bool, noQR bool) {
+func printInvite(inviteURL string, allowInput bool, keepAwake bool, noQR bool) {
 	fmt.Println("================================================================")
-	fmt.Printf("  8Remote Host (Windows) | Remote input: %s\n", map[bool]string{true: "ENABLED", false: "OFF (view-only)"}[allowInput])
+	fmt.Printf("  8Remote Host (Windows) | Remote input: %s | Keep awake: %s\n",
+		map[bool]string{true: "ENABLED", false: "OFF (view-only)"}[allowInput],
+		map[bool]string{true: "ON", false: "OFF"}[keepAwake])
 	fmt.Println("================================================================")
 	if !noQR {
 		if qr, err := RenderTerminalQR(inviteURL); err == nil {
@@ -214,11 +228,12 @@ func printInvite(inviteURL string, allowInput bool, noQR bool) {
 	fmt.Println("Waiting for authenticated viewer... (Press Ctrl+C to stop)")
 }
 
-func runDirectHost(cfg HostConfig, secret []byte, input *WindowsInput, sigCh <-chan os.Signal) {
+func runDirectHost(cfg HostConfig, secret []byte, input *WindowsInput, awake *KeepAwake, sigCh <-chan os.Signal) {
 	listenAddr := fmt.Sprintf("0.0.0.0:%d", cfg.Port)
 	ln, err := net.Listen("tcp", listenAddr)
 	if err != nil {
 		hostLogf("Failed to listen on %s: %v", listenAddr, err)
+		awake.Release()
 		pauseBeforeExitOnWindows(cfg)
 		os.Exit(1)
 	}
@@ -246,15 +261,17 @@ func runDirectHost(cfg HostConfig, secret []byte, input *WindowsInput, sigCh <-c
 	invURL, err := inv.URL()
 	if err != nil {
 		hostLogf("Invite build error: %v", err)
+		awake.Release()
 		pauseBeforeExitOnWindows(cfg)
 		os.Exit(1)
 	}
-	printInvite(invURL, cfg.AllowInput, cfg.NoQR)
+	printInvite(invURL, cfg.AllowInput, awake.Active(), cfg.NoQR)
 
 	go func() {
 		<-sigCh
 		hostLogf("Stopping host on interrupt and releasing any held inputs...")
 		input.ReleaseAll()
+		awake.Release()
 		_ = ln.Close()
 		os.Exit(0)
 	}()
@@ -262,21 +279,25 @@ func runDirectHost(cfg HostConfig, secret []byte, input *WindowsInput, sigCh <-c
 	conn, err := acceptPrivateViewer(ln)
 	if err != nil {
 		hostLogf("Accept failed: %v", err)
+		awake.Release()
 		pauseBeforeExitOnWindows(cfg)
 		return
 	}
 	_ = ln.Close() // Accept one viewer for this single-use invite.
 	serveConnection(cfg, conn, secret, "", input, nil)
+	awake.Release()
 	pauseBeforeExitOnWindows(cfg)
 }
 
-func runRelayHost(cfg HostConfig, secret []byte, input *WindowsInput, sigCh <-chan os.Signal) {
+func runRelayHost(cfg HostConfig, secret []byte, input *WindowsInput, awake *KeepAwake, sigCh <-chan os.Signal) {
 	roomRaw, err := randomBytes(16)
 	if err != nil {
+		awake.Release()
 		os.Exit(1)
 	}
 	ticketRaw, err := randomBytes(32)
 	if err != nil {
+		awake.Release()
 		os.Exit(1)
 	}
 	room := base64.RawURLEncoding.EncodeToString(roomRaw)
@@ -284,6 +305,7 @@ func runRelayHost(cfg HostConfig, secret []byte, input *WindowsInput, sigCh <-ch
 	relayHost, relayPortStr, err := net.SplitHostPort(cfg.RelayAddress)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "Invalid --relay host:port:", err)
+		awake.Release()
 		os.Exit(2)
 	}
 	var relayPort uint16
@@ -299,6 +321,7 @@ func runRelayHost(cfg HostConfig, secret []byte, input *WindowsInput, sigCh <-ch
 	invURL, err := inv.URL()
 	if err != nil {
 		hostLogf("Relay invite error: %v", err)
+		awake.Release()
 		pauseBeforeExitOnWindows(cfg)
 		os.Exit(1)
 	}
@@ -306,6 +329,7 @@ func runRelayHost(cfg HostConfig, secret []byte, input *WindowsInput, sigCh <-ch
 	conn, err := net.Dial("tcp", cfg.RelayAddress)
 	if err != nil {
 		hostLogf("Failed to connect to relay %s: %v", cfg.RelayAddress, err)
+		awake.Release()
 		pauseBeforeExitOnWindows(cfg)
 		os.Exit(1)
 	}
@@ -313,6 +337,7 @@ func runRelayHost(cfg HostConfig, secret []byte, input *WindowsInput, sigCh <-ch
 		<-sigCh
 		hostLogf("Stopping relay host on interrupt and releasing inputs...")
 		input.ReleaseAll()
+		awake.Release()
 		_ = conn.Close()
 		os.Exit(0)
 	}()
@@ -323,9 +348,10 @@ func runRelayHost(cfg HostConfig, secret []byte, input *WindowsInput, sigCh <-ch
 	serveConnection(cfg, conn, secret, prelude, input, func() {
 		if !printed {
 			printed = true
-			printInvite(invURL, cfg.AllowInput, cfg.NoQR)
+			printInvite(invURL, cfg.AllowInput, awake.Active(), cfg.NoQR)
 		}
 	})
+	awake.Release()
 	pauseBeforeExitOnWindows(cfg)
 }
 

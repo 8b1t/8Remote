@@ -14,8 +14,12 @@ func NewWindowsInput() *WindowsInput { return &WindowsInput{} }
 func (w *WindowsInput) Apply(InputMessage) {}
 func (w *WindowsInput) ReleaseAll()        {}
 
-func preparePlatformConsole()          {}
+func preparePlatformConsole()           {}
 func pauseBeforeExitOnWindows(HostConfig) {}
+
+func newPlatformKeepAwake(enabled bool) (*KeepAwake, error) {
+	return startKeepAwake(enabled, nil)
+}
 
 // Non-Windows fallback streams an external Annex-B H.264 fixture (--test-annexb) for live Go<->Swift CI interop on macOS.
 func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) {

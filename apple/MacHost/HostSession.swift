@@ -859,6 +859,49 @@ final class HostSystemStopWatch: NSObject {
 }
 // END HostSystemStopEvents
 
+// BEGIN HostKeepAwake
+/// Keeps this Mac's display and system from idling to sleep while sharing is active and the
+/// owner has opted in. Manual sleep, screen lock, lid close and switching users still happen
+/// as usual and stop sharing, which releases the assertion.
+final class HostKeepAwake {
+    static let reason = "8Remote keep Mac awake while sharing"
+    static let options: ProcessInfo.ActivityOptions = [.userInitiated, .idleDisplaySleepDisabled]
+
+    private let begin: (ProcessInfo.ActivityOptions, String) -> NSObjectProtocol
+    private let end: (NSObjectProtocol) -> Void
+    private var token: NSObjectProtocol?
+
+    init(begin: @escaping (ProcessInfo.ActivityOptions, String) -> NSObjectProtocol = {
+             ProcessInfo.processInfo.beginActivity(options: $0, reason: $1)
+         },
+         end: @escaping (NSObjectProtocol) -> Void = {
+             ProcessInfo.processInfo.endActivity($0)
+         }) {
+        self.begin = begin
+        self.end = end
+    }
+
+    var isActive: Bool { token != nil }
+
+    func setActive(_ active: Bool) {
+        if active {
+            guard token == nil else { return }
+            token = begin(Self.options, Self.reason)
+        } else if let current = token {
+            token = nil
+            end(current)
+        }
+    }
+
+    deinit {
+        if let current = token {
+            token = nil
+            end(current)
+        }
+    }
+}
+// END HostKeepAwake
+
 // BEGIN HostInputPermission
 /// The permission remote input needs, and where macOS keeps it. macOS 27.0 renamed the Accessibility list
 /// "Device Control and Data Access". macOS 27.3 moved apps that control the Mac to "System & App Protection
@@ -1125,9 +1168,13 @@ final class HostSession: ObservableObject {
 
     @Published private(set) var state = "Sharing off"
     @Published private(set) var invite: ConnectionInvite?
-    @Published private(set) var sharing = false
+    @Published private(set) var sharing = false {
+        didSet { updateKeepAwake() }
+    }
     @Published private(set) var resettingPairing = false
-    @Published private(set) var isQuitting = false
+    @Published private(set) var isQuitting = false {
+        didSet { updateKeepAwake() }
+    }
     @Published private(set) var canCapture = CGPreflightScreenCaptureAccess()
     @Published private(set) var canControl = HostInputPermission.granted()
     @Published private(set) var controlEnabled = false
@@ -1196,6 +1243,9 @@ final class HostSession: ObservableObject {
     @Published private(set) var lowerLatency = UserDefaults.standard.bool(forKey: "lowerLatency")
     @Published private(set) var fastNativeEncoder = UserDefaults.standard.bool(forKey: "fastNativeEncoder")
     @Published private(set) var preferHEVC = (UserDefaults.standard.object(forKey: "preferHEVC") as? Bool) ?? true
+    @Published private(set) var keepAwake = UserDefaults.standard.bool(forKey: "keepAwake")
+    private let keepAwakeAssertion = HostKeepAwake()
+    var isKeepingAwake: Bool { keepAwakeAssertion.isActive }
     @Published var useRelay = false
     @Published var relayAddress = ""
     @Published var relayPort = "48731"
@@ -1526,6 +1576,17 @@ final class HostSession: ObservableObject {
         lowerLatency = enabled
         UserDefaults.standard.set(enabled, forKey: "lowerLatency")
         capture?.setLowerLatency(enabled)
+    }
+
+    func setKeepAwake(_ enabled: Bool) {
+        guard keepAwake != enabled else { return }
+        keepAwake = enabled
+        UserDefaults.standard.set(enabled, forKey: "keepAwake")
+        updateKeepAwake()
+    }
+
+    private func updateKeepAwake() {
+        keepAwakeAssertion.setActive(keepAwake && sharing && !isQuitting)
     }
 
     func setAdaptive60(_ enabled: Bool) {

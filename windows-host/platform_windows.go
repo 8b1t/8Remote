@@ -17,9 +17,20 @@ var (
 	modKernel32            = syscall.NewLazyDLL("kernel32.dll")
 	procGetStdHandle       = modKernel32.NewProc("GetStdHandle")
 	procGetConsoleMode     = modKernel32.NewProc("GetConsoleMode")
-	procSetConsoleMode     = modKernel32.NewProc("SetConsoleMode")
-	procSetConsoleOutputCP = modKernel32.NewProc("SetConsoleOutputCP")
+	procSetConsoleMode          = modKernel32.NewProc("SetConsoleMode")
+	procSetConsoleOutputCP      = modKernel32.NewProc("SetConsoleOutputCP")
+	procSetThreadExecutionState = modKernel32.NewProc("SetThreadExecutionState")
 )
+
+func newPlatformKeepAwake(enabled bool) (*KeepAwake, error) {
+	return startKeepAwake(enabled, func(flags uint32) uint32 {
+		if procSetThreadExecutionState.Find() != nil {
+			return 0
+		}
+		r, _, _ := procSetThreadExecutionState.Call(uintptr(flags))
+		return uint32(r)
+	})
+}
 
 func preparePlatformConsole() {
 	EnablePerMonitorDPIAwareness()

@@ -55,7 +55,7 @@
       ],
       [
         "Reconnect away from home",
-        "Install and connect Tailscale separately on both devices. Before starting a new share on the Mac, open Connection and enable Reusable connection over Tailscale. Connect with the new invite, then choose Save Mac. Later, choose Connect beside that Mac. For a direct local route, enable Allow local connections on the Mac and Prefer local network on the viewer. The Mac must stay awake, unlocked and sharing."
+        "Install and connect Tailscale separately on both devices. Before starting a new share on the Mac, open Connection and enable Reusable connection over Tailscale. Connect with the new invite, then choose Save Mac. Later, choose Connect beside that Mac. For a direct local route, enable Allow local connections on the Mac and Prefer local network on the viewer. The Mac must stay awake, unlocked and sharing. Turn on Keep Mac awake while sharing to prevent idle display and system sleep."
       ],
       [
         "If you can’t connect",

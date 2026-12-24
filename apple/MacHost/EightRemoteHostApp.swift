@@ -149,6 +149,11 @@ private struct HostMenuBarMenu: View {
             Button("Start Sharing") { session.start() }
                 .disabled(session.resettingPairing || session.isQuitting)
         }
+        Toggle("Keep Mac Awake While Sharing", isOn: Binding(
+            get: { session.keepAwake },
+            set: { session.setKeepAwake($0) }
+        ))
+        .disabled(session.isQuitting)
         Divider()
         Button("Open 8Remote") {
             openWindow(id: "host")
@@ -478,6 +483,27 @@ private extension HostView {
                 .labelsHidden()
                 .toggleStyle(.switch)
                 .disabled(!session.sharing || !session.canControl || session.syntheticVideoRequested)
+            }
+
+            Divider().opacity(0.6)
+
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Keep Mac awake while sharing")
+                        .font(.subheadline.weight(.semibold))
+                    Text("Prevents display and system idle sleep. Manual lock or sleep still stops sharing.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 8)
+                Toggle("Keep Mac awake while sharing", isOn: Binding(
+                    get: { session.keepAwake },
+                    set: { session.setKeepAwake($0) }
+                ))
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .disabled(session.isQuitting)
             }
         }
         .eightRemoteCard(radius: 16, padding: 18)
