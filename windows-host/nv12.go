@@ -1,5 +1,10 @@
 package main
 
+import (
+	"runtime"
+	"sync"
+)
+
 func OutputSize(srcW, srcH, maxW, maxH int) (int, int) {
 	if srcW < 2 || srcH < 2 || maxW < 2 || maxH < 2 {
 		return 0, 0
@@ -27,21 +32,124 @@ func OutputSize(srcW, srcH, maxW, maxH int) (int, int) {
 	return w, h
 }
 
-// BGRAToNV12Rec709 converts a top-down 32-bit BGRA bitmap (4 bytes/px, srcStride >= srcW*4)
-// into a packed Rec.709 video-range NV12 frame (Y: dstW*dstH, UV: dstW*(dstH/2)).
-func BGRAToNV12Rec709(bgra []byte, srcW, srcH, srcStride int, dst []byte, dstW, dstH int) {
+// NV12Converter converts top-down 32-bit BGRA frames into packed Rec.709 video-range NV12
+// using precomputed coordinate maps and multi-core horizontal banding with zero per-frame allocations.
+type NV12Converter struct {
+	srcW, srcH int
+	dstW, dstH int
+	sameSize   bool
+	xMap       []int
+	yMap       []int
+	workers    int
+}
+
+func NewNV12Converter(srcW, srcH, dstW, dstH int) *NV12Converter {
+	w := runtime.GOMAXPROCS(0)
+	if w > 8 {
+		w = 8
+	}
+	if w < 1 {
+		w = 1
+	}
+	c := &NV12Converter{
+		srcW:     srcW,
+		srcH:     srcH,
+		dstW:     dstW,
+		dstH:     dstH,
+		sameSize: srcW == dstW && srcH == dstH,
+		workers:  w,
+	}
+	if !c.sameSize && srcW > 0 && srcH > 0 && dstW > 0 && dstH > 0 {
+		c.xMap = make([]int, dstW)
+		for x := 0; x < dstW; x++ {
+			sx := (x * srcW) / dstW
+			if sx >= srcW {
+				sx = srcW - 1
+			}
+			c.xMap[x] = sx * 4
+		}
+		c.yMap = make([]int, dstH)
+		for y := 0; y < dstH; y++ {
+			sy := (y * srcH) / dstH
+			if sy >= srcH {
+				sy = srcH - 1
+			}
+			c.yMap[y] = sy
+		}
+	}
+	return c
+}
+
+// Convert converts bgra (stride >= srcW*4) into dst (Y: dstW*dstH, UV: dstW*(dstH/2)).
+func (c *NV12Converter) Convert(bgra []byte, srcStride int, dst []byte) {
+	dstW := c.dstW &^ 1
+	dstH := c.dstH &^ 1
+	if c.srcW < 2 || c.srcH < 2 || dstW < 2 || dstH < 2 {
+		return
+	}
+	rowBytes := c.srcW * 4
+	if srcStride < rowBytes {
+		return
+	}
+	if len(bgra) < (c.srcH-1)*srcStride+rowBytes {
+		return
+	}
+	uvBase := dstW * dstH
+	if len(dst) < uvBase+(dstH>>1)*dstW {
+		return
+	}
+
+	workers := c.workers
+	if workers > 1 && dstW*dstH >= 64*64 {
+		pairs := dstH >> 1
+		if workers > pairs {
+			workers = pairs
+		}
+		pairsPerWorker := (pairs + workers - 1) / workers
+		var wg sync.WaitGroup
+		for i := 1; i < workers; i++ {
+			yStart := (i * pairsPerWorker) << 1
+			if yStart >= dstH {
+				break
+			}
+			yEnd := ((i + 1) * pairsPerWorker) << 1
+			if yEnd > dstH {
+				yEnd = dstH
+			}
+			wg.Add(1)
+			go func(ys, ye int) {
+				defer wg.Done()
+				c.convertBand(bgra, srcStride, dst, dstW, uvBase, ys, ye)
+			}(yStart, yEnd)
+		}
+		yEnd0 := pairsPerWorker << 1
+		if yEnd0 > dstH {
+			yEnd0 = dstH
+		}
+		c.convertBand(bgra, srcStride, dst, dstW, uvBase, 0, yEnd0)
+		wg.Wait()
+		return
+	}
+
+	c.convertBand(bgra, srcStride, dst, dstW, uvBase, 0, dstH)
+}
+
+func (c *NV12Converter) convertBand(bgra []byte, srcStride int, dst []byte, dstW, uvBase, yStart, yEnd int) {
 	// ITU-R BT.709 video-range fixed-point (scale 256):
 	// Y  =  (( 47*R + 157*G +  16*B + 128) >> 8) + 16
 	// Cb =  ((-26*R -  87*G + 112*B + 128) >> 8) + 128
 	// Cr =  ((112*R - 102*G -  10*B + 128) >> 8) + 128
-	uvBase := dstW * dstH
-	if srcW == dstW && srcH == dstH {
-		for y := 0; y < dstH; y += 2 {
-			sRow0 := bgra[y*srcStride:]
-			sRow1 := bgra[(y+1)*srcStride:]
-			yRow0 := dst[y*dstW:]
-			yRow1 := dst[(y+1)*dstW:]
-			uvRow := dst[uvBase+(y>>1)*dstW:]
+	if c.sameSize {
+		rowBytes := dstW * 4
+		for y := yStart; y < yEnd; y += 2 {
+			off0 := y * srcStride
+			off1 := (y + 1) * srcStride
+			sRow0 := bgra[off0 : off0+rowBytes]
+			sRow1 := bgra[off1 : off1+rowBytes]
+			yRow0 := dst[y*dstW : (y+1)*dstW]
+			yRow1 := dst[(y+1)*dstW : (y+2)*dstW]
+			uvOff := uvBase + (y>>1)*dstW
+			uvRow := dst[uvOff : uvOff+dstW]
 
 			for x := 0; x < dstW; x += 2 {
 				o00 := x * 4
@@ -65,24 +173,17 @@ func BGRAToNV12Rec709(bgra []byte, srcW, srcH, srcStride int, dst []byte, dstW, 
 		return
 	}
 
-	xMap := make([]int, dstW)
-	for x := 0; x < dstW; x++ {
-		sx := (x * srcW) / dstW
-		if sx >= srcW {
-			sx = srcW - 1
-		}
-		xMap[x] = sx * 4
-	}
-
-	for y := 0; y < dstH; y++ {
-		sy := (y * srcH) / dstH
-		if sy >= srcH {
-			sy = srcH - 1
-		}
-		sRow := bgra[sy*srcStride:]
-		yRow := dst[y*dstW:]
+	xMap := c.xMap[:dstW]
+	yMap := c.yMap
+	srcRowBytes := c.srcW * 4
+	for y := yStart; y < yEnd; y++ {
+		sy := yMap[y]
+		sOff := sy * srcStride
+		sRow := bgra[sOff : sOff+srcRowBytes]
+		yRow := dst[y*dstW : (y+1)*dstW]
 		if y&1 == 0 {
-			uvRow := dst[uvBase+(y>>1)*dstW:]
+			uvOff := uvBase + (y>>1)*dstW
+			uvRow := dst[uvOff : uvOff+dstW]
 			for x := 0; x < dstW; x += 2 {
 				o0 := xMap[x]
 				b0, g0, r0 := int(sRow[o0]), int(sRow[o0+1]), int(sRow[o0+2])
@@ -102,6 +203,73 @@ func BGRAToNV12Rec709(bgra []byte, srcW, srcH, srcStride int, dst []byte, dstW, 
 				o := xMap[x]
 				b, g, r := int(sRow[o]), int(sRow[o+1]), int(sRow[o+2])
 				yRow[x] = clampByte(((47*r + 157*g + 16*b + 128) >> 8) + 16)
+			}
+		}
+	}
+}
+
+// BGRAToNV12Rec709 converts a top-down 32-bit BGRA bitmap (4 bytes/px, srcStride >= srcW*4)
+// into a packed Rec.709 video-range NV12 frame (Y: dstW*dstH, UV: dstW*(dstH/2)).
+func BGRAToNV12Rec709(bgra []byte, srcW, srcH, srcStride int, dst []byte, dstW, dstH int) {
+	NewNV12Converter(srcW, srcH, dstW, dstH).Convert(bgra, srcStride, dst)
+}
+
+var nv12ArrowCursor = [18]string{
+	"#           ",
+	"##          ",
+	"#.#         ",
+	"#..#        ",
+	"#...#       ",
+	"#....#      ",
+	"#.....#     ",
+	"#......#    ",
+	"#.......#   ",
+	"#........#  ",
+	"#.........# ",
+	"#......#####",
+	"#...#..#    ",
+	"#..# #..#   ",
+	"#.#  #..#   ",
+	"##    #..#  ",
+	"#     #..#  ",
+	"       ##   ",
+}
+
+// DrawNV12Cursor composites a crisp 12x18 black-outlined white pointer directly into an NV12 frame.
+func DrawNV12Cursor(nv12 []byte, w, h, x, y int) {
+	if w < 2 || h < 2 {
+		return
+	}
+	uvBase := w * h
+	need := uvBase + (h>>1)*w
+	if len(nv12) < need {
+		return
+	}
+	for dy, row := range nv12ArrowCursor {
+		py := y + dy
+		if py < 0 || py >= h {
+			continue
+		}
+		yOff := py * w
+		uvRow := uvBase + (py>>1)*w
+		for dx := 0; dx < len(row); dx++ {
+			ch := row[dx]
+			if ch == ' ' {
+				continue
+			}
+			px := x + dx
+			if px < 0 || px >= w {
+				continue
+			}
+			if ch == '#' {
+				nv12[yOff+px] = 16
+			} else {
+				nv12[yOff+px] = 235
+			}
+			uvCol := px &^ 1
+			if uvRow+uvCol+1 < need {
+				nv12[uvRow+uvCol] = 128
+				nv12[uvRow+uvCol+1] = 128
 			}
 		}
 	}

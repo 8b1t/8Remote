@@ -23,6 +23,8 @@ type HostConfig struct {
 	Profile            string
 	AllowInput         bool
 	KeepAwake          bool
+	ForceSW            bool
+	ForceGDI           bool
 	CLI                bool
 	RelayAddress       string
 	NoQR               bool
@@ -108,6 +110,8 @@ func main() {
 	profileFlag := flag.String("profile", "high", "H.264 profile: high, main, or base")
 	allowInputFlag := flag.Bool("allow-input", false, "Allow remote mouse/keyboard input from authenticated viewer")
 	keepAwakeFlag := flag.Bool("keep-awake", false, "Keep this PC and its display awake while sharing")
+	swEncoderFlag := flag.Bool("sw-encoder", false, "Force software H.264 encoder instead of hardware MFT")
+	gdiFlag := flag.Bool("gdi", false, "Force GDI BitBlt capture instead of DXGI Desktop Duplication")
 	cliFlag := flag.Bool("cli", false, "Run in console mode instead of the desktop window on Windows")
 	relayFlag := flag.String("relay", "", "Optional 8Remote relay host:port instead of direct TCP listener")
 	noQRFlag := flag.Bool("no-qr", false, "Do not print terminal QR code")
@@ -184,6 +188,8 @@ func main() {
 		Profile:        prof,
 		AllowInput:     *allowInputFlag,
 		KeepAwake:      *keepAwakeFlag,
+		ForceSW:        *swEncoderFlag,
+		ForceGDI:       *gdiFlag,
 		CLI:            isCLI,
 		RelayAddress:   strings.TrimSpace(*relayFlag),
 		NoQR:           *noQRFlag,
@@ -221,8 +227,8 @@ func main() {
 		}
 	}()
 
-	hostLogf("Config: quality=%s max=%dx%d fps=%d bitrate=%dMbps profile=%s allowInput=%v keepAwake=%v port=%d",
-		*qualityFlag, cfg.MaxWidth, cfg.MaxHeight, cfg.FPS, cfg.Bitrate/1_000_000, cfg.Profile, cfg.AllowInput, awake.Active(), cfg.Port)
+	hostLogf("Config: quality=%s max=%dx%d fps=%d bitrate=%dMbps profile=%s allowInput=%v keepAwake=%v forceSW=%v forceGDI=%v port=%d",
+		*qualityFlag, cfg.MaxWidth, cfg.MaxHeight, cfg.FPS, cfg.Bitrate/1_000_000, cfg.Profile, cfg.AllowInput, awake.Active(), cfg.ForceSW, cfg.ForceGDI, cfg.Port)
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)

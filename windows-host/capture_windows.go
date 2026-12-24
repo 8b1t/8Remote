@@ -5,8 +5,19 @@ package main
 import (
 	"errors"
 	"syscall"
+	"time"
 	"unsafe"
 )
+
+var errNoNewFrame = errors.New("no new desktop frame")
+
+type DesktopCapturer interface {
+	Size() (int, int)
+	SourceSize() (int, int)
+	BackendName() string
+	CaptureNext(timeoutMs uint32, forceFrame bool) (nv12 []byte, captureNs int64, nv12Ns int64, err error)
+	Close()
+}
 
 var (
 	modUser32 = syscall.NewLazyDLL("user32.dll")
@@ -83,8 +94,9 @@ type ScreenCapturer struct {
 	bitmap     uintptr
 	oldObj     uintptr
 	bits       unsafe.Pointer
-	bgraLen    int
-	nv12Buf    []byte
+	bgraLen int
+	conv    *NV12Converter
+	nv12Buf []byte
 }
 
 func NewScreenCapturer(maxW, maxH int) (*ScreenCapturer, error) {
@@ -144,18 +156,20 @@ func NewScreenCapturer(maxW, maxH int) (*ScreenCapturer, error) {
 		oldObj:  oldObj,
 		bits:    bits,
 		bgraLen: srcW * srcH * 4,
+		conv:    NewNV12Converter(srcW, srcH, dstW, dstH),
 		nv12Buf: make([]byte, dstW*dstH*3/2),
 	}, nil
 }
 
 func (c *ScreenCapturer) Size() (int, int)       { return c.dstW, c.dstH }
 func (c *ScreenCapturer) SourceSize() (int, int) { return c.srcW, c.srcH }
+func (c *ScreenCapturer) BackendName() string    { return "GDI BitBlt" }
 
-func (c *ScreenCapturer) CaptureNV12() ([]byte, error) {
-	// Capture current primary screen dimensions; fail fast if display geometry changes.
+func (c *ScreenCapturer) CaptureNext(_ uint32, _ bool) ([]byte, int64, int64, error) {
+	t0 := time.Now()
 	curW, curH := PrimaryScreenSize()
 	if curW != c.srcW || curH != c.srcH {
-		return nil, errors.New("display resolution changed")
+		return nil, 0, 0, errors.New("display resolution changed")
 	}
 	ok, _, _ := procBitBlt.Call(
 		c.memDC,
@@ -165,11 +179,30 @@ func (c *ScreenCapturer) CaptureNV12() ([]byte, error) {
 		srcCopy|captureBlt,
 	)
 	if ok == 0 {
-		return nil, errors.New("BitBlt screen capture failed")
+		return nil, 0, 0, errors.New("BitBlt screen capture failed")
 	}
+	captureNs := time.Since(t0).Nanoseconds()
+	tNV12 := time.Now()
 	bgra := unsafe.Slice((*byte)(c.bits), c.bgraLen)
-	BGRAToNV12Rec709(bgra, c.srcW, c.srcH, c.srcW*4, c.nv12Buf, c.dstW, c.dstH)
-	return c.nv12Buf, nil
+	c.conv.Convert(bgra, c.srcW*4, c.nv12Buf)
+	nv12Ns := time.Since(tNV12).Nanoseconds()
+	return c.nv12Buf, captureNs, nv12Ns, nil
+}
+
+func (c *ScreenCapturer) CaptureNV12() ([]byte, error) {
+	nv12, _, _, err := c.CaptureNext(0, true)
+	return nv12, err
+}
+
+func NewBestCapturer(maxW, maxH int, forceGDI bool) (DesktopCapturer, error) {
+	if !forceGDI {
+		dxgi, err := NewDXGICapturer(maxW, maxH)
+		if err == nil {
+			return dxgi, nil
+		}
+		hostLogf("DXGI Desktop Duplication unavailable (%v); falling back to GDI BitBlt", err)
+	}
+	return NewScreenCapturer(maxW, maxH)
 }
 
 func (c *ScreenCapturer) Close() {
