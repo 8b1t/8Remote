@@ -108,15 +108,103 @@ enum EightRemoteStatusTone: Equatable {
     }
 }
 
-/// The Mac Host keeps its state as words; the tone follows from them and from whether it shares.
-/// Any other text while not sharing is a stop or a refusal and asks for attention.
-enum HostStatusTone {
-    static let restingStates: Set<String> = ["Sharing off", "Pairing reset. Start Sharing to create a new invite."]
+/// What the Mac Host's status card says. The session keeps its state as one text; here it becomes a title and
+/// one line below it, with a symbol and the help that state calls for. Only known texts are reworded. Any other
+/// is shown whole, and a test mode keeps its own words, so it never passes for real sharing.
+struct HostStatus: Equatable {
+    /// What the card offers under its words. The last four are settings of the connection.
+    enum Help { case none, keepAwake, screenRecording, reusableConnection, address, port, addressAndPort }
 
-    static func of(state: String, sharing: Bool, resettingPairing: Bool) -> EightRemoteStatusTone {
-        if sharing { return state.contains("Streaming") ? .live : .working }
-        if resettingPairing { return .working }
-        return restingStates.contains(state) ? .idle : .attention
+    let tone: EightRemoteStatusTone
+    let title: String
+    let detail: String?
+    let symbol: String
+    var help = Help.none
+
+    static func of(state: String, sharing: Bool, resettingPairing: Bool, canCapture: Bool) -> HostStatus {
+        // First, so that nothing below can hide that the screen is being shared.
+        if sharing { return whileSharing(state) }
+        if resettingPairing {
+            return HostStatus(tone: .working, title: "Resetting pairing", detail: "Saved invites are being revoked.",
+                              symbol: "arrow.counterclockwise")
+        }
+        let captureLost = "Screen Recording permission was lost"
+        guard canCapture else {
+            return HostStatus(tone: .attention, title: "Screen Recording is off",
+                              detail: (state == captureLost ? "Sharing stopped. " : "")
+                                  + "8Remote needs it to share this Mac's screen.",
+                              symbol: "lock.shield.fill", help: .screenRecording)
+        }
+        switch state {
+        // The last two are about a permission that has been granted since.
+        case "Sharing off", "Grant Screen Recording access to share", captureLost:
+            return HostStatus(tone: .idle, title: "Ready to share", detail: "This Mac isn't being shared.",
+                              symbol: "display")
+        case "Pairing reset. Start Sharing to create a new invite.":
+            return HostStatus(tone: .idle, title: "Pairing reset", detail: "Start sharing to create a new invite.",
+                              symbol: "display")
+        default:
+            break
+        }
+        let warning = EightRemoteStatusTone.attention.symbol
+        for title in ["Sharing stopped", "Sharing not started"] where state.hasPrefix(title + ": ") {
+            let reason = String(state.dropFirst(title.count + 2))
+            let asleep = reason.contains("sleep")
+            return HostStatus(tone: .attention, title: title, detail: sentence(reason),
+                              symbol: asleep ? "moon.fill" : reason.contains("locked") ? "lock.fill" : warning,
+                              help: asleep && title == "Sharing stopped" ? .keepAwake : .none)
+        }
+        return HostStatus(tone: .attention, title: "Not sharing", detail: sentence(state), symbol: warning,
+                          help: connectionRefusals[state] ?? .none)
+    }
+
+    private static func whileSharing(_ state: String) -> HostStatus {
+        let tone: EightRemoteStatusTone = state.contains("Streaming") ? .live : .working
+        func card(_ title: String, _ detail: String?) -> HostStatus {
+            HostStatus(tone: tone, title: title, detail: detail, symbol: tone.symbol)
+        }
+        let refusal = " · Refused a connection from a non-private address"
+        if state.hasSuffix(refusal) {
+            return card(whileSharing(String(state.dropLast(refusal.count))).title,
+                        "Refused a connection from a non-private address.")
+        }
+        switch state {
+        case "Streaming main display":
+            return card("Sharing your screen", "1 viewer connected")
+        case "Streaming main display over local network":
+            return card("Sharing your screen", "1 viewer connected · local network")
+        case "Streaming main display over Tailscale":
+            return card("Sharing your screen", "1 viewer connected · Tailscale")
+        case "Starting capture", "Starting capture over local network", "Waiting for the first display frame":
+            return card(state, "1 viewer connected")
+        case "Waiting for a saved viewer on Tailscale":
+            return card("Waiting for a viewer", "Connect from a saved viewer, or pair a new one with the invite.")
+        case "Waiting for a viewer", "Waiting for a relay viewer":
+            return card(state, "Scan the QR code or paste the invite on your iPhone or iPad.")
+        case "Preparing display", "Connecting to relay", "Authenticating viewer", "Authenticating local viewer":
+            return card(state, "No viewer connected yet.")
+        case let waiting where waiting.hasPrefix("Waiting for the sharing port"):
+            return card(state, "No viewer connected yet.")
+        default:
+            return card(state, nil)
+        }
+    }
+
+    /// Refusals that a setting of the connection settles, and which one.
+    private static let connectionRefusals: [String: Help] = [
+        "Enter a relay address and a port from 1 to 65535": .addressAndPort,
+        "Enter a Tailscale port from 1 to 65535": .port,
+        "Turn on Tailscale and enter this Mac’s Tailscale IPv4 address": .address,
+        "Could not listen on the Tailscale address and port": .addressAndPort,
+        "Could not bind the Tailscale port": .port,
+        "The sharing port is already in use. Wait for the other listener to stop or choose a different port.": .port,
+        "This Mac's network address is not private. Use reusable sharing over Tailscale, or a relay.": .reusableConnection
+    ]
+
+    private static func sentence(_ text: String) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let start = trimmed.prefix(1).uppercased() + trimmed.dropFirst()
+        return start.last.map(".!?…".contains) == true ? start : start + "."
     }
 }
 

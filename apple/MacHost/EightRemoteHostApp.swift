@@ -213,10 +213,13 @@ private struct HostView: View {
     @State private var copyCount = 0
     @State private var addressCopied = false
     @State private var addressCopyCount = 0
-    @State private var lastStartUptime: TimeInterval = 0
-    @State private var permissionsExpanded = false
+    @State private var lastSwitchUptime: TimeInterval = 0
+    @State private var keepAwakeOffered = false
     @State private var videoExpanded = false
     @State private var connectionExpanded = false
+    // Nil until the owner opens or closes the row; until then the page decides.
+    @State private var advancedExpanded: Bool?
+    @State private var permissionsExpanded: Bool?
     @State private var showingQR = false
     @AppStorage("hostShowsDetails") private var detailsExpanded = false
     // scripts/test-system-stop-wiring.sh pins these two declarations, the body right after them, and the
@@ -227,9 +230,9 @@ private struct HostView: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 14) {
-                heroCard
-                accordionCard
-                EightRemoteHelpLinks()
+                statusCard
+                settingsCard
+                footer
             }
             .padding(18)
             .frame(maxWidth: 520)
@@ -256,397 +259,130 @@ private struct HostView: View {
     }
 }
 
+// MARK: What is happening, and what to do about it
+
 private extension HostView {
-    private var tone: EightRemoteStatusTone {
-        HostStatusTone.of(state: session.state, sharing: session.sharing, resettingPairing: session.resettingPairing)
+    private var status: HostStatus {
+        HostStatus.of(state: session.state, sharing: session.sharing,
+                      resettingPairing: session.resettingPairing, canCapture: session.canCapture)
     }
 
-    private var heroTitle: String {
-        switch tone {
-        case .idle where session.state == "Sharing off":
-            return "Ready to share"
-        case .live:
-            return "Sharing your screen"
-        default:
-            return session.state
-        }
-    }
-
-    private var heroSubtitle: String {
-        switch tone {
-        case .idle:
-            return "No peer connected"
-        case .working:
-            return session.sharing ? "No peer connected" : "Updating sharing state"
-        case .live:
-            return session.state.contains("local network") ? "1 peer connected · local network" : "1 peer connected"
-        case .attention:
-            // Only Screen Recording blocks a start; Accessibility is optional (view only).
-            return !session.canCapture ? "Grant required permissions below, then start sharing." : "Start sharing again when ready."
-        }
-    }
-
-    private var permissionsMissing: Bool { !session.canCapture || !session.canControl }
-
-    private var permissionsSummary: String {
-        let granted = (session.canCapture ? 1 : 0) + (session.canControl ? 1 : 0)
-        return "\(granted) of 2 granted"
-    }
-
-    private var activeAddressLabel: String {
-        session.reusableConnection && !session.useRelay ? "Tailscale address" : "Local address"
-    }
-
-    private var activeAddressValue: String {
-        if session.reusableConnection && !session.useRelay {
-            let trimmed = session.tailscaleAddress.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty { return trimmed }
-            return session.displayedTailscaleAddress ?? "Unavailable"
-        }
-        return session.displayedLocalAddress
-    }
-
-    private var shortQualitySummary: String {
-        session.streamQuality.shortLabel
-    }
-
-    private var videoSummary: String {
-        let codecSuffix = session.preferHEVC && HostVideoEncoder.supportsHardwareHEVC ? " · HEVC" : ""
-        return "\(shortQualitySummary) · \(session.streamFrameRate.label)\(codecSuffix)"
-    }
-
-    private var connectionSummary: String {
-        if session.useRelay { return "Relay" }
-        if session.reusableConnection {
-            return session.allowLocalConnections ? "Tailscale · LAN" : "Tailscale"
-        }
-        return "Direct"
-    }
-
-    private var heroCard: some View {
+    private var statusCard: some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack(alignment: .center, spacing: 12) {
-                EightRemoteStatusDot(tone: tone, size: 22)
+            HStack(alignment: .top, spacing: 12) {
+                Image(systemName: status.symbol)
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(status.tone.color)
+                    .frame(width: 38, height: 38)
+                    .background(status.tone.color.opacity(0.14), in: Circle())
+                    .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(heroTitle)
-                        .font(.headline.weight(.semibold))
-                        .fixedSize(horizontal: false, vertical: true)
-                    Text(heroSubtitle)
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                Spacer(minLength: 0)
-            }
-
-            Divider().opacity(0.6)
-
-            HStack(spacing: 8) {
-                Text(activeAddressLabel)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                Spacer(minLength: 8)
-                Text(activeAddressValue)
-                    .font(.subheadline.weight(.semibold).monospacedDigit())
-                    .textSelection(.enabled)
-                if activeAddressValue != "Unavailable" {
-                    Button {
-                        copyAddress(activeAddressValue)
-                    } label: {
-                        Image(systemName: addressCopied ? "checkmark" : "doc.on.doc")
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(addressCopied ? .green : .secondary)
-                            .padding(5)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(EightRemotePressButtonStyle())
-                    .accessibilityLabel("Copy address")
-                    .help("Copy address")
-                }
-            }
-
-            if session.sharing {
-                HStack(spacing: 10) {
-                    hostMetricTile(title: "Frames sent", row: .sentFrames)
-                    hostMetricTile(title: "Input events", row: .executedInputs)
-                }
-            }
-
-            if session.sharing {
-                Button {
-                    guard ProcessInfo.processInfo.systemUptime - lastStartUptime >= 0.45 else { return }
-                    session.stopSharing()
-                } label: {
-                    Text("Stop Sharing")
-                        .font(.subheadline.weight(.semibold))
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 40)
-                        .background(EightRemoteStyle.insetSurface(for: colorScheme),
-                                    in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .strokeBorder(EightRemoteStyle.cardBorder(for: colorScheme), lineWidth: 1))
-                        .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                }
-                .buttonStyle(EightRemotePressButtonStyle())
-            } else {
-                Button {
-                    lastStartUptime = ProcessInfo.processInfo.systemUptime
-                    session.start()
-                } label: {
-                    Text("Start Sharing")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 40)
-                        .background(EightRemoteStyle.accent,
-                                    in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                }
-                .buttonStyle(EightRemotePressButtonStyle())
-                .disabled(session.resettingPairing || session.isQuitting)
-                .opacity(session.resettingPairing || session.isQuitting ? 0.55 : 1)
-            }
-
-            if let invite = session.invite {
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack(spacing: 8) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Pairing invite")
-                                .font(.subheadline.weight(.medium))
-                            Text(invite.persistentID == nil
-                                 ? "One-shot access for this session."
-                                 : "Reusable until Reset Pairing.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer(minLength: 8)
-                        Button(showingQR ? "Hide QR" : "QR Code", systemImage: "qrcode") {
-                            showingQR.toggle()
-                        }
-                        .buttonStyle(.bordered)
-                        Button(inviteCopied ? "Copied" : "Copy Invite") {
-                            session.copyInvite()
-                            inviteCopied = true
-                            copyCount += 1
-                            let copy = copyCount
-                            Task {
-                                try? await Task.sleep(for: .seconds(2))
-                                if copyCount == copy { inviteCopied = false }
-                            }
-                        }
-                        .buttonStyle(.bordered)
-                    }
-                    if showingQR, let qr = qrImage(for: invite.url) {
-                        VStack(alignment: .leading, spacing: 6) {
-                            qr
-                                .interpolation(.none)
-                                .resizable()
-                                .frame(width: 168, height: 168)
-                                .padding(8)
-                                .background(.white, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                            Text("Scan locally with a trusted device. Never share this QR code publicly.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
+                    Text(status.title).font(.title3.weight(.semibold))
+                    if let detail = status.detail {
+                        Text(detail).foregroundStyle(.secondary)
                     }
                 }
-                .padding(12)
-                .background(EightRemoteStyle.insetSurface(for: colorScheme),
-                            in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(minHeight: 38)
             }
+            .accessibilityElement(children: .combine)
 
-            Divider().opacity(0.6)
-
-            HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Allow remote input")
-                        .font(.subheadline.weight(.semibold))
-                    if !session.canControl {
-                        Text("Needs \(HostInputPermission.listName()) permission.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    } else if session.syntheticVideoRequested {
-                        Text("Not available in this test.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    } else if session.inputEventFailed && !session.controlEnabled {
-                        Text("Turned off: macOS could not create a keyboard or mouse event.")
-                            .font(.caption)
-                            .foregroundStyle(EightRemoteStatusTone.attention.color)
-                    }
-                }
-                Spacer(minLength: 8)
-                Toggle("Allow remote input", isOn: Binding(
-                    get: { session.controlEnabled },
-                    set: { session.setControlEnabled($0) }
-                ))
-                .labelsHidden()
-                .toggleStyle(.switch)
-                .disabled(!session.sharing || !session.canControl || session.syntheticVideoRequested)
-            }
-
-            Divider().opacity(0.6)
-
-            HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Keep Mac awake while sharing")
-                        .font(.subheadline.weight(.semibold))
-                    Text("Prevents display and system idle sleep. Manual lock or sleep still stops sharing.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                Spacer(minLength: 8)
-                Toggle("Keep Mac awake while sharing", isOn: Binding(
-                    get: { session.keepAwake },
-                    set: { session.setKeepAwake($0) }
-                ))
-                .labelsHidden()
-                .toggleStyle(.switch)
-                .disabled(session.isQuitting)
+            panel(EightRemoteStatusTone.attention.color.opacity(0.12)) { offeredSettings }
+            VStack(spacing: 8) {
+                if let invite = session.invite { inviteControls(invite) }
+                mainButtons
+                // Not while Screen Recording is missing or the connection itself is refused.
+                if status.help == .none || status.help == .keepAwake { addressLine }
             }
         }
         .eightRemoteCard(radius: 16, padding: 18)
+        .onChange(of: status, initial: true) { _, _ in
+            // Decided here and not on every redraw, so the row stays under the pointer when it is switched on.
+            keepAwakeOffered = status.help == .keepAwake && !session.keepAwake
+        }
         .onChange(of: session.invite) { _, _ in
             inviteCopied = false
             showingQR = false
         }
     }
 
-    private func hostMetricTile(title: String, row: HostSession.PresentationMetrics.Row) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(title)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            HostMetricValue(metrics: session.presentationMetrics, row: row)
-                .font(.title2.weight(.bold).monospacedDigit())
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-        .background(EightRemoteStyle.wellSurface(for: colorScheme),
-                    in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
-            .strokeBorder(EightRemoteStyle.cardBorder(for: colorScheme), lineWidth: 1))
-    }
-
-    private func copyAddress(_ value: String) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(value, forType: .string)
-        addressCopied = true
-        addressCopyCount += 1
-        let count = addressCopyCount
-        Task {
-            try? await Task.sleep(for: .seconds(2))
-            if addressCopyCount == count { addressCopied = false }
+    /// The settings that the words above are about, so that the next step is next to the reason.
+    @ViewBuilder private var offeredSettings: some View {
+        switch status.help {
+        case .none, .screenRecording:
+            EmptyView()
+        case .keepAwake:
+            if keepAwakeOffered { keepAwakeRow }
+        case .reusableConnection:
+            reusableRow
+        case .address:
+            addressRow
+        case .port:
+            portRow
+        case .addressAndPort:
+            addressRow
+            portRow
         }
     }
 
-    private var accordionCard: some View {
-        VStack(spacing: 0) {
-            accordionRow(
-                title: "Permissions",
-                summary: permissionsSummary,
-                summaryColor: permissionsMissing ? .orange : .secondary,
-                lockedOpen: permissionsMissing,
-                isExpanded: Binding(
-                    get: { permissionsMissing || permissionsExpanded },
-                    set: { if !permissionsMissing { permissionsExpanded = $0 } }
-                )
-            ) {
-                VStack(alignment: .leading, spacing: 10) {
-                    permissionRow("Screen Recording", granted: session.canCapture,
-                                  purpose: "Required to share this Mac's screen.",
-                                  request: session.requestCapturePermission, pane: "Privacy_ScreenCapture")
-                    Divider().opacity(0.45)
-                    permissionRow(HostInputPermission.listName(), granted: session.canControl,
-                                  purpose: HostInputPermission.guidance(),
-                                  request: session.requestControlPermission,
-                                  pane: HostInputPermission.settingsPane())
-                }
+    @ViewBuilder private var mainButtons: some View {
+        if session.sharing {
+            wideButton("Stop Sharing") {
+                switchSharing { session.stopSharing() }
             }
-
-            Divider().opacity(0.6).padding(.horizontal, 16)
-
-            accordionRow(
-                title: "Video",
-                summary: videoSummary,
-                isExpanded: $videoExpanded
-            ) {
-                videoContent
+        } else if status.help == .screenRecording {
+            wideButton("Allow Screen Recording", prominent: true, action: session.requestCapturePermission)
+            wideButton("Open Settings") { session.openSettings("Privacy_ScreenCapture") }
+        } else {
+            wideButton("Start Sharing", prominent: true) {
+                switchSharing { session.start() }
             }
-
-            Divider().opacity(0.6).padding(.horizontal, 16)
-
-            accordionRow(
-                title: "Connection",
-                summary: connectionSummary,
-                isExpanded: $connectionExpanded
-            ) {
-                connectionContent
-            }
-
-            Divider().opacity(0.6).padding(.horizontal, 16)
-
-            accordionRow(
-                title: "Details",
-                summary: session.sharing ? "Live diagnostics" : "Diagnostics",
-                isExpanded: $detailsExpanded
-            ) {
-                VStack(alignment: .leading, spacing: 8) {
-                    HostSharingMetrics(metrics: session.presentationMetrics)
-                    HostVideoMetrics(metrics: session.presentationMetrics,
-                                     showBitrateTarget: session.supportsAdaptive60 && session.adaptive60,
-                                     syntheticVideo: session.syntheticVideoRequested)
-                }
-            }
+            .disabled(session.resettingPairing || session.isQuitting)
+            .opacity(session.resettingPairing || session.isQuitting ? 0.55 : 1)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(EightRemoteStyle.cardSurface(for: colorScheme),
-                    in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous)
-            .strokeBorder(EightRemoteStyle.cardBorder(for: colorScheme), lineWidth: 1))
-        .shadow(color: colorScheme == .dark ? .clear : Color.black.opacity(0.045), radius: 10, y: 3)
     }
 
-    private func accordionRow<Content: View>(
-        title: String,
-        summary: String,
-        summaryColor: Color = .secondary,
-        lockedOpen: Bool = false,
-        isExpanded: Binding<Bool>,
-        @ViewBuilder content: () -> Content
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Button {
-                guard !lockedOpen else { return }
-                isExpanded.wrappedValue.toggle()
-            } label: {
-                HStack(spacing: 10) {
-                    Image(systemName: isExpanded.wrappedValue ? "chevron.down" : "chevron.right")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 12)
-                    Text(title)
-                        .font(.subheadline.weight(.semibold))
-                    Spacer(minLength: 8)
-                    Text(summary)
-                        .font(.subheadline)
-                        .foregroundStyle(summaryColor)
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 13)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
+    /// Start and Stop take each other's place, so the second click of a double click must not undo the first.
+    private func switchSharing(_ action: () -> Void) {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - lastSwitchUptime >= 0.45 else { return }
+        lastSwitchUptime = now
+        action()
+    }
 
-            if isExpanded.wrappedValue {
-                content()
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 14)
-                    .padding(.top, 2)
+    private func inviteControls(_ invite: ConnectionInvite) -> some View {
+        let lifetime = invite.persistentID == nil ? "One-shot access for this session." : "Reusable until Reset Pairing."
+        return VStack(spacing: 10) {
+            HStack(spacing: 8) {
+                wideButton(showingQR ? "Hide QR" : "QR Code", icon: "qrcode") { showingQR.toggle() }
+                wideButton(inviteCopied ? "Copied" : "Copy Invite", icon: inviteCopied ? "checkmark" : "doc.on.doc") {
+                    session.copyInvite()
+                    inviteCopied = true
+                    copyCount += 1
+                    let copy = copyCount
+                    Task {
+                        try? await Task.sleep(for: .seconds(2))
+                        if copyCount == copy { inviteCopied = false }
+                    }
+                }
+                .help(lifetime)
+            }
+            if showingQR, let qr = qrImage(for: invite.url) {
+                qr
+                    .interpolation(.none)
+                    .resizable()
+                    .frame(width: 168, height: 168)
+                    .padding(8)
+                    .background(.white, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                Text("\(lifetime) Scan locally with a trusted device. Never share this QR code publicly.")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.bottom, 6)
             }
         }
+        .frame(maxWidth: .infinity)
     }
 
     private func qrImage(for value: String) -> Image? {
@@ -660,222 +396,425 @@ private extension HostView {
         return Image(nsImage: NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height)))
     }
 
-    private func permissionRow(_ title: String, granted: Bool, purpose: String,
-                               request: @escaping () -> Void, pane: String?) -> some View {
-        HStack(spacing: 10) {
+    /// Where a viewer connects: this Mac's Tailscale or local address, or the relay.
+    private var address: String? {
+        func entered(_ text: String) -> String? {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        if session.useRelay { return entered(session.relayAddress) }
+        if session.reusableConnection { return entered(session.tailscaleAddress) ?? session.displayedTailscaleAddress }
+        return session.displayedLocalAddress == "Unavailable" ? nil : session.displayedLocalAddress
+    }
+
+    private var route: String {
+        if session.useRelay { return "Relay" }
+        if session.reusableConnection { return session.allowLocalConnections ? "Tailscale + LAN" : "Tailscale" }
+        return "Local network"
+    }
+
+    private var addressLine: some View {
+        HStack(spacing: 6) {
+            if let address {
+                Text(address)
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .textSelection(.enabled)
+                Button {
+                    copyAddress(address)
+                } label: {
+                    Image(systemName: addressCopied ? "checkmark" : "doc.on.doc")
+                        .font(.caption)
+                        .foregroundStyle(addressCopied ? Color.green : Color.secondary)
+                        .frame(width: 14)
+                        .padding(6)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(EightRemotePressButtonStyle())
+                .accessibilityLabel("Copy address")
+                .help("Copy address")
+                .padding(-6)
+                Text("·").accessibilityHidden(true)
+                Text(route)
+            } else {
+                Text("No \(session.useRelay ? "relay" : session.reusableConnection ? "Tailscale" : "local") address")
+            }
+        }
+        .font(.subheadline)
+        .foregroundStyle(.secondary)
+        .frame(maxWidth: .infinity, minHeight: 26)
+        .padding(.bottom, -6)
+    }
+
+    private func copyAddress(_ value: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(value, forType: .string)
+        addressCopied = true
+        addressCopyCount += 1
+        let count = addressCopyCount
+        Task {
+            try? await Task.sleep(for: .seconds(2))
+            if addressCopyCount == count { addressCopied = false }
+        }
+    }
+}
+
+// MARK: Settings and counters
+
+private extension HostView {
+    private var settingsCard: some View {
+        VStack(spacing: 0) {
+            remoteInputRow.padding(.horizontal, 16).padding(.vertical, 12)
+            rowDivider
+            // While it is offered in the status card it is not shown twice.
+            if !keepAwakeOffered {
+                keepAwakeRow.padding(.horizontal, 16).padding(.vertical, 12)
+                rowDivider
+            }
+            section("Video", summary: videoSummary, isExpanded: $videoExpanded) { videoContent }
+            rowDivider
+            section("Connection", summary: route, isExpanded: $connectionExpanded) { connectionContent }
+            rowDivider
+            section("Permissions", summary: "\((session.canCapture ? 1 : 0) + (session.canControl ? 1 : 0)) of 2 granted",
+                    summaryColor: session.canCapture && session.canControl ? .secondary : .orange,
+                    // Screen Recording comes first and has its buttons in the status card.
+                    isExpanded: Binding(get: { permissionsExpanded ?? (session.canCapture && !session.canControl) },
+                                        set: { permissionsExpanded = $0 })) {
+                permissionsContent
+            }
+        }
+        .eightRemoteCard(radius: 16, padding: 0)
+    }
+
+    @ViewBuilder private var footer: some View {
+        EightRemoteHelpLinks(diagnostics: $detailsExpanded).foregroundStyle(.secondary)
+        if detailsExpanded {
+            VStack(alignment: .leading, spacing: 8) {
+                HostSharingMetrics(metrics: session.presentationMetrics)
+                HostVideoMetrics(metrics: session.presentationMetrics,
+                                 showBitrateTarget: session.supportsAdaptive60 && session.adaptive60,
+                                 syntheticVideo: session.syntheticVideoRequested)
+            }
+            .eightRemoteCard(radius: 16)
+        }
+    }
+
+    private var rowDivider: some View { Divider().opacity(0.6).padding(.horizontal, 16) }
+
+    /// One setting: its name and a line about it on the left, its control on the right.
+    private func settingRow<Control: View>(_ title: Text, _ caption: Text? = nil,
+                                           @ViewBuilder control: () -> Control) -> some View {
+        HStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(.subheadline)
-                if !granted {
-                    Text(purpose).font(.caption).foregroundStyle(.secondary)
+                title
+                if let caption {
+                    caption.font(.subheadline).foregroundStyle(.secondary)
                 }
             }
-            Spacer(minLength: 8)
-            if granted {
-                Label("Allowed", systemImage: "checkmark.circle.fill")
-                    .font(.subheadline)
-                    .foregroundStyle(.green)
-            } else {
+            .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 12)
+            control().labelsHidden().toggleStyle(.switch)
+        }
+    }
+
+    /// The line that opens and closes a part of the page: its name, what is set now, and an arrow.
+    private func disclosure(_ title: String, summary: String, summaryColor: Color = .secondary,
+                            isExpanded: Binding<Bool>, horizontal: CGFloat = 16, vertical: CGFloat = 12) -> some View {
+        Button {
+            isExpanded.wrappedValue.toggle()
+        } label: {
+            HStack(spacing: 8) {
+                Text(title)
+                Spacer(minLength: 8)
+                Text(summary).foregroundStyle(summaryColor)
+                Image(systemName: isExpanded.wrappedValue ? "chevron.down" : "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 12)
+                    .accessibilityHidden(true)
+            }
+            .padding(.horizontal, horizontal)
+            .padding(.vertical, vertical)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityValue(isExpanded.wrappedValue ? "Expanded" : "Collapsed")
+    }
+
+    private func section<Content: View>(_ title: String, summary: String, summaryColor: Color = .secondary,
+                                        isExpanded: Binding<Bool>, @ViewBuilder content: () -> Content) -> some View {
+        VStack(spacing: 0) {
+            disclosure(title, summary: summary, summaryColor: summaryColor, isExpanded: isExpanded)
+            if isExpanded.wrappedValue {
+                panel(EightRemoteStyle.insetSurface(for: colorScheme), content: content)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 14)
+            }
+        }
+    }
+
+    /// Rows on a ground of their own, each set apart from the one above it. Without rows it is not there at all.
+    private func panel<Content: View>(_ ground: Color, @ViewBuilder content: () -> Content) -> some View {
+        Group(subviews: content()) { rows in
+            if !rows.isEmpty {
+                VStack(alignment: .leading, spacing: 10) {
+                    ForEach(rows) { row in
+                        if row.id != rows.first?.id { Divider().opacity(0.6) }
+                        row
+                    }
+                }
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(ground, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+        }
+    }
+
+    private func wideButton(_ title: String, icon: String? = nil, prominent: Bool = false,
+                            action: @escaping () -> Void) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        return Button(action: action) {
+            Group {
+                if let icon { Label(title, systemImage: icon) } else { Text(title) }
+            }
+            .fontWeight(.semibold)
+            .foregroundStyle(prominent ? Color.white : Color.primary)
+            .frame(maxWidth: .infinity, minHeight: 38)
+            .background(prominent ? EightRemoteStyle.accent : EightRemoteStyle.insetSurface(for: colorScheme), in: shape)
+            .overlay(shape.strokeBorder(prominent ? Color.clear : EightRemoteStyle.cardBorder(for: colorScheme),
+                                        lineWidth: 1))
+            .contentShape(shape)
+        }
+        .buttonStyle(EightRemotePressButtonStyle())
+    }
+
+    private var remoteInputRow: some View {
+        let title = Text("Allow remote input")
+        let caption: Text = if !session.canControl {
+            Text("Needs \(HostInputPermission.listName()) permission.")
+        } else if session.syntheticVideoRequested {
+            Text("Not available in this test.")
+        } else if session.inputEventFailed && !session.controlEnabled {
+            Text("Turned off: macOS could not create a keyboard or mouse event.")
+                .foregroundStyle(EightRemoteStatusTone.attention.color)
+        } else if !session.sharing {
+            Text("Available while sharing.")
+        } else if session.controlEnabled {
+            Text("Stays on until sharing stops or you hide the app.")
+        } else {
+            Text("The viewer can only watch.")
+        }
+        return settingRow(title, caption) {
+            Toggle("Allow remote input", isOn: Binding(
+                get: { session.controlEnabled },
+                set: { session.setControlEnabled($0) }
+            ))
+            .disabled(!session.sharing || !session.canControl || session.syntheticVideoRequested)
+        }
+    }
+
+    private var keepAwakeRow: some View {
+        settingRow(Text("Keep Mac awake while sharing")) {
+            Toggle("Keep Mac awake while sharing", isOn: Binding(
+                get: { session.keepAwake },
+                set: { session.setKeepAwake($0) }
+            ))
+            .disabled(session.isQuitting)
+        }
+        .help("Locking the Mac or putting it to sleep still stops sharing.")
+    }
+
+    private var videoSummary: String {
+        let codecSuffix = session.preferHEVC && HostVideoEncoder.supportsHardwareHEVC ? " · HEVC" : ""
+        return "\(session.streamQuality.shortLabel) · \(session.streamFrameRate.label)\(codecSuffix)"
+    }
+
+    @ViewBuilder private var videoContent: some View {
+        let quality = session.streamQuality.settings
+        let bitrate = session.streamFrameRate.bitrate(base: quality.bitrate) / 1_000_000
+        settingRow(Text("Stream quality")) {
+            Picker("Stream quality", selection: Binding(
+                get: { session.streamQuality },
+                set: { session.setStreamQuality($0) }
+            )) {
+                ForEach(HostStreamQuality.allCases) { quality in
+                    Text(quality.rawValue).tag(quality)
+                }
+            }
+            .fixedSize()
+            .disabled(session.sharing)
+        }
+        settingRow(Text("Target frame rate")) {
+            Picker("Target frame rate", selection: Binding(
+                get: { session.streamFrameRate },
+                set: { session.setStreamFrameRate($0) }
+            )) {
+                ForEach(HostFrameRate.allCases) { frameRate in
+                    Text(frameRate.label).tag(frameRate)
+                }
+            }
+            .fixedSize()
+            .disabled(session.sharing)
+        }
+        settingRow(Text("Lower latency"), Text("Prioritize faster response. Motion may be less even.")) {
+            Toggle("Lower latency", isOn: Binding(
+                get: { session.lowerLatency },
+                set: { session.setLowerLatency($0) }
+            ))
+        }
+        settingRow(Text("Prefer HEVC (H.265)"),
+                   Text("Smaller hardware-encoded frames when the viewer supports HEVC.")) {
+            Toggle("Prefer HEVC (H.265)", isOn: Binding(
+                get: { session.preferHEVC },
+                set: { session.setPreferHEVC($0) }
+            ))
+            .disabled(session.sharing || !HostVideoEncoder.supportsHardwareHEVC)
+        }
+        settingRow(Text("Adaptive bitrate"), Text("Reduces video bitrate when the connection falls behind.")) {
+            Toggle("Adaptive bitrate", isOn: Binding(
+                get: { session.adaptive60 },
+                set: { session.setAdaptive60($0) }
+            ))
+            .disabled(session.sharing)
+        }
+        if session.supportsFastNativeEncoder {
+            settingRow(Text("Faster Native encoding")) {
+                Toggle("Faster Native encoding", isOn: Binding(
+                    get: { session.fastNativeEncoder },
+                    set: { session.setFastNativeEncoder($0) }
+                ))
+                .disabled(session.sharing)
+                .help("Improve full-resolution throughput. This can use more network bandwidth.")
+            }
+        }
+        note("Up to \(quality.maxWidth.formatted()) × \(quality.maxHeight.formatted()), targeting \(bitrate) Mbps."
+             + (session.sharing ? " Stop sharing to change quality, frame rate, HEVC or Adaptive bitrate. Lower latency can change at any time." : ""))
+    }
+
+    private func note(_ text: String) -> some View {
+        Text(text).font(.subheadline).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var reusableRow: some View {
+        settingRow(Text("Reusable connection over Tailscale"),
+                   Text(session.useRelay ? "Not available with a relay."
+                        : "Saved viewers can reconnect while this app is open and the Mac is awake and unlocked.")) {
+            Toggle("Reusable connection over Tailscale", isOn: $session.reusableConnection)
+                .disabled(session.sharing || session.useRelay)
+        }
+    }
+
+    /// Of the relay or of Tailscale, whichever is used. One-time sharing on the local network has neither.
+    @ViewBuilder private var addressRow: some View {
+        if session.useRelay {
+            fieldRow("Relay address", text: $session.relayAddress, width: 210)
+        } else if session.reusableConnection {
+            fieldRow("Tailscale address", Text("Must belong to an active VPN on this Mac."),
+                     text: $session.tailscaleAddress, prompt: Text("Automatic"), width: 150)
+        }
+    }
+
+    @ViewBuilder private var portRow: some View {
+        if session.useRelay {
+            fieldRow("Relay port", text: $session.relayPort, width: 80)
+        } else if session.reusableConnection {
+            fieldRow("Tailscale port", text: $session.tailscalePort, width: 80)
+        }
+    }
+
+    private func fieldRow(_ title: String, _ caption: Text? = nil, text: Binding<String>, prompt: Text? = nil,
+                          width: CGFloat) -> some View {
+        settingRow(Text(title), caption) {
+            TextField(title, text: text, prompt: prompt)
+                .textFieldStyle(.roundedBorder)
+                .accessibilityLabel(title)
+                .frame(maxWidth: width)
+                .disabled(session.sharing)
+        }
+    }
+
+    @ViewBuilder private var connectionContent: some View {
+        reusableRow
+        if session.reusableConnection {
+            settingRow(Text("Allow local connections"), Text("Paired viewers can use your local network.")) {
+                Toggle("Allow local connections", isOn: Binding(
+                    get: { session.allowLocalConnections },
+                    set: { session.setAllowLocalConnections($0) }
+                ))
+                .disabled(session.sharing)
+            }
+        }
+        let advanced = advancedExpanded ?? session.useRelay
+        disclosure("Advanced", summary: "Address, port, relay",
+                   isExpanded: Binding(get: { advanced }, set: { advancedExpanded = $0 }), horizontal: 0, vertical: 10)
+            .padding(.vertical, -10)
+        if advanced { advancedContent }
+        if session.sharing { note("Stop sharing to change the connection.") }
+        if session.reusableConnection {
+            HStack(spacing: 12) {
+                Button(role: .destructive) {
+                    confirmingPairingReset = true
+                } label: {
+                    Text("Reset Pairing…").foregroundStyle(.red).padding(.vertical, 10).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .padding(.vertical, -10)
+                .disabled(session.resettingPairing)
+                Spacer(minLength: 0)
+                note("Stops sharing and revokes saved invites.").multilineTextAlignment(.trailing)
+            }
+        }
+    }
+
+    @ViewBuilder private var advancedContent: some View {
+        settingRow(Text("This Mac on the local network")) {
+            Text(session.displayedLocalAddress).monospacedDigit().foregroundStyle(.secondary).textSelection(.enabled)
+        }
+        if !session.useRelay {
+            addressRow
+            portRow
+        }
+        settingRow(Text("Use a relay"),
+                   session.reusableConnection ? Text("Not available with a reusable connection.") : nil) {
+            Toggle("Use a relay", isOn: Binding(
+                get: { session.useRelay },
+                // Advanced may be open only because of the relay; it must not close under the pointer.
+                set: { advancedExpanded = true; session.useRelay = $0 }
+            ))
+            .disabled(session.sharing || session.reusableConnection)
+        }
+        if session.useRelay {
+            addressRow
+            portRow
+        }
+    }
+
+    @ViewBuilder private var permissionsContent: some View {
+        permissionRow("Screen Recording", granted: session.canCapture,
+                      purpose: "Required to share this Mac's screen.",
+                      request: session.requestCapturePermission, pane: "Privacy_ScreenCapture")
+        permissionRow(HostInputPermission.listName(), granted: session.canControl,
+                      purpose: HostInputPermission.guidance(),
+                      request: session.requestControlPermission,
+                      pane: HostInputPermission.settingsPane())
+    }
+
+    private func permissionRow(_ title: String, granted: Bool, purpose: String,
+                               request: @escaping () -> Void, pane: String?) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            settingRow(Text(title), granted ? nil : Text(purpose)) {
+                if granted {
+                    Label("Allowed", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+                }
+            }
+            if !granted {
                 HStack(spacing: 8) {
                     Button("Request", action: request)
                         .accessibilityLabel("Request \(title)")
                     Button("Open Settings") { session.openSettings(pane) }
                         .accessibilityLabel("Open Settings for \(title)")
                 }
-            }
-        }
-    }
-
-    private var videoContent: some View {
-        let quality = session.streamQuality.settings
-        let bitrate = session.streamFrameRate.bitrate(base: quality.bitrate) / 1_000_000
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("Stream quality").font(.subheadline)
-                Spacer(minLength: 8)
-                Picker("Stream quality", selection: Binding(
-                    get: { session.streamQuality },
-                    set: { session.setStreamQuality($0) }
-                )) {
-                    ForEach(HostStreamQuality.allCases) { quality in
-                        Text(quality.rawValue).tag(quality)
-                    }
-                }
-                .labelsHidden()
-                .fixedSize()
-                .disabled(session.sharing)
-            }
-            HStack {
-                Text("Target frame rate").font(.subheadline)
-                Spacer(minLength: 8)
-                Picker("Target frame rate", selection: Binding(
-                    get: { session.streamFrameRate },
-                    set: { session.setStreamFrameRate($0) }
-                )) {
-                    ForEach(HostFrameRate.allCases) { frameRate in
-                        Text(frameRate.label).tag(frameRate)
-                    }
-                }
-                .labelsHidden()
-                .fixedSize()
-                .disabled(session.sharing)
-            }
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Lower latency").font(.subheadline)
-                    Text("Prioritize faster response. Motion may be less even.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer(minLength: 8)
-                Toggle("Lower latency", isOn: Binding(
-                    get: { session.lowerLatency },
-                    set: { session.setLowerLatency($0) }
-                ))
-                .labelsHidden()
-                .toggleStyle(.switch)
-            }
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Prefer HEVC (H.265)").font(.subheadline)
-                    Text("Smaller hardware-encoded frames when the viewer supports HEVC.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer(minLength: 8)
-                Toggle("Prefer HEVC (H.265)", isOn: Binding(
-                    get: { session.preferHEVC },
-                    set: { session.setPreferHEVC($0) }
-                ))
-                .labelsHidden()
-                .toggleStyle(.switch)
-                .disabled(session.sharing || !HostVideoEncoder.supportsHardwareHEVC)
-            }
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Adaptive bitrate").font(.subheadline)
-                    Text("Reduces video bitrate when the connection falls behind.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer(minLength: 8)
-                Toggle("Adaptive bitrate", isOn: Binding(
-                    get: { session.adaptive60 },
-                    set: { session.setAdaptive60($0) }
-                ))
-                .labelsHidden()
-                .toggleStyle(.switch)
-                .disabled(session.sharing)
-            }
-            if session.supportsFastNativeEncoder {
-                HStack {
-                    Text("Faster Native encoding").font(.subheadline)
-                    Spacer(minLength: 8)
-                    Toggle("Faster Native encoding", isOn: Binding(
-                        get: { session.fastNativeEncoder },
-                        set: { session.setFastNativeEncoder($0) }
-                    ))
-                    .labelsHidden()
-                    .toggleStyle(.switch)
-                    .disabled(session.sharing)
-                    .help("Improve full-resolution throughput. This can use more network bandwidth.")
-                }
-            }
-            Text("Up to \(quality.maxWidth.formatted()) × \(quality.maxHeight.formatted()), targeting \(bitrate) Mbps."
-                 + (session.sharing ? " Stop sharing to change quality, frame rate, HEVC or Adaptive bitrate. Lower latency can change at any time." : ""))
-                .font(.caption)
-                .foregroundStyle(.secondary)
-        }
-    }
-
-    private var connectionContent: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("This Mac on the local network").font(.subheadline)
-                Spacer(minLength: 8)
-                Text(session.displayedLocalAddress)
-                    .font(.subheadline.monospacedDigit())
-                    .foregroundStyle(.secondary)
-            }
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Reusable connection over Tailscale").font(.subheadline)
-                    Text("Saved viewers can reconnect without a new invite.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer(minLength: 8)
-                Toggle("Reusable connection over Tailscale", isOn: $session.reusableConnection)
-                    .labelsHidden()
-                    .toggleStyle(.switch)
-                    .disabled(session.sharing || session.useRelay)
-            }
-            if session.reusableConnection {
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Allow local connections").font(.subheadline)
-                        Text("Paired viewers can connect over your local network when available.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer(minLength: 8)
-                    Toggle("Allow local connections", isOn: Binding(
-                        get: { session.allowLocalConnections },
-                        set: { session.setAllowLocalConnections($0) }
-                    ))
-                    .labelsHidden()
-                    .toggleStyle(.switch)
-                    .disabled(session.sharing)
-                }
-                HStack {
-                    Text("Tailscale address").font(.subheadline)
-                    Spacer(minLength: 8)
-                    TextField("Tailscale address", text: $session.tailscaleAddress,
-                              prompt: Text(session.displayedTailscaleAddress ?? "Enter the IP shown in Tailscale"))
-                        .textFieldStyle(.roundedBorder)
-                        .frame(maxWidth: 210)
-                        .disabled(session.sharing)
-                }
-                HStack {
-                    Text("Tailscale port").font(.subheadline)
-                    Spacer(minLength: 8)
-                    TextField("Tailscale port", text: $session.tailscalePort)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(maxWidth: 110)
-                        .disabled(session.sharing)
-                }
-                Button("Reset Pairing…", role: .destructive) { confirmingPairingReset = true }
-                    .disabled(session.resettingPairing)
-            }
-            HStack {
-                Text("Use a relay").font(.subheadline)
-                Spacer(minLength: 8)
-                Toggle("Use a relay", isOn: $session.useRelay)
-                    .labelsHidden()
-                    .toggleStyle(.switch)
-                    .disabled(session.sharing || session.reusableConnection)
-            }
-            if session.useRelay {
-                HStack {
-                    Text("Relay address").font(.subheadline)
-                    Spacer(minLength: 8)
-                    TextField("Relay address", text: $session.relayAddress)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(maxWidth: 210)
-                        .disabled(session.sharing)
-                }
-                HStack {
-                    Text("Relay port").font(.subheadline)
-                    Spacer(minLength: 8)
-                    TextField("Relay port", text: $session.relayPort)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(maxWidth: 110)
-                        .disabled(session.sharing)
-                }
-            }
-            if session.reusableConnection {
-                Text("The Tailscale address must belong to an active VPN tunnel on this Mac. The host waits for reconnects while the app stays open and the Mac stays awake and unlocked with its display on. If you enable remote input, it stays enabled between connections until sharing stops, you hide the app, or you lose permission.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
             }
         }
     }

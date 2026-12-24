@@ -25,6 +25,8 @@ private enum GuideTopic: String, Identifiable {
 }
 
 struct EightRemoteHelpLinks: View {
+    /// The Mac Host opens its counters from the same row.
+    var diagnostics: Binding<Bool>? = nil
     @State private var topic: GuideTopic?
 
     var body: some View {
@@ -37,17 +39,27 @@ struct EightRemoteHelpLinks: View {
     }
 
     @ViewBuilder private var links: some View {
-        ForEach([GuideTopic.support, .privacy]) { item in
-            Button { topic = item } label: {
-                Label(item.title, systemImage: item.icon)
-                    .font(.subheadline)
-                    .fixedSize(horizontal: true, vertical: false)
-                    .frame(minHeight: 44)
-                    .contentShape(Rectangle())
+        if let diagnostics {
+            link("Diagnostics", icon: diagnostics.wrappedValue ? "chevron.down" : "chevron.right", id: "diagnostics") {
+                diagnostics.wrappedValue.toggle()
             }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("8remote.\(item.rawValue)")
+            .accessibilityValue(diagnostics.wrappedValue ? "Expanded" : "Collapsed")
         }
+        ForEach([GuideTopic.support, .privacy]) { item in
+            link(item.title, icon: item.icon, id: item.rawValue) { topic = item }
+        }
+    }
+
+    private func link(_ title: String, icon: String, id: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Label(title, systemImage: icon)
+                .font(.subheadline)
+                .fixedSize(horizontal: true, vertical: false)
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("8remote.\(id)")
     }
 }
 
