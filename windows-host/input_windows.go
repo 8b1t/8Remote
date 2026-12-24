@@ -97,6 +97,16 @@ func normToAbs(v float64) int32 {
 	return int32(math.Round(v * 65535.0))
 }
 
+var modifierBits = [4]struct {
+	bit uint64
+	vk  uint16
+}{
+	{0x00020000, 0x10}, // VK_SHIFT
+	{0x00040000, 0x11}, // VK_CONTROL
+	{0x00080000, 0x12}, // VK_MENU (Alt)
+	{0x00100000, 0x5B}, // VK_LWIN
+}
+
 func (w *WindowsInput) Apply(msg InputMessage) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -109,13 +119,15 @@ func (w *WindowsInput) Apply(msg InputMessage) {
 		w.scrollRemX, w.scrollRemY = 0, 0
 	}
 
+	var stack [8]winInput
+	batch := stack[:0]
 	if msg.Modifiers != nil {
-		w.syncModifiersLocked(*msg.Modifiers)
+		batch = w.appendModifierSyncLocked(batch, *msg.Modifiers)
 	}
 
 	switch msg.Kind {
 	case "move":
-		sendWinInputs(mouseInput(normToAbs(*msg.X), normToAbs(*msg.Y), 0, mouseEventMove|mouseEventAbsolute))
+		batch = append(batch, mouseInput(normToAbs(*msg.X), normToAbs(*msg.Y), 0, mouseEventMove|mouseEventAbsolute))
 	case "down":
 		var flag uint32
 		switch *msg.Button {
@@ -126,10 +138,11 @@ func (w *WindowsInput) Apply(msg InputMessage) {
 		case 2:
 			flag = mouseEventMiddleDown
 		default:
+			sendWinInputs(batch...)
 			return
 		}
 		w.heldButtons[*msg.Button] = true
-		sendWinInputs(mouseInput(normToAbs(*msg.X), normToAbs(*msg.Y), 0, mouseEventMove|mouseEventAbsolute|flag))
+		batch = append(batch, mouseInput(normToAbs(*msg.X), normToAbs(*msg.Y), 0, mouseEventMove|mouseEventAbsolute|flag))
 	case "up":
 		var flag uint32
 		switch *msg.Button {
@@ -140,10 +153,11 @@ func (w *WindowsInput) Apply(msg InputMessage) {
 		case 2:
 			flag = mouseEventMiddleUp
 		default:
+			sendWinInputs(batch...)
 			return
 		}
 		delete(w.heldButtons, *msg.Button)
-		sendWinInputs(mouseInput(normToAbs(*msg.X), normToAbs(*msg.Y), 0, mouseEventMove|mouseEventAbsolute|flag))
+		batch = append(batch, mouseInput(normToAbs(*msg.X), normToAbs(*msg.Y), 0, mouseEventMove|mouseEventAbsolute|flag))
 	case "scroll":
 		w.scrollRemX += *msg.Dx * 12.0
 		w.scrollRemY += *msg.Dy * 12.0
@@ -151,14 +165,12 @@ func (w *WindowsInput) Apply(msg InputMessage) {
 		iy := int32(math.Trunc(w.scrollRemY))
 		w.scrollRemX -= float64(ix)
 		w.scrollRemY -= float64(iy)
-		var batch []winInput
 		if iy != 0 {
 			batch = append(batch, mouseInput(0, 0, uint32(iy), mouseEventWheel))
 		}
 		if ix != 0 {
 			batch = append(batch, mouseInput(0, 0, uint32(-ix), mouseEventHWheel))
 		}
-		sendWinInputs(batch...)
 	case "keyDown":
 		if vk, ext, ok := macKeyToWinVK(*msg.KeyCode); ok {
 			w.heldKeys[vk] = ext
@@ -166,7 +178,7 @@ func (w *WindowsInput) Apply(msg InputMessage) {
 			if ext {
 				flags |= keyEventExtended
 			}
-			sendWinInputs(keybdInput(vk, 0, flags))
+			batch = append(batch, keybdInput(vk, 0, flags))
 		}
 	case "keyUp":
 		if vk, ext, ok := macKeyToWinVK(*msg.KeyCode); ok {
@@ -175,19 +187,18 @@ func (w *WindowsInput) Apply(msg InputMessage) {
 			if ext {
 				flags |= keyEventExtended
 			}
-			sendWinInputs(keybdInput(vk, 0, flags))
+			batch = append(batch, keybdInput(vk, 0, flags))
 		}
 	case "text":
 		units := utf16.Encode([]rune(*msg.Text))
-		batch := make([]winInput, 0, len(units)*2)
 		for _, u := range units {
 			batch = append(batch,
 				keybdInput(0, u, keyEventUnicode),
 				keybdInput(0, u, keyEventUnicode|keyEventKeyUp),
 			)
 		}
-		sendWinInputs(batch...)
 	}
+	sendWinInputs(batch...)
 }
 
 func (w *WindowsInput) ReleaseAll() {
@@ -227,29 +238,22 @@ func (w *WindowsInput) releaseAllLocked() {
 	sendWinInputs(batch...)
 }
 
-func (w *WindowsInput) syncModifiersLocked(cgFlags uint64) {
-	// CGEventFlags bits: Shift=0x020000, Control=0x040000, Option/Alt=0x080000, Command/Win=0x100000.
-	desired := map[uint16]bool{
-		0x10: (cgFlags & 0x00020000) != 0, // VK_SHIFT
-		0x11: (cgFlags & 0x00040000) != 0, // VK_CONTROL
-		0x12: (cgFlags & 0x00080000) != 0, // VK_MENU (Alt)
-		0x5B: (cgFlags & 0x00100000) != 0, // VK_LWIN
-	}
-	var batch []winInput
-	for vk, want := range desired {
-		have := w.heldModifier[vk]
+func (w *WindowsInput) appendModifierSyncLocked(batch []winInput, cgFlags uint64) []winInput {
+	for _, m := range modifierBits {
+		want := (cgFlags & m.bit) != 0
+		have := w.heldModifier[m.vk]
 		if want == have {
 			continue
 		}
 		if want {
-			w.heldModifier[vk] = true
-			batch = append(batch, keybdInput(vk, 0, 0))
+			w.heldModifier[m.vk] = true
+			batch = append(batch, keybdInput(m.vk, 0, 0))
 		} else {
-			delete(w.heldModifier, vk)
-			batch = append(batch, keybdInput(vk, 0, keyEventKeyUp))
+			delete(w.heldModifier, m.vk)
+			batch = append(batch, keybdInput(m.vk, 0, keyEventKeyUp))
 		}
 	}
-	sendWinInputs(batch...)
+	return batch
 }
 
 // macKeyToWinVK maps macOS virtual keycodes (Carbon Events.h / HIToolbox, 0..127) to Win32 VK codes.

@@ -8,8 +8,12 @@ import (
 
 // VideoFeedbackGate serializes 8RVF FeedbackAccepted with credited VideoPacket writes,
 // enforces strictly monotonic timestamps across burst frames, and paces bursts against
-// the bounded 3-frame credit window.
+// the bounded credit window.
+//
+// Lock order: sendMu -> mu. mu is never held while writing to the socket so incoming
+// viewer decoded-ACKs can update credits immediately without waiting on TCP send calls.
 type VideoFeedbackGate struct {
+	sendMu         sync.Mutex
 	mu             sync.Mutex
 	feedbackActive bool
 	credits        *CreditWindow
@@ -27,18 +31,30 @@ func NewVideoFeedbackGate(maxWindow int) *VideoFeedbackGate {
 	}
 }
 
-// AcceptFeedback sends FeedbackAccepted and enables credit tracking strictly under mu
-// (lock order: gate.mu -> ch.writeMu) so no credited VideoPacket can precede FeedbackAccepted.
+func (g *VideoFeedbackGate) WakeCh() <-chan struct{} {
+	return g.wakeCh
+}
+
+// AcceptFeedback sends FeedbackAccepted and enables credit tracking strictly under sendMu
+// so no credited VideoPacket can precede FeedbackAccepted on the wire.
 func (g *VideoFeedbackGate) AcceptFeedback(send func() error) error {
+	g.sendMu.Lock()
+	defer g.sendMu.Unlock()
+
 	g.mu.Lock()
-	defer g.mu.Unlock()
 	if g.feedbackActive {
+		g.mu.Unlock()
 		return nil
 	}
+	g.mu.Unlock()
+
 	if err := send(); err != nil {
 		return err
 	}
+
+	g.mu.Lock()
 	g.feedbackActive = true
+	g.mu.Unlock()
 	return nil
 }
 
@@ -86,17 +102,20 @@ func (g *VideoFeedbackGate) Stats() (feedbackActive bool, outstanding int, acked
 }
 
 // WaitAndSend waits for credit availability (up to ackTimeout), enforces strictly increasing
-// timestamps across multi-packet encoder bursts, tracks credit, and writes the frame.
+// timestamps across multi-packet encoder bursts, tracks credit under mu, and writes outside mu.
 func (g *VideoFeedbackGate) WaitAndSend(pkt *VideoPacket, stopCh <-chan struct{}, send func([]byte) error) error {
 	for {
+		g.sendMu.Lock()
 		g.mu.Lock()
 		wait := g.feedbackActive && g.credits.IsFull()
 		if wait {
 			if oldest, ok := g.credits.OldestAge(time.Now()); ok && oldest >= g.ackTimeout {
 				g.mu.Unlock()
+				g.sendMu.Unlock()
 				return errors.New("viewer stopped acknowledging video")
 			}
 			g.mu.Unlock()
+			g.sendMu.Unlock()
 
 			timer := time.NewTimer(250 * time.Millisecond)
 			select {
@@ -118,16 +137,20 @@ func (g *VideoFeedbackGate) WaitAndSend(pkt *VideoPacket, stopCh <-chan struct{}
 		raw, err := pkt.Encode()
 		if err != nil {
 			g.mu.Unlock()
+			g.sendMu.Unlock()
 			return err
 		}
 		if g.feedbackActive {
 			if err := g.credits.Sent(pkt.TimestampUs, time.Now()); err != nil {
 				g.mu.Unlock()
+				g.sendMu.Unlock()
 				return err
 			}
 		}
-		err = send(raw)
 		g.mu.Unlock()
+
+		err = send(raw)
+		g.sendMu.Unlock()
 		return err
 	}
 }

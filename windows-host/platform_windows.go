@@ -148,7 +148,7 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 	}
 	enc.ForceKeyframe()
 
-	creditWindow := 2
+	creditWindow := 3
 	if cfg.FPS > 60 {
 		creditWindow = 4
 	}
@@ -262,6 +262,23 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 		}
 	}
 
+	waitForCredit := func() bool {
+		timer := time.NewTimer(16 * time.Millisecond)
+		defer timer.Stop()
+		select {
+		case <-stopCh:
+			return false
+		case err := <-sendErrCh:
+			hostLogf("%v", err)
+			ch.Close(err.Error())
+			return false
+		case <-gate.WakeCh():
+			return true
+		case <-timer.C:
+			return true
+		}
+	}
+
 	for {
 		select {
 		case <-stopCh:
@@ -302,7 +319,13 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 		}
 
 		// Drop only unencoded frames when credits or the 1-slot sender handoff are full.
-		if gate.IsFull() || len(sendCh) >= cap(sendCh) {
+		if gate.IsFull() {
+			if !waitForCredit() {
+				return
+			}
+			continue
+		}
+		if len(sendCh) >= cap(sendCh) {
 			if !waitBriefly(time.Millisecond) {
 				return
 			}

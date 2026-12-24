@@ -243,6 +243,13 @@ func main() {
 		}
 	}
 
+	defer func() {
+		if r := recover(); r != nil {
+			hostLogf("FATAL PANIC: %v\n%s", r, string(debug.Stack()))
+			os.Exit(1)
+		}
+	}()
+
 	if !isCLI && runPlatformUI(cfg) {
 		return
 	}
@@ -491,6 +498,15 @@ func serveConnection(cfg HostConfig, conn net.Conn, secret []byte, relayPrelude 
 		}
 	}
 
+	allowCheck := func() bool {
+		if cfg.AllowInputCheck != nil {
+			return cfg.AllowInputCheck()
+		}
+		return cfg.AllowInput
+	}
+	dispatcher := NewInputDispatcher(input.Apply, input.ReleaseAll, allowCheck)
+	defer dispatcher.Close()
+
 	var ch *HostChannel
 	ch = NewHostChannel(conn, secret, SessionCallbacks{
 		OnRelayWait: onRelayWait,
@@ -519,16 +535,15 @@ func serveConnection(cfg HostConfig, conn net.Conn, secret []byte, relayPrelude 
 			}
 		},
 		OnInput: func(msg InputMessage) {
-			allowed := cfg.AllowInput
-			if cfg.AllowInputCheck != nil {
-				allowed = cfg.AllowInputCheck()
+			if !allowCheck() {
+				return
 			}
-			if allowed {
-				input.Apply(msg)
+			if !dispatcher.Enqueue(msg) {
+				ch.Close("input queue overflow")
 			}
 		},
 		OnDisconnect: func(reason string) {
-			input.ReleaseAll()
+			dispatcher.ReleaseAll()
 			stopOnce.Do(func() { close(stopStream) })
 			hostLogf("Session closed: %s", reason)
 			if cfg.OnSessionClosed != nil {

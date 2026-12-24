@@ -26,9 +26,11 @@ type HostChannel struct {
 	secret []byte
 	cb     SessionCallbacks
 
-	writeMu sync.Mutex
-	sendDir *CipherDirection
-	closed  bool
+	writeMu  sync.Mutex
+	sendDir  *CipherDirection
+	closed   bool
+	pongCh   chan []byte
+	pongStop chan struct{}
 
 	lastInputSeq uint64
 }
@@ -38,16 +40,21 @@ func NewHostChannel(conn net.Conn, secret []byte, cb SessionCallbacks) *HostChan
 		_ = tcp.SetNoDelay(true)
 	}
 	return &HostChannel{
-		conn:   conn,
-		secret: append([]byte(nil), secret...),
-		cb:     cb,
+		conn:     conn,
+		secret:   append([]byte(nil), secret...),
+		cb:       cb,
+		pongCh:   make(chan []byte, 4),
+		pongStop: make(chan struct{}),
 	}
 }
 
 func (c *HostChannel) Close(reason string) {
 	c.writeMu.Lock()
 	already := c.closed
-	c.closed = true
+	if !already {
+		c.closed = true
+		close(c.pongStop)
+	}
 	c.writeMu.Unlock()
 	if already {
 		return
@@ -154,6 +161,32 @@ func (c *HostChannel) Run(relayPrelude string) {
 		return
 	}
 
+	var pongWG sync.WaitGroup
+	pongWG.Add(1)
+	go func() {
+		defer pongWG.Done()
+		for {
+			select {
+			case <-c.pongStop:
+				return
+			case body := <-c.pongCh:
+				if err := c.SendMessage(MsgTypePong, body); err != nil {
+					c.Close("pong send failed")
+					return
+				}
+			}
+		}
+	}()
+	defer func() {
+		c.writeMu.Lock()
+		if !c.closed {
+			c.closed = true
+			close(c.pongStop)
+		}
+		c.writeMu.Unlock()
+		pongWG.Wait()
+	}()
+
 	readyReceived := false
 	for {
 		if !readyReceived {
@@ -198,9 +231,19 @@ func (c *HostChannel) Run(relayPrelude string) {
 				c.Close("ping payload limit")
 				return
 			}
-			if err := c.SendMessage(MsgTypePong, body); err != nil {
-				c.Close("pong send failed")
-				return
+			// Enqueue pong non-blockingly so TCP writes never stall decoded-ACK reads.
+			cp := append([]byte(nil), body...)
+			select {
+			case c.pongCh <- cp:
+			default:
+				select {
+				case <-c.pongCh:
+				default:
+				}
+				select {
+				case c.pongCh <- cp:
+				default:
+				}
 			}
 		case MsgTypePong:
 			if len(body) > MaxControlPayloadBytes {

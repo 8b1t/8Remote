@@ -317,6 +317,56 @@ func TestVideoFeedbackGateBurstMonotonicAndOrdering(t *testing.T) {
 	}
 }
 
+func TestVideoFeedbackGateAckDoesNotBlockOnSlowSend(t *testing.T) {
+	gate := NewVideoFeedbackGate(3)
+	if err := gate.AcceptFeedback(func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	stopCh := make(chan struct{})
+	defer close(stopCh)
+
+	inSend := make(chan struct{})
+	releaseSend := make(chan struct{})
+	sendDone := make(chan error, 1)
+
+	pkt := VideoPacket{
+		TimestampUs: 100,
+		Width:       320,
+		Height:      180,
+		IsKeyframe:  true,
+		AVCC:        []byte{0, 0, 0, 2, 0x65, 0x88},
+	}
+	go func() {
+		sendDone <- gate.WaitAndSend(&pkt, stopCh, func([]byte) error {
+			close(inSend)
+			<-releaseSend
+			return nil
+		})
+	}()
+
+	<-inSend
+	ackDone := make(chan error, 1)
+	go func() {
+		_ = gate.IsFull()
+		ackDone <- gate.Acknowledge(100, time.Now())
+	}()
+
+	select {
+	case err := <-ackDone:
+		if err != nil {
+			t.Fatalf("Acknowledge failed during slow send: %v", err)
+		}
+	case <-time.After(50 * time.Millisecond):
+		close(releaseSend)
+		t.Fatal("Acknowledge blocked on slow WaitAndSend socket write")
+	}
+
+	close(releaseSend)
+	if err := <-sendDone; err != nil {
+		t.Fatalf("WaitAndSend failed: %v", err)
+	}
+}
+
 func TestH264PackerEdgeCases(t *testing.T) {
 	sps := []byte{0x67, 0x64, 0x00, 0x28}
 	pps1 := []byte{0x68, 0xee, 0x3c, 0x80}

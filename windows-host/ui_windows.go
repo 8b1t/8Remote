@@ -44,6 +44,7 @@ var (
 	procDrawTextW               = modUser32.NewProc("DrawTextW")
 	procShowWindow              = modUser32.NewProc("ShowWindow")
 	procUpdateWindow            = modUser32.NewProc("UpdateWindow")
+	procSetForegroundWindow     = modUser32.NewProc("SetForegroundWindow")
 	procSetWindowPos            = modUser32.NewProc("SetWindowPos")
 	procSetCapture              = modUser32.NewProc("SetCapture")
 	procReleaseCapture          = modUser32.NewProc("ReleaseCapture")
@@ -729,8 +730,9 @@ func runPlatformUI(cfg HostConfig) bool {
 		HCursor:       app.cursorArr,
 		LpszClassName: className,
 	}
-	atom, _, _ := procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
+	atom, _, regErr := procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
 	if atom == 0 {
+		hostLogf("RegisterClassExW failed: %v", regErr)
 		return false
 	}
 
@@ -744,7 +746,7 @@ func runPlatformUI(cfg HostConfig) bool {
 	posX := work.Left + (work.Right-work.Left-winW)/2
 	posY := work.Top + (work.Bottom-work.Top-winH)/2
 
-	hwnd, _, _ := procCreateWindowExW.Call(
+	hwnd, _, createErr := procCreateWindowExW.Call(
 		0,
 		uintptr(unsafe.Pointer(className)),
 		uintptr(unsafe.Pointer(utf16Ptr("8Remote — Windows Host"))),
@@ -754,6 +756,7 @@ func runPlatformUI(cfg HostConfig) bool {
 		0, 0, hInst, 0,
 	)
 	if hwnd == 0 {
+		hostLogf("CreateWindowExW failed: %v", createErr)
 		return false
 	}
 	app.hwnd.Store(hwnd)
@@ -789,6 +792,8 @@ func runPlatformUI(cfg HostConfig) bool {
 
 	_, _, _ = procShowWindow.Call(hwnd, swShow)
 	_, _, _ = procUpdateWindow.Call(hwnd)
+	_, _, _ = procSetForegroundWindow.Call(hwnd)
+	hostLogf("Windows GUI ready (dpi=%d)", app.dpi)
 
 	var msg winMsg
 	for {
