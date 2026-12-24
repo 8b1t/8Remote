@@ -255,7 +255,7 @@ private actor ViewerSavedHosts {
             }
         case .rename(let id, let name):
             guard let index = hosts.firstIndex(where: { $0.id == id }) else {
-                throw RemoteError.invalid("This Mac is no longer saved.")
+                throw RemoteError.invalid("This host is no longer saved.")
             }
             hosts[index].name = name
         case .forget(let id):
@@ -474,18 +474,18 @@ struct ViewerWindow: View {
                     onConnect: connect
                 )
             }
-            .alert(nameEdit?.isRename == true ? "Rename Mac" : "Save Mac", isPresented: $showingNameEdit) {
-                TextField("Mac name", text: $hostName)
+            .alert(nameEdit?.isRename == true ? "Rename Host" : "Save Host", isPresented: $showingNameEdit) {
+                TextField("Host name", text: $hostName)
                 Button("Save", action: submitNameEdit)
                 Button("Cancel", role: .cancel) {}
             } message: {
-                Text("Enter a name for this Mac.")
+                Text("Enter a name for this host.")
             }
-            .alert("Forget This Mac?", isPresented: $confirmingForget, presenting: hostToForget) { host in
+            .alert("Forget This Host?", isPresented: $confirmingForget, presenting: hostToForget) { host in
                 Button("Forget", role: .destructive) { updateSavedHosts(.forget(host.id)) }
                 Button("Cancel", role: .cancel) {}
             } message: { _ in
-                Text("This removes the pairing from this viewer. Use Reset Pairing on the Mac to revoke it on all viewers.")
+                Text("This removes the pairing from this viewer. Use Reset Pairing on the host to revoke it on all viewers.")
             }
             #if os(iOS)
             .sheet(isPresented: $showingQRScanner) {
@@ -494,7 +494,7 @@ struct ViewerWindow: View {
                     connectScannedInvite(scannedRaw)
                 }
             }
-            .alert("Connect to Mac?", isPresented: Binding(
+            .alert("Connect to Host?", isPresented: Binding(
                 get: { incomingInvite != nil && !session.hasSession && !session.reconnectPending && !connectingSavedHost },
                 set: { presented in if !presented { incomingInvite = nil } }
             ), presenting: incomingInvite) { item in
@@ -730,7 +730,7 @@ struct ViewerWindow: View {
                 await tryTestConnection()
                 #endif
             } catch {
-                savedHostsError = "Could not read saved Macs from Keychain."
+                savedHostsError = "Could not read saved hosts from Keychain."
                 #if DEBUG
                 debugConnectionProgress.errorCode = 1
                 updateDebugProgress()
@@ -847,7 +847,7 @@ struct ViewerWindow: View {
             do {
                 guard let host = try await ViewerSavedHosts.shared.host(id: id) else {
                     savedHosts.removeAll { $0.id == id }
-                    savedHostsError = "This Mac is no longer saved."
+                    savedHostsError = "This host is no longer saved."
                     return
                 }
                 savedHostsError = nil
@@ -881,7 +881,7 @@ struct ViewerWindow: View {
         } else if let host = session.savedHost(id: nameEdit.id, name: name) {
             updateSavedHosts(.save(host))
         } else {
-            savedHostsError = "Reconnect to this Mac before saving it."
+            savedHostsError = "Reconnect to this host before saving it."
         }
     }
 
@@ -897,7 +897,7 @@ struct ViewerWindow: View {
             } catch let error as RemoteError {
                 savedHostsError = error.localizedDescription
             } catch {
-                savedHostsError = "Could not update saved Macs in Keychain."
+                savedHostsError = "Could not update saved hosts in Keychain."
             }
         }
     }
@@ -1089,7 +1089,7 @@ private struct ViewerSaveHostButton: View {
     var body: some View {
         if session.saveableHost != nil {
             Button(action: onSave) {
-                Label("Save Mac", systemImage: "bookmark")
+                Label("Save Host", systemImage: "bookmark")
             }
             .disabled(disabled)
         }
@@ -1214,7 +1214,7 @@ private struct ViewerInviteCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text(savedHostsEmpty ? "Connect with an invite" : "New Mac")
+            Text(savedHostsEmpty ? "Connect with an invite" : "New Host")
                 .font(.headline.weight(.semibold))
             HStack(spacing: 10) {
                 SecureField("Paste an 8Remote invite", text: $invite)
@@ -1273,11 +1273,11 @@ private struct ViewerInviteCard: View {
                 .opacity(invite.isEmpty ? 0.5 : 1)
             }
             #if os(iOS)
-            Text("On the Mac, open 8Remote, choose Share, start sharing and scan the QR code or copy the invite.")
+            Text("On the host (Mac or Windows), open 8Remote, start sharing and scan the QR code or copy the invite.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
             #else
-            Text("On the Mac, open 8Remote, choose Share, start sharing and copy the invite.")
+            Text("On the host (Mac or Windows), open 8Remote, start sharing and copy the invite.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
             #endif
@@ -1318,7 +1318,7 @@ private struct ViewerAddMacSheet: View {
                 .padding(20)
             }
             .background(EightRemoteStyle.pageCanvas(for: colorScheme))
-            .navigationTitle("Add Mac")
+            .navigationTitle("Add Host")
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif
@@ -1391,7 +1391,7 @@ private struct ViewerSettingsCard: View {
                 VStack(alignment: .leading, spacing: 12) {
                     Toggle("Prefer local network", isOn: $preferLocal)
                         .disabled(reconnectPending)
-                    Toggle("Reconnect saved Macs automatically", isOn: $autoReconnect)
+                    Toggle("Reconnect saved hosts automatically", isOn: $autoReconnect)
                     #if os(iOS)
                     Divider().opacity(0.6)
                     Picker("Display renderer", selection: $rendererPreference) {
@@ -1469,8 +1469,8 @@ private struct ViewerConnectPage: View {
                             .contentShape(Circle())
                     }
                     .buttonStyle(EightRemotePressButtonStyle())
-                    .accessibilityLabel("Add Mac or scan invite")
-                    .help("Add Mac")
+                    .accessibilityLabel("Add Host or scan invite")
+                    .help("Add Host")
                     .disabled(session.hasSession || session.reconnectPending || connectingSavedHost)
                 }
                 .padding(.bottom, 2)
@@ -1481,8 +1481,8 @@ private struct ViewerConnectPage: View {
                 }
 
                 if let savedHostsError {
-                    ViewerProblemCard(title: "Saved Macs", message: savedHostsError) {
-                        Button("Reload Saved Macs", action: onReloadSavedHosts)
+                    ViewerProblemCard(title: "Saved Hosts", message: savedHostsError) {
+                        Button("Reload Saved Hosts", action: onReloadSavedHosts)
                             .disabled(savedHostsBusy)
                     }
                 }
@@ -1822,7 +1822,7 @@ private struct ViewerSessionBarRow: View {
                 .foregroundStyle(.secondary)
                 .padding(5)
                 .fixedSize()
-                .help("Save Mac")
+                .help("Save Host")
 
             Button(action: session.disconnect) {
                 Text(session.reconnectPending ? "Cancel" : "Disconnect")
@@ -2020,7 +2020,7 @@ private struct ViewerShortcutKeysRow: View {
                         .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
                 .buttonStyle(EightRemotePressButtonStyle())
-                .help("Paste local clipboard to Mac")
+                .help("Paste local clipboard to host")
             }
         }
     }
@@ -2161,7 +2161,7 @@ private struct ViewerKeyboardDrawer: View {
             ))
             .labelsHidden()
             .toggleStyle(.switch)
-            .accessibilityHint("Sends physical keyboard input to the connected Mac.")
+            .accessibilityHint("Sends physical keyboard input to the connected host.")
         }
         .fixedSize()
     }
@@ -2281,7 +2281,7 @@ private struct ViewerSessionErrors: View {
                 Label(savedHostsError, systemImage: "exclamationmark.triangle.fill")
                     .foregroundStyle(.red)
                 Spacer()
-                Button("Reload Saved Macs", action: onReloadSavedHosts)
+                Button("Reload Saved Hosts", action: onReloadSavedHosts)
                     .disabled(savedHostsBusy)
             }
             .font(.callout)
@@ -2562,9 +2562,9 @@ private struct ViewerSessionView: View {
         .overlay(alignment: .bottom) {
             if panning {
                 #if os(iOS)
-                let reach = "Taps don't reach the Mac."
+                let reach = "Taps don't reach the host."
                 #else
-                let reach = "Clicks don't reach the Mac."
+                let reach = "Clicks don't reach the host."
                 #endif
                 Text(controlsHidden ? "Pan mode: drag to move the picture. " + reach : "Drag to pan.")
                     .font(.caption)
@@ -2744,7 +2744,7 @@ private struct QRInviteScannerSheet: View {
                         .overlay(alignment: .bottom) {
                             Text(invalidScanWarning
                                  ? "Not an 8Remote invite QR code."
-                                 : "Point the camera at the QR code in 8Remote on your Mac.")
+                                 : "Point the camera at the QR code in 8Remote on your host.")
                                 .font(.callout.weight(.medium))
                                 .foregroundStyle(.white)
                                 .multilineTextAlignment(.center)

@@ -32,7 +32,7 @@ func newPlatformKeepAwake(bool) (*KeepAwake, error) { return &KeepAwake{}, nil }
 type HostConfig struct {
 	HostAddress, RelayAddress string
 	Port, MaxWidth, MaxHeight, FPS, Bitrate int
-	AllowInput, KeepAwake bool
+	AllowInput, KeepAwake, Reusable, CLI bool
 	AllowInputCheck func() bool
 	OnStreamInfo func(int, int, string)
 	OnFramesSent func(uint64)
@@ -40,6 +40,21 @@ type HostConfig struct {
 	OnSessionReady func()
 	OnSessionClosed func(string)
 }
+type PersistentHostIdentity struct {
+	ID  string
+	Key []byte
+}
+type HostIdentityManager struct{}
+func (m *HostIdentityManager) LoadOrCreate() (PersistentHostIdentity, error) { return PersistentHostIdentity{}, nil }
+func (m *HostIdentityManager) Reset() (PersistentHostIdentity, error)        { return PersistentHostIdentity{}, nil }
+func defaultHostIdentityManager() *HostIdentityManager                       { return &HostIdentityManager{} }
+type HostPreferences struct {
+	Reusable  bool
+	KeepAwake bool
+	Quality   string
+	FPS       int
+}
+func SaveHostPreferences(HostPreferences) {}
 type HostChannel struct{}
 func (c *HostChannel) Close(string) {}
 type WindowsInput struct{}
@@ -49,7 +64,7 @@ type KeepAwake struct{}
 func (k *KeepAwake) Active() bool { return false }
 func (k *KeepAwake) Release() {}
 type ConnectionInvite struct {
-	Host, Room, Ticket string
+	Host, Room, Ticket, PersistentID string
 	Port uint16
 	Key []byte
 	Relay bool
@@ -201,6 +216,30 @@ func main() {
 		panic(err)
 	}
 	fmt.Fprintf(manifest, "ui-waiting-card\t1\t%s\n", directPayload)
+
+	// Verify reusable invite QR with persist=<UUID> from the full Windows GUI waiting screen.
+	reusablePayload := "eightremote://connect?v=1&host=100.64.10.20&port=48732&key=qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqo&persist=12345678-ABCD-4EF0-9123-456789ABCDEF"
+	qrReusable, err := encodeQRMatrix(reusablePayload)
+	if err != nil {
+		panic(err)
+	}
+	snapReusable := snap
+	snapReusable.AddressLabel = "Tailscale"
+	snapReusable.AddressValue = "100.64.10.20"
+	snapReusable.Reusable = true
+	snapReusable.InviteURL = reusablePayload
+	snapReusable.QRMatrix = qrReusable
+	canvasR := newUICanvas(uiLogicalW, uiLogicalH)
+	layoutR := computeUILayout(uiLogicalW, uiLogicalH, 96, snapReusable)
+	_ = renderUI(canvasR, layoutR, snapReusable, uiInteractionState{}, 96)
+	pngBytesR, err := canvasR.EncodePNG()
+	if err != nil {
+		panic(err)
+	}
+	if err := os.WriteFile(filepath.Join(outDir, "ui-waiting-reusable.png"), pngBytesR, 0o600); err != nil {
+		panic(err)
+	}
+	fmt.Fprintf(manifest, "ui-waiting-reusable\t1\t%s\n", reusablePayload)
 }
 GO
 
@@ -250,7 +289,13 @@ struct VerifyWindowsQR {
                 exit(1)
             }
             if parseInvite {
-                _ = try ConnectionInvite.parse(got)
+                let parsed = try ConnectionInvite.parse(got)
+                if name == "ui-waiting-reusable" {
+                    guard parsed.persistentID?.uuidString == "12345678-ABCD-4EF0-9123-456789ABCDEF" else {
+                        fputs("FAIL: ui-waiting-reusable missing persistentID\n", stderr)
+                        exit(1)
+                    }
+                }
             }
             count += 1
             print("PASS \(name)\(parseInvite ? " (ConnectionInvite.parse OK)" : "")")

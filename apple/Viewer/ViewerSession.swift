@@ -907,7 +907,7 @@ final class ViewerSession: ObservableObject {
                 if !self.terminating {
                     let detail = reason.isEmpty ? "The connection closed." : reason
                     if saved && !self.connected {
-                        self.error = "\(detail) Check that the Mac is reachable. Use a new pairing invite if the host reset pairing."
+                        self.error = "\(detail) Check that the host is reachable. Use a new pairing invite if the host reset pairing."
                     } else {
                         self.error = detail
                     }

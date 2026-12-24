@@ -55,11 +55,11 @@
       ],
       [
         "Reconnect away from home",
-        "Install and connect Tailscale separately on both devices. Before starting a new share on the Mac, open Connection and enable Reusable connection over Tailscale. Connect with the new invite, then choose Save Mac. Later, choose Connect beside that Mac. For a direct local route, enable Allow local connections on the Mac and Prefer local network on the viewer. The Mac must stay awake, unlocked and sharing. Turn on Keep Mac awake while sharing to prevent idle display and system sleep."
+        "Install and connect Tailscale separately on both devices. Before starting a new share on the Mac, open Connection and enable Reusable connection over Tailscale. On Windows, enable Reusable pairing before selecting Start Sharing. Connect with the new invite, then choose Save Host. Later, choose Connect beside that host. For a direct local route, enable Allow local connections on the Mac and Prefer local network on the viewer. The host must stay awake, unlocked and sharing. Turn on Keep Mac awake while sharing (or Keep PC awake while sharing on Windows) to prevent idle display and system sleep."
       ],
       [
         "If you can’t connect",
-        "Check that the Mac still shows Stop Sharing. Verify Local Network access on the viewer. Guest networks can block connections between devices. If the Mac asks you to connect to a local network or says its network address is not private, one-time sharing cannot run on that network (for example one with only IPv6 or public addresses); use another network, or a reusable connection over Tailscale. For one-time sharing, end the old session, start sharing again and use a fresh invite. For a saved Mac, check the VPN on both devices. If you reset pairing, forget the old entry and pair again."
+        "Check that the Mac still shows Stop Sharing. Verify Local Network access on the viewer. Guest networks can block connections between devices. If the Mac asks you to connect to a local network or says its network address is not private, one-time sharing cannot run on that network (for example one with only IPv6 or public addresses); use another network, or a reusable connection over Tailscale. For one-time sharing, end the old session, start sharing again and use a fresh invite. For a saved host, check the VPN on both devices. If you reset pairing, forget the old entry and pair again."
       ],
       [
         "If the screen is blank or controls do nothing",

@@ -33,6 +33,8 @@ type HostStatusSnapshot struct {
 	AllowInput       bool
 	KeepAwake        bool
 	KeepAwakeActive  bool
+	Reusable         bool
+	PairingNotice    string
 	InviteURL        string
 	QRMatrix         [][]bool
 	StreamWidth      int
@@ -53,6 +55,8 @@ type HostController struct {
 	onChange    func()
 	input       *WindowsInput
 	awake       *KeepAwake
+	identityMgr *HostIdentityManager
+	savePrefs   bool
 	allowInput  atomic.Bool
 	runGen      uint64
 	activeLn    net.Listener
@@ -114,21 +118,23 @@ func NewHostController(cfg HostConfig, onChange func()) *HostController {
 		baseCfg:      cfg,
 		onChange:     onChange,
 		input:        NewWindowsInput(),
+		identityMgr:  defaultHostIdentityManager(),
 		lanIPs:       lanIPs,
 		tailscaleIPs: tsIPs,
 		useTailscale: len(tsIPs) > 0,
 		explicitHost: strings.TrimSpace(cfg.HostAddress),
 		snap: HostStatusSnapshot{
-			Phase:      PhaseIdle,
-			Title:      "Ready to share",
-			Subtitle:   "No peer connected",
-			RelayMode:  cfg.RelayAddress != "",
-			Quality:    qKey,
-			FPS:        fps,
+			Phase:       PhaseIdle,
+			Title:       "Ready to share",
+			Subtitle:    "No peer connected",
+			RelayMode:   cfg.RelayAddress != "",
+			Quality:     qKey,
+			FPS:         fps,
 			BitrateMbps: bitrate / 1_000_000,
-			AllowInput: cfg.AllowInput,
-			KeepAwake:  cfg.KeepAwake,
-			LogPath:    hostLogPath(),
+			AllowInput:  cfg.AllowInput,
+			KeepAwake:   cfg.KeepAwake,
+			Reusable:    cfg.Reusable && cfg.RelayAddress == "",
+			LogPath:     hostLogPath(),
 		},
 	}
 	c.allowInput.Store(cfg.AllowInput)
@@ -198,9 +204,89 @@ func (c *HostController) SetAllowInput(enabled bool) {
 	c.notify()
 }
 
+func (c *HostController) EnablePreferencesPersistence() {
+	c.mu.Lock()
+	c.savePrefs = true
+	c.mu.Unlock()
+}
+
+func (c *HostController) persistPrefsLocked() {
+	if !c.savePrefs {
+		return
+	}
+	p := HostPreferences{
+		Reusable:  c.snap.Reusable,
+		KeepAwake: c.snap.KeepAwake,
+		Quality:   c.snap.Quality,
+		FPS:       c.snap.FPS,
+	}
+	go SaveHostPreferences(p)
+}
+
+func isReusableFatalReason(reason string) bool {
+	lower := strings.ToLower(reason)
+	for _, needle := range []string{
+		"capture error",
+		"encode error",
+		"screen capture failed",
+		"h.264 encoder failed",
+		"internal panic",
+		"rejected invalid or replayed input",
+		"malformed input json",
+		"input payload limit",
+		"unexpected viewer-to-host video",
+	} {
+		if strings.Contains(lower, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *HostController) SetReusable(enabled bool) {
+	c.mu.Lock()
+	if c.snap.IsSharing() || c.snap.RelayMode {
+		c.mu.Unlock()
+		return
+	}
+	c.snap.Reusable = enabled
+	c.snap.PairingNotice = ""
+	c.persistPrefsLocked()
+	c.mu.Unlock()
+	c.notify()
+}
+
+func (c *HostController) ResetPairing() {
+	c.Stop()
+	c.mu.Lock()
+	mgr := c.identityMgr
+	c.mu.Unlock()
+	if _, err := mgr.Reset(); err != nil {
+		hostLogf("Failed to reset reusable pairing identity: %v", err)
+		c.mu.Lock()
+		c.snap.Phase = PhaseError
+		c.snap.Title = "Pairing reset failed"
+		c.snap.Subtitle = "Check Windows Credential Manager"
+		c.snap.ErrorMessage = err.Error()
+		c.mu.Unlock()
+		c.notify()
+		return
+	}
+	hostLogf("Reusable pairing identity rotated; previous saved viewers are revoked")
+	c.mu.Lock()
+	c.snap.Phase = PhaseIdle
+	c.snap.Title = "Ready to share"
+	c.snap.Subtitle = "Pairing reset · old saved viewers revoked"
+	c.snap.PairingNotice = "Pairing reset"
+	c.snap.ErrorMessage = ""
+	c.mu.Unlock()
+	c.notify()
+}
+
 func (c *HostController) SetKeepAwake(enabled bool) {
 	c.mu.Lock()
 	c.snap.KeepAwake = enabled
+	c.persistPrefsLocked()
 	sharing := c.snap.IsSharing()
 	prev := c.awake
 	if !sharing {
@@ -263,6 +349,7 @@ func (c *HostController) SetQuality(q string) {
 	}
 	c.snap.Quality = qKey
 	c.snap.BitrateMbps = br / 1_000_000
+	c.persistPrefsLocked()
 	c.mu.Unlock()
 	c.notify()
 }
@@ -283,6 +370,7 @@ func (c *HostController) SetFPS(fps int) {
 	}
 	c.snap.FPS = fps
 	c.snap.BitrateMbps = br / 1_000_000
+	c.persistPrefsLocked()
 	c.mu.Unlock()
 	c.notify()
 }
@@ -334,12 +422,14 @@ func (c *HostController) Start() {
 	}
 	cfg.Bitrate = bitrate
 	cfg.HostAddress = advertised
+	cfg.Reusable = c.snap.Reusable && c.baseCfg.RelayAddress == ""
 	cfg.AllowInputCheck = func() bool { return c.allowInput.Load() }
 
 	c.snap.Phase = PhaseStarting
 	c.snap.Title = "Starting…"
 	c.snap.Subtitle = "Preparing listener"
 	c.snap.BitrateMbps = bitrate / 1_000_000
+	c.snap.PairingNotice = ""
 	c.snap.InviteURL = ""
 	c.snap.QRMatrix = nil
 	c.snap.StreamWidth = 0
@@ -439,6 +529,18 @@ func (c *HostController) runSession(gen uint64, cfg HostConfig, advertised strin
 }
 
 func (c *HostController) runDirectSession(gen uint64, cfg HostConfig, secret []byte, advertised string) {
+	var persistentID string
+	if cfg.Reusable {
+		id, err := c.identityMgr.LoadOrCreate()
+		if err != nil {
+			hostLogf("Failed to load reusable pairing identity: %v", err)
+			c.finishError(gen, err.Error())
+			return
+		}
+		persistentID = id.ID
+		secret = id.Key
+	}
+
 	listenAddr := fmt.Sprintf("0.0.0.0:%d", cfg.Port)
 	ln, err := net.Listen("tcp", listenAddr)
 	if err != nil {
@@ -457,7 +559,7 @@ func (c *HostController) runDirectSession(gen uint64, cfg HostConfig, secret []b
 	defer func() { _ = ln.Close() }()
 
 	actualPort := ln.Addr().(*net.TCPAddr).Port
-	inv := ConnectionInvite{Host: advertised, Port: uint16(actualPort), Key: secret}
+	inv := ConnectionInvite{Host: advertised, Port: uint16(actualPort), Key: secret, PersistentID: persistentID}
 	invURL, err := inv.URL()
 	if err != nil {
 		c.finishError(gen, "Could not build invite URL")
@@ -467,8 +569,12 @@ func (c *HostController) runDirectSession(gen uint64, cfg HostConfig, secret []b
 	if err != nil {
 		hostLogf("QR encode error: %v", err)
 	}
-	hostLogf("GUI listening on 0.0.0.0:%d (quality=%dx%d fps=%d bitrate=%dMbps keepAwake=%v)",
-		actualPort, cfg.MaxWidth, cfg.MaxHeight, cfg.FPS, cfg.Bitrate/1_000_000, c.Snapshot().KeepAwakeActive)
+	subtitle := fmt.Sprintf("Port %d · Private addresses only", actualPort)
+	if cfg.Reusable {
+		subtitle = fmt.Sprintf("Port %d · Reusable · Private only", actualPort)
+	}
+	hostLogf("GUI listening on 0.0.0.0:%d (quality=%dx%d fps=%d bitrate=%dMbps keepAwake=%v reusable=%v)",
+		actualPort, cfg.MaxWidth, cfg.MaxHeight, cfg.FPS, cfg.Bitrate/1_000_000, c.Snapshot().KeepAwakeActive, cfg.Reusable)
 
 	c.mu.Lock()
 	if c.runGen != gen {
@@ -477,34 +583,100 @@ func (c *HostController) runDirectSession(gen uint64, cfg HostConfig, secret []b
 	}
 	c.snap.Phase = PhaseWaiting
 	c.snap.Title = "Waiting for viewer"
-	c.snap.Subtitle = fmt.Sprintf("Port %d · Private addresses only", actualPort)
+	c.snap.Subtitle = subtitle
 	c.snap.InviteURL = invURL
 	c.snap.QRMatrix = qrMatrix
 	c.mu.Unlock()
 	c.notify()
 
-	conn, err := acceptPrivateViewer(ln)
-	if err != nil {
+	if !cfg.Reusable {
+		conn, err := acceptPrivateViewer(ln)
+		if err != nil {
+			c.mu.Lock()
+			stopped := c.runGen != gen
+			c.mu.Unlock()
+			if stopped {
+				return
+			}
+			c.finishError(gen, "Listener closed: "+err.Error())
+			return
+		}
+		_ = ln.Close()
+		c.mu.Lock()
+		if c.runGen != gen {
+			c.mu.Unlock()
+			_ = conn.Close()
+			return
+		}
+		c.activeLn = nil
+		c.mu.Unlock()
+
+		c.serveGUI(gen, cfg, conn, secret, "", nil, false, "", nil, "")
+		return
+	}
+
+	var busy atomic.Bool
+	connCh := make(chan net.Conn)
+	acceptErrCh := make(chan error, 1)
+	acceptDone := make(chan struct{})
+	defer close(acceptDone)
+
+	go func() {
+		for {
+			conn, err := acceptPrivateViewer(ln)
+			if err != nil {
+				acceptErrCh <- err
+				return
+			}
+			if !busy.CompareAndSwap(false, true) {
+				_ = conn.Close()
+				continue
+			}
+			select {
+			case connCh <- conn:
+			case <-acceptDone:
+				_ = conn.Close()
+				return
+			}
+		}
+	}()
+
+	for {
+		var conn net.Conn
+		select {
+		case err := <-acceptErrCh:
+			c.mu.Lock()
+			stopped := c.runGen != gen
+			c.mu.Unlock()
+			if stopped {
+				return
+			}
+			c.finishError(gen, "Listener closed: "+err.Error())
+			return
+		case conn = <-connCh:
+		}
+
 		c.mu.Lock()
 		stopped := c.runGen != gen
 		c.mu.Unlock()
 		if stopped {
+			_ = conn.Close()
 			return
 		}
-		c.finishError(gen, "Listener closed: "+err.Error())
-		return
-	}
-	_ = ln.Close()
-	c.mu.Lock()
-	if c.runGen != gen {
-		c.mu.Unlock()
-		_ = conn.Close()
-		return
-	}
-	c.activeLn = nil
-	c.mu.Unlock()
 
-	c.serveGUI(gen, cfg, conn, secret, "", nil)
+		fatal := c.serveGUI(gen, cfg, conn, secret, "", nil, true, invURL, qrMatrix, subtitle)
+		busy.Store(false)
+		if fatal {
+			return
+		}
+		c.mu.Lock()
+		stopped = c.runGen != gen
+		c.mu.Unlock()
+		if stopped {
+			return
+		}
+		hostLogf("Viewer disconnected; reusable listener waiting for next connection")
+	}
 }
 
 func (c *HostController) runRelaySession(gen uint64, cfg HostConfig, secret []byte) {
@@ -579,15 +751,15 @@ func (c *HostController) runRelaySession(gen uint64, cfg HostConfig, secret []by
 		c.snap.QRMatrix = qrMatrix
 		c.mu.Unlock()
 		c.notify()
-	})
+	}, false, "", nil, "")
 }
 
-func (c *HostController) serveGUI(gen uint64, cfg HostConfig, conn net.Conn, secret []byte, relayPrelude string, onRelayWait func()) {
+func (c *HostController) serveGUI(gen uint64, cfg HostConfig, conn net.Conn, secret []byte, relayPrelude string, onRelayWait func(), reusable bool, waitInviteURL string, waitQR [][]bool, waitSubtitle string) bool {
 	c.mu.Lock()
 	if c.runGen != gen {
 		c.mu.Unlock()
 		_ = conn.Close()
-		return
+		return true
 	}
 	c.mu.Unlock()
 
@@ -611,20 +783,38 @@ func (c *HostController) serveGUI(gen uint64, cfg HostConfig, conn net.Conn, sec
 	}
 
 	serveConnection(cfg, conn, secret, relayPrelude, c.input, onRelayWait)
+	c.input.ReleaseAll()
 
 	c.mu.Lock()
 	if c.runGen != gen {
 		c.mu.Unlock()
-		return
+		return true
 	}
 	c.activeCh = nil
 	c.activeDial = nil
-	c.snap.InviteURL = ""
-	c.snap.QRMatrix = nil
 	c.snap.StreamWidth = 0
 	c.snap.StreamHeight = 0
 	c.snap.EncoderSummary = ""
 	c.snap.FramesSent = 0
+	fatal := !reusable || isReusableFatalReason(closeReason)
+	if reusable && !fatal {
+		c.snap.Phase = PhaseWaiting
+		c.snap.Title = "Waiting for viewer"
+		c.snap.Subtitle = waitSubtitle
+		c.snap.InviteURL = waitInviteURL
+		c.snap.QRMatrix = waitQR
+		c.snap.ErrorMessage = ""
+		c.mu.Unlock()
+		c.notify()
+		return false
+	}
+
+	c.snap.InviteURL = ""
+	c.snap.QRMatrix = nil
+	if fatal && reusable {
+		c.allowInput.Store(false)
+		c.snap.AllowInput = false
+	}
 	lower := strings.ToLower(closeReason)
 	if closeReason == "" || strings.Contains(lower, "peer disconnected") || strings.Contains(lower, "stopped") {
 		c.snap.Phase = PhaseIdle
@@ -639,6 +829,7 @@ func (c *HostController) serveGUI(gen uint64, cfg HostConfig, conn net.Conn, sec
 	}
 	c.mu.Unlock()
 	c.notify()
+	return true
 }
 
 func (c *HostController) finishError(gen uint64, msg string) {
@@ -658,6 +849,7 @@ func (c *HostController) finishError(gen uint64, msg string) {
 }
 
 func (c *HostController) Stop() {
+	c.allowInput.Store(false)
 	c.input.ReleaseAll()
 	c.mu.Lock()
 	c.runGen++
@@ -672,6 +864,7 @@ func (c *HostController) Stop() {
 	c.snap.Phase = PhaseIdle
 	c.snap.Title = "Ready to share"
 	c.snap.Subtitle = "No peer connected"
+	c.snap.AllowInput = false
 	c.snap.InviteURL = ""
 	c.snap.QRMatrix = nil
 	c.snap.KeepAwakeActive = false

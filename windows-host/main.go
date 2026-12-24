@@ -23,6 +23,7 @@ type HostConfig struct {
 	Profile            string
 	AllowInput         bool
 	KeepAwake          bool
+	Reusable           bool
 	ForceSW            bool
 	ForceGDI           bool
 	CLI                bool
@@ -110,6 +111,8 @@ func main() {
 	profileFlag := flag.String("profile", "high", "H.264 profile: high, main, or base")
 	allowInputFlag := flag.Bool("allow-input", false, "Allow remote mouse/keyboard input from authenticated viewer")
 	keepAwakeFlag := flag.Bool("keep-awake", false, "Keep this PC and its display awake while sharing")
+	reusableFlag := flag.Bool("reusable", false, "Use a reusable pairing identity stored in Windows Credential Manager so viewers can save this host")
+	resetPairingFlag := flag.Bool("reset-pairing", false, "Rotate the saved reusable pairing identity and exit")
 	swEncoderFlag := flag.Bool("sw-encoder", false, "Force software H.264 encoder instead of hardware MFT")
 	gdiFlag := flag.Bool("gdi", false, "Force GDI BitBlt capture instead of DXGI Desktop Duplication")
 	cliFlag := flag.Bool("cli", false, "Run in console mode instead of the desktop window on Windows")
@@ -121,9 +124,23 @@ func main() {
 	testSizeFlag := flag.String("test-size", "320x180", "")
 	flag.Parse()
 
-	isCLI := *cliFlag || *testAnnexBFlag != "" || *testSecretFlag != ""
+	explicitFlags := make(map[string]bool)
+	flag.Visit(func(f *flag.Flag) {
+		explicitFlags[f.Name] = true
+	})
+
+	isCLI := *cliFlag || *testAnnexBFlag != "" || *testSecretFlag != "" || *resetPairingFlag
 	if isCLI {
 		preparePlatformConsole()
+	}
+
+	if *resetPairingFlag {
+		if _, err := defaultHostIdentityManager().Reset(); err != nil {
+			fmt.Fprintln(os.Stderr, "Error resetting pairing:", err)
+			os.Exit(1)
+		}
+		fmt.Println("Reusable pairing identity rotated; previous saved viewers are revoked.")
+		return
 	}
 
 	initHostLog(*testAnnexBFlag == "")
@@ -188,6 +205,7 @@ func main() {
 		Profile:        prof,
 		AllowInput:     *allowInputFlag,
 		KeepAwake:      *keepAwakeFlag,
+		Reusable:       *reusableFlag && strings.TrimSpace(*relayFlag) == "",
 		ForceSW:        *swEncoderFlag,
 		ForceGDI:       *gdiFlag,
 		CLI:            isCLI,
@@ -197,6 +215,32 @@ func main() {
 		TestAnnexBPath: *testAnnexBFlag,
 		TestWidth:      testW,
 		TestHeight:     testH,
+	}
+
+	if !isCLI {
+		prefs := LoadHostPreferences()
+		if !explicitFlags["reusable"] && cfg.RelayAddress == "" {
+			cfg.Reusable = prefs.Reusable
+		}
+		if !explicitFlags["keep-awake"] {
+			cfg.KeepAwake = prefs.KeepAwake
+		}
+		if !explicitFlags["quality"] && prefs.Quality != "" {
+			if qw, qh, qbr, qerr := presetDimensionsAndBitrate(prefs.Quality, cfg.FPS); qerr == nil {
+				cfg.MaxWidth, cfg.MaxHeight = qw, qh
+				if !explicitFlags["bitrate"] {
+					cfg.Bitrate = qbr
+				}
+			}
+		}
+		if !explicitFlags["fps"] && (prefs.FPS == 30 || prefs.FPS == 60 || prefs.FPS == 120) {
+			cfg.FPS = prefs.FPS
+			if !explicitFlags["bitrate"] {
+				if _, _, qbr, qerr := presetDimensionsAndBitrate(inferQualityKey(cfg.MaxWidth, cfg.MaxHeight), cfg.FPS); qerr == nil {
+					cfg.Bitrate = qbr
+				}
+			}
+		}
 	}
 
 	if !isCLI && runPlatformUI(cfg) {
@@ -227,8 +271,8 @@ func main() {
 		}
 	}()
 
-	hostLogf("Config: quality=%s max=%dx%d fps=%d bitrate=%dMbps profile=%s allowInput=%v keepAwake=%v forceSW=%v forceGDI=%v port=%d",
-		*qualityFlag, cfg.MaxWidth, cfg.MaxHeight, cfg.FPS, cfg.Bitrate/1_000_000, cfg.Profile, cfg.AllowInput, awake.Active(), cfg.ForceSW, cfg.ForceGDI, cfg.Port)
+	hostLogf("Config: quality=%s max=%dx%d fps=%d bitrate=%dMbps profile=%s allowInput=%v keepAwake=%v reusable=%v forceSW=%v forceGDI=%v port=%d",
+		*qualityFlag, cfg.MaxWidth, cfg.MaxHeight, cfg.FPS, cfg.Bitrate/1_000_000, cfg.Profile, cfg.AllowInput, awake.Active(), cfg.Reusable, cfg.ForceSW, cfg.ForceGDI, cfg.Port)
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
@@ -240,15 +284,16 @@ func main() {
 	runDirectHost(cfg, secret, input, awake, sigCh)
 }
 
-func printInvite(inviteURL string, allowInput bool, keepAwake bool, noQR bool) {
+func printInvite(inviteURL string, allowInput bool, keepAwake bool, reusable bool, noQR bool) {
 	fmt.Println("================================================================")
-	fmt.Printf("  8Remote Host (Windows) | Remote input: %s | Keep awake: %s\n",
+	fmt.Printf("  8Remote Host (Windows) | Remote input: %s | Keep awake: %s | Pairing: %s\n",
 		map[bool]string{true: "ENABLED", false: "OFF (view-only)"}[allowInput],
-		map[bool]string{true: "ON", false: "OFF"}[keepAwake])
+		map[bool]string{true: "ON", false: "OFF"}[keepAwake],
+		map[bool]string{true: "REUSABLE (saveable in Viewer)", false: "One-time"}[reusable])
 	fmt.Println("================================================================")
 	if !noQR {
 		if qr, err := RenderTerminalQR(inviteURL); err == nil {
-			fmt.Println("Scan with 8Remote on iPad/iPhone -> Add Mac -> Scan QR:")
+			fmt.Println("Scan with 8Remote on iPad/iPhone -> Add Host -> Scan QR:")
 			fmt.Print(qr)
 		}
 	}
@@ -258,6 +303,19 @@ func printInvite(inviteURL string, allowInput bool, keepAwake bool, noQR bool) {
 }
 
 func runDirectHost(cfg HostConfig, secret []byte, input *WindowsInput, awake *KeepAwake, sigCh <-chan os.Signal) {
+	var persistentID string
+	if cfg.Reusable {
+		id, err := defaultHostIdentityManager().LoadOrCreate()
+		if err != nil {
+			hostLogf("Failed to load reusable pairing identity: %v", err)
+			awake.Release()
+			pauseBeforeExitOnWindows(cfg)
+			os.Exit(1)
+		}
+		persistentID = id.ID
+		secret = id.Key
+	}
+
 	listenAddr := fmt.Sprintf("0.0.0.0:%d", cfg.Port)
 	ln, err := net.Listen("tcp", listenAddr)
 	if err != nil {
@@ -286,7 +344,7 @@ func runDirectHost(cfg HostConfig, secret []byte, input *WindowsInput, awake *Ke
 	} else {
 		hostLogf("Listening on 0.0.0.0:%d (advertised=%s)", actualPort, advertised)
 	}
-	inv := ConnectionInvite{Host: advertised, Port: uint16(actualPort), Key: secret}
+	inv := ConnectionInvite{Host: advertised, Port: uint16(actualPort), Key: secret, PersistentID: persistentID}
 	invURL, err := inv.URL()
 	if err != nil {
 		hostLogf("Invite build error: %v", err)
@@ -294,7 +352,7 @@ func runDirectHost(cfg HostConfig, secret []byte, input *WindowsInput, awake *Ke
 		pauseBeforeExitOnWindows(cfg)
 		os.Exit(1)
 	}
-	printInvite(invURL, cfg.AllowInput, awake.Active(), cfg.NoQR)
+	printInvite(invURL, cfg.AllowInput, awake.Active(), cfg.Reusable, cfg.NoQR)
 
 	go func() {
 		<-sigCh
@@ -305,15 +363,44 @@ func runDirectHost(cfg HostConfig, secret []byte, input *WindowsInput, awake *Ke
 		os.Exit(0)
 	}()
 
-	conn, err := acceptPrivateViewer(ln)
-	if err != nil {
-		hostLogf("Accept failed: %v", err)
+	if !cfg.Reusable {
+		conn, err := acceptPrivateViewer(ln)
+		if err != nil {
+			hostLogf("Accept failed: %v", err)
+			awake.Release()
+			pauseBeforeExitOnWindows(cfg)
+			return
+		}
+		_ = ln.Close() // Accept one viewer for this single-use invite.
+		serveConnection(cfg, conn, secret, "", input, nil)
 		awake.Release()
 		pauseBeforeExitOnWindows(cfg)
 		return
 	}
-	_ = ln.Close() // Accept one viewer for this single-use invite.
-	serveConnection(cfg, conn, secret, "", input, nil)
+
+	for {
+		conn, err := acceptPrivateViewer(ln)
+		if err != nil {
+			hostLogf("Accept failed: %v", err)
+			break
+		}
+		var closeReason string
+		cfgCopy := cfg
+		origClosed := cfg.OnSessionClosed
+		cfgCopy.OnSessionClosed = func(reason string) {
+			closeReason = reason
+			if origClosed != nil {
+				origClosed(reason)
+			}
+		}
+		serveConnection(cfgCopy, conn, secret, "", input, nil)
+		input.ReleaseAll()
+		if isReusableFatalReason(closeReason) {
+			hostLogf("Stopping reusable host after fatal error: %s", closeReason)
+			break
+		}
+		hostLogf("Viewer disconnected; reusable listener waiting for next connection")
+	}
 	awake.Release()
 	pauseBeforeExitOnWindows(cfg)
 }
@@ -377,7 +464,7 @@ func runRelayHost(cfg HostConfig, secret []byte, input *WindowsInput, awake *Kee
 	serveConnection(cfg, conn, secret, prelude, input, func() {
 		if !printed {
 			printed = true
-			printInvite(invURL, cfg.AllowInput, awake.Active(), cfg.NoQR)
+			printInvite(invURL, cfg.AllowInput, awake.Active(), false, cfg.NoQR)
 		}
 	})
 	awake.Release()

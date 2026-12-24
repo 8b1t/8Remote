@@ -326,13 +326,46 @@ func (m InputMessage) Validate() error {
 	return nil
 }
 
+func isCanonicalUUID(s string) bool {
+	if len(s) != 36 {
+		return false
+	}
+	for i := 0; i < 36; i++ {
+		c := s[i]
+		switch i {
+		case 8, 13, 18, 23:
+			if c != '-' {
+				return false
+			}
+		default:
+			if !((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F')) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func formatUUIDv4(raw [16]byte) string {
+	raw[6] = (raw[6] & 0x0f) | 0x40
+	raw[8] = (raw[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X",
+		raw[0], raw[1], raw[2], raw[3],
+		raw[4], raw[5],
+		raw[6], raw[7],
+		raw[8], raw[9],
+		raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
+	)
+}
+
 type ConnectionInvite struct {
-	Host   string
-	Port   uint16
-	Key    []byte
-	Relay  bool
-	Room   string
-	Ticket string
+	Host         string
+	Port         uint16
+	Key          []byte
+	Relay        bool
+	Room         string
+	Ticket       string
+	PersistentID string
 }
 
 func (c ConnectionInvite) URL() (string, error) {
@@ -342,6 +375,14 @@ func (c ConnectionInvite) URL() (string, error) {
 	for _, r := range c.Host {
 		if unicode.IsSpace(r) || unicode.IsControl(r) {
 			return "", errors.New("invalid invite host")
+		}
+	}
+	if c.PersistentID != "" {
+		if c.Relay {
+			return "", errors.New("persist forbidden in relay invite")
+		}
+		if !isCanonicalUUID(c.PersistentID) {
+			return "", errors.New("invalid persistent host UUID")
 		}
 	}
 	q := url.Values{}
@@ -370,6 +411,9 @@ func (c ConnectionInvite) URL() (string, error) {
 			"room="+url.QueryEscape(q.Get("room")),
 			"ticket="+url.QueryEscape(q.Get("ticket")),
 		)
+	}
+	if c.PersistentID != "" {
+		parts = append(parts, "persist="+c.PersistentID)
 	}
 	return "eightremote://connect?" + strings.Join(parts, "&"), nil
 }
@@ -415,6 +459,17 @@ func ParseConnectionInvite(raw string) (ConnectionInvite, error) {
 	if q.Has("relay") && !relay {
 		return ConnectionInvite{}, errors.New("unsupported relay mode")
 	}
+	var persistentID string
+	if q.Has("persist") {
+		if relay {
+			return ConnectionInvite{}, errors.New("persist forbidden in relay invite")
+		}
+		p := q.Get("persist")
+		if !isCanonicalUUID(p) {
+			return ConnectionInvite{}, errors.New("invalid reusable host invitation")
+		}
+		persistentID = p
+	}
 	if relay {
 		room, ticket := q.Get("room"), q.Get("ticket")
 		roomRaw, err1 := base64.RawURLEncoding.DecodeString(room)
@@ -422,19 +477,17 @@ func ParseConnectionInvite(raw string) (ConnectionInvite, error) {
 		if err1 != nil || err2 != nil || len(room) != 22 || len(ticket) != 43 || len(roomRaw) != 16 || len(ticketRaw) != 32 {
 			return ConnectionInvite{}, errors.New("relay invitation is incomplete")
 		}
-		if q.Has("persist") {
-			return ConnectionInvite{}, errors.New("persist forbidden in relay invite")
-		}
 	} else if q.Has("room") || q.Has("ticket") {
 		return ConnectionInvite{}, errors.New("unexpected relay fields")
 	}
 	return ConnectionInvite{
-		Host:   host,
-		Port:   uint16(port64),
-		Key:    key,
-		Relay:  relay,
-		Room:   q.Get("room"),
-		Ticket: q.Get("ticket"),
+		Host:         host,
+		Port:         uint16(port64),
+		Key:          key,
+		Relay:        relay,
+		Room:         q.Get("room"),
+		Ticket:       q.Get("ticket"),
+		PersistentID: persistentID,
 	}, nil
 }
 

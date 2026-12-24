@@ -129,6 +129,7 @@ const (
 
 	timerAddrCopied   = 1
 	timerInviteCopied = 2
+	timerPairingReset = 3
 )
 
 type winPoint struct {
@@ -451,6 +452,15 @@ func (a *guiApp) handleClick(hwnd uintptr, ctl uiControlID) {
 		a.ctrl.SetAllowInput(!a.ctrl.Snapshot().AllowInput)
 	case ctlToggleAwake:
 		a.ctrl.SetKeepAwake(!a.ctrl.Snapshot().KeepAwake)
+	case ctlToggleReusable:
+		a.ctrl.SetReusable(!a.ctrl.Snapshot().Reusable)
+	case ctlResetPairing:
+		a.ctrl.ResetPairing()
+		if a.ctrl.Snapshot().Phase != PhaseError {
+			a.uiState.PairingReset = true
+			_, _, _ = procSetTimer.Call(hwnd, timerPairingReset, 2000, 0)
+		}
+		a.invalidate(hwnd)
 	case ctlCopyInvite:
 		url := a.ctrl.Snapshot().InviteURL
 		if url != "" && copyTextToClipboard(hwnd, url) {
@@ -566,6 +576,10 @@ func wndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		case timerInviteCopied:
 			_, _, _ = procKillTimer.Call(hwnd, timerInviteCopied)
 			a.uiState.InviteCopied = false
+			a.invalidate(hwnd)
+		case timerPairingReset:
+			_, _, _ = procKillTimer.Call(hwnd, timerPairingReset)
+			a.uiState.PairingReset = false
 			a.invalidate(hwnd)
 		}
 		return 0
@@ -693,6 +707,7 @@ func runPlatformUI(cfg HostConfig) bool {
 			_, _, _ = procPostMessageW.Call(h, wmStateChange, 0, 0)
 		}
 	})
+	app.ctrl.EnablePreferencesPersistence()
 	activeGUI = app
 	defer func() {
 		app.ctrl.Shutdown()

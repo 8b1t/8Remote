@@ -9,7 +9,7 @@ import (
 
 const (
 	uiLogicalW = 740
-	uiLogicalH = 476
+	uiLogicalH = 536
 )
 
 var (
@@ -27,6 +27,8 @@ const (
 	ctlSwitchAddr
 	ctlToggleInput
 	ctlToggleAwake
+	ctlToggleReusable
+	ctlResetPairing
 	ctlCopyInvite
 	ctlQuality0
 	ctlQuality1
@@ -88,6 +90,7 @@ type uiInteractionState struct {
 	Pressed      uiControlID
 	AddrCopied   bool
 	InviteCopied bool
+	PairingReset bool
 }
 
 type uiLayout struct {
@@ -108,10 +111,13 @@ type uiLayout struct {
 	SwitchBtn    uiRect
 	CopyAddrBtn  uiRect
 
-	InputRow    uiRect
-	InputToggle uiRect
-	AwakeRow    uiRect
-	AwakeToggle uiRect
+	InputRow        uiRect
+	InputToggle     uiRect
+	AwakeRow        uiRect
+	AwakeToggle     uiRect
+	ReusableRow     uiRect
+	ReusableToggle  uiRect
+	ResetPairingBtn uiRect
 
 	QualityLabel uiRect
 	QualityTrack uiRect
@@ -154,31 +160,35 @@ func computeUILayout(w, h, dpi int, snap HostStatusSnapshot) uiLayout {
 		BadgeBox:  r(152, 18, 96, 20),
 		StatusBox: r(516, 14, 204, 28),
 
-		LeftCard:  r(20, 62, 384, 378),
-		RightCard: r(420, 62, 300, 378),
+		LeftCard:  r(20, 62, 384, 438),
+		RightCard: r(420, 62, 300, 438),
 
 		// Left card internal layout (x: 38..386, width 348)
 		StartStopBtn: r(38, 80, 348, 42),
 		AddrRow:      r(38, 134, 348, 38),
 
-		InputRow:    r(38, 188, 348, 48),
-		InputToggle: r(342, 200, 44, 24),
+		InputRow:    r(38, 186, 348, 46),
+		InputToggle: r(342, 197, 44, 24),
 
-		AwakeRow:    r(38, 246, 348, 48),
-		AwakeToggle: r(342, 258, 44, 24),
+		AwakeRow:    r(38, 242, 348, 46),
+		AwakeToggle: r(342, 253, 44, 24),
 
-		QualityLabel: r(38, 312, 348, 18),
-		QualityTrack: r(38, 332, 348, 34),
+		ReusableRow:     r(38, 298, 348, 46),
+		ReusableToggle:  r(342, 309, 44, 24),
+		ResetPairingBtn: r(276, 308, 58, 26),
 
-		FPSLabel: r(38, 376, 348, 18),
-		FPSTrack: r(38, 396, 348, 30),
+		QualityLabel: r(38, 360, 348, 18),
+		QualityTrack: r(38, 380, 348, 34),
+
+		FPSLabel: r(38, 424, 348, 18),
+		FPSTrack: r(38, 444, 348, 30),
 
 		// Right card internal layout (x: 438..702, width 264)
 		RightTitle: r(438, 80, 264, 26),
-		QRCard:     r(458, 114, 224, 224),
-		CopyInvite: r(458, 352, 224, 38),
-		RightNote:  r(438, 398, 264, 28),
-		EmblemBox:  r(480, 128, 180, 140),
+		QRCard:     r(458, 124, 224, 224),
+		CopyInvite: r(458, 366, 224, 38),
+		RightNote:  r(438, 422, 264, 28),
+		EmblemBox:  r(480, 146, 180, 140),
 
 		Metrics: [4]uiRect{
 			r(438, 142, 126, 76),
@@ -187,8 +197,8 @@ func computeUILayout(w, h, dpi int, snap HostStatusSnapshot) uiLayout {
 			r(576, 228, 126, 76),
 		},
 
-		FooterLeft:  r(22, 447, 420, 22),
-		FooterRight: r(450, 447, 268, 22),
+		FooterLeft:  r(22, 507, 420, 22),
+		FooterRight: r(450, 507, 268, 22),
 	}
 
 	// Address row segments.
@@ -239,6 +249,14 @@ func (l uiLayout) HitTest(x, y int, snap HostStatusSnapshot) uiControlID {
 	}
 	if l.AwakeRow.Contains(x, y) {
 		return ctlToggleAwake
+	}
+	if !snap.IsSharing() && !snap.RelayMode {
+		if l.ResetPairingBtn.Contains(x, y) {
+			return ctlResetPairing
+		}
+		if l.ReusableRow.Contains(x, y) {
+			return ctlToggleReusable
+		}
 	}
 	if snap.InviteURL != "" && l.CopyInvite.Contains(x, y) {
 		return ctlCopyInvite
@@ -408,6 +426,51 @@ func renderUI(canvas *uiCanvas, l uiLayout, snap HostStatusSnapshot, ui uiIntera
 	addText(awakeSubRect, awakeSub, fontCaption, awakeSubCol, alignLeft, true)
 	canvas.DrawToggle(l.AwakeToggle.X, l.AwakeToggle.Y, l.AwakeToggle.W, l.AwakeToggle.H, snap.KeepAwake, ui.Hovered == ctlToggleAwake)
 
+	canvas.FillRect(l.LeftCard.X+p(18), l.ReusableRow.Y-p(5), l.LeftCard.W-p(36), 1, colDivider)
+
+	// Toggle 3: Reusable pairing (with Reset button when idle)
+	reusableTextRight := l.ReusableToggle.X - p(10)
+	if !snap.IsSharing() && !snap.RelayMode {
+		reusableTextRight = l.ResetPairingBtn.X - p(8)
+	}
+	reusableTitleRect := uiRect{X: l.ReusableRow.X, Y: l.ReusableRow.Y + p(4), W: reusableTextRight - l.ReusableRow.X, H: p(20)}
+	reusableSubRect := uiRect{X: l.ReusableRow.X, Y: l.ReusableRow.Y + p(24), W: reusableTextRight - l.ReusableRow.X, H: p(18)}
+	reusableSub := "One-time QR code per session"
+	reusableSubCol := colTextSecondary
+	if snap.RelayMode {
+		reusableSub = "Unavailable in relay mode"
+		reusableSubCol = colTextMuted
+	} else if snap.Reusable && snap.IsSharing() {
+		reusableSub = "Active — saveable in Viewer"
+		reusableSubCol = colLive
+	} else if snap.Reusable {
+		reusableSub = "Save in Viewer · keeps waiting"
+		reusableSubCol = colAccentTint
+	}
+	reusableTitleCol := colTextPrimary
+	if snap.RelayMode {
+		reusableTitleCol = colTextMuted
+	}
+	addText(reusableTitleRect, "Reusable pairing", fontLabel, reusableTitleCol, alignLeft, true)
+	addText(reusableSubRect, reusableSub, fontCaption, reusableSubCol, alignLeft, true)
+	if !snap.IsSharing() && !snap.RelayMode {
+		rstBg := colInset
+		rstCol := colTextSecondary
+		rstLabel := "Reset"
+		if ui.PairingReset {
+			rstBg = rgb(20, 42, 28)
+			rstCol = colLive
+			rstLabel = "Reset!"
+		} else if ui.Hovered == ctlResetPairing || ui.Pressed == ctlResetPairing {
+			rstBg = colInsetHover
+			rstCol = colTextPrimary
+		}
+		canvas.FillRoundedRect(l.ResetPairingBtn.X, l.ResetPairingBtn.Y, l.ResetPairingBtn.W, l.ResetPairingBtn.H, p(7), rstBg)
+		canvas.StrokeRoundedRect(l.ResetPairingBtn.X, l.ResetPairingBtn.Y, l.ResetPairingBtn.W, l.ResetPairingBtn.H, p(7), colCardBorder)
+		addText(l.ResetPairingBtn, rstLabel, fontPill, rstCol, alignCenter, true)
+	}
+	canvas.DrawToggle(l.ReusableToggle.X, l.ReusableToggle.Y, l.ReusableToggle.W, l.ReusableToggle.H, snap.Reusable && !snap.RelayMode, !snap.IsSharing() && !snap.RelayMode && ui.Hovered == ctlToggleReusable)
+
 	canvas.FillRect(l.LeftCard.X+p(18), l.QualityLabel.Y-p(8), l.LeftCard.W-p(36), 1, colDivider)
 
 	// Segmented Quality selector
@@ -492,7 +555,11 @@ func renderUI(canvas *uiCanvas, l uiLayout, snap HostStatusSnapshot, ui uiIntera
 		canvas.FillRoundedRect(l.CopyInvite.X, l.CopyInvite.Y, l.CopyInvite.W, l.CopyInvite.H, p(9), invBg)
 		canvas.StrokeRoundedRect(l.CopyInvite.X, l.CopyInvite.Y, l.CopyInvite.W, l.CopyInvite.H, p(9), colStopBorder)
 		addText(l.CopyInvite, invLabel, fontPill, invCol, alignCenter, true)
-		addText(l.RightNote, "Never share this QR code publicly.", fontCaption, colTextMuted, alignCenter, true)
+		rightNote := "Never share this QR code publicly."
+		if snap.Reusable {
+			rightNote = "Reusable · Tap Save Host in Viewer"
+		}
+		addText(l.RightNote, rightNote, fontCaption, colTextMuted, alignCenter, true)
 
 	case snap.Phase == PhaseStreaming:
 		addText(l.RightTitle, "Viewer connected", fontSection, colLive, alignCenter, true)
@@ -529,7 +596,7 @@ func renderUI(canvas *uiCanvas, l uiLayout, snap HostStatusSnapshot, ui uiIntera
 			addText(lr, labels[i], fontCaption, colTextSecondary, alignLeft, true)
 			addText(vr, values[i], fontMetricVal, valCols[i], alignLeft, true)
 		}
-		awakePill := uiRect{X: l.RightCard.X + p(24), Y: l.RightCard.Y + p(268), W: l.RightCard.W - p(48), H: p(34)}
+		awakePill := uiRect{X: l.RightCard.X + p(24), Y: l.RightCard.Y + p(264), W: l.RightCard.W - p(48), H: p(34)}
 		pBg, pBorder, pCol, pText := colWell, colCardBorder, colTextSecondary, "Idle sleep: system default"
 		if snap.KeepAwakeActive {
 			pBg, pBorder, pCol, pText = rgb(16, 28, 22), rgb(31, 66, 46), colLive, "Keep awake: active"
@@ -537,6 +604,12 @@ func renderUI(canvas *uiCanvas, l uiLayout, snap HostStatusSnapshot, ui uiIntera
 		canvas.FillRoundedRect(awakePill.X, awakePill.Y, awakePill.W, awakePill.H, p(9), pBg)
 		canvas.StrokeRoundedRect(awakePill.X, awakePill.Y, awakePill.W, awakePill.H, p(9), pBorder)
 		addText(awakePill, pText, fontCaption, pCol, alignCenter, true)
+		if snap.Reusable {
+			reusablePill := uiRect{X: l.RightCard.X + p(24), Y: l.RightCard.Y + p(308), W: l.RightCard.W - p(48), H: p(34)}
+			canvas.FillRoundedRect(reusablePill.X, reusablePill.Y, reusablePill.W, reusablePill.H, p(9), rgb(18, 24, 38))
+			canvas.StrokeRoundedRect(reusablePill.X, reusablePill.Y, reusablePill.W, reusablePill.H, p(9), rgb(36, 56, 98))
+			addText(reusablePill, "Reusable · stays ready on disconnect", fontCaption, colAccentTint, alignCenter, true)
+		}
 		addText(l.RightNote, "Use Stop Sharing to disconnect.", fontCaption, colTextMuted, alignCenter, true)
 
 	case snap.Phase == PhaseError:

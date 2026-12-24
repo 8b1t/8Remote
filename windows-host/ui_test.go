@@ -2,7 +2,9 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"image/png"
+	"net"
 	"strings"
 	"testing"
 	"time"
@@ -29,7 +31,7 @@ func testSnapshots() map[string]HostStatusSnapshot {
 		"waiting": {
 			Phase:            PhaseWaiting,
 			Title:            "Waiting for viewer",
-			Subtitle:         "Port 48732 · Private addresses only",
+			Subtitle:         "Port 48732 · Reusable · Private only",
 			AddressLabel:     "Local IP",
 			AddressValue:     "192.168.1.50",
 			CanSwitchAddress: false,
@@ -39,6 +41,7 @@ func testSnapshots() map[string]HostStatusSnapshot {
 			AllowInput:       true,
 			KeepAwake:        true,
 			KeepAwakeActive:  true,
+			Reusable:         true,
 			InviteURL:        directURL,
 			QRMatrix:         qr,
 		},
@@ -54,6 +57,7 @@ func testSnapshots() map[string]HostStatusSnapshot {
 			AllowInput:      true,
 			KeepAwake:       true,
 			KeepAwakeActive: true,
+			Reusable:        true,
 			StreamWidth:     2560,
 			StreamHeight:    1440,
 			EncoderSummary:  "H.264 High · Hardware MFT",
@@ -96,6 +100,9 @@ func TestUILayoutDPIAndBounds(t *testing.T) {
 				{"InputToggle", l.InputToggle},
 				{"AwakeRow", l.AwakeRow},
 				{"AwakeToggle", l.AwakeToggle},
+				{"ReusableRow", l.ReusableRow},
+				{"ReusableToggle", l.ReusableToggle},
+				{"ResetPairingBtn", l.ResetPairingBtn},
 				{"QualityTrack", l.QualityTrack},
 				{"FPSTrack", l.FPSTrack},
 				{"QRCard", l.QRCard},
@@ -110,8 +117,11 @@ func TestUILayoutDPIAndBounds(t *testing.T) {
 			if l.LeftCard.Overlaps(l.RightCard) {
 				t.Fatalf("dpi=%d cards overlap", dpi)
 			}
-			if l.InputRow.Overlaps(l.AwakeRow) || l.AwakeRow.Overlaps(l.QualityTrack) || l.QualityTrack.Overlaps(l.FPSTrack) {
+			if l.InputRow.Overlaps(l.AwakeRow) || l.AwakeRow.Overlaps(l.ReusableRow) || l.ReusableRow.Overlaps(l.QualityTrack) || l.QualityTrack.Overlaps(l.FPSTrack) {
 				t.Fatalf("dpi=%d left card rows overlap", dpi)
+			}
+			if l.ResetPairingBtn.Overlaps(l.ReusableToggle) {
+				t.Fatalf("dpi=%d ResetPairingBtn overlaps ReusableToggle", dpi)
 			}
 			if l.QRCard.Overlaps(l.CopyInvite) {
 				t.Fatalf("dpi=%d QRCard overlaps CopyInvite", dpi)
@@ -149,6 +159,12 @@ func TestUIHitTestControls(t *testing.T) {
 	if got := hit(l, l.AwakeToggle, idle); got != ctlToggleAwake {
 		t.Fatalf("AwakeToggle hit=%v", got)
 	}
+	if got := hit(l, l.ReusableToggle, idle); got != ctlToggleReusable {
+		t.Fatalf("ReusableToggle hit=%v", got)
+	}
+	if got := hit(l, l.ResetPairingBtn, idle); got != ctlResetPairing {
+		t.Fatalf("ResetPairingBtn hit=%v", got)
+	}
 	if got := hit(l, l.CopyInvite, idle); got != ctlNone {
 		t.Fatalf("CopyInvite must be inactive while idle, got=%v", got)
 	}
@@ -176,6 +192,12 @@ func TestUIHitTestControls(t *testing.T) {
 	}
 	if got := hit(lw, lw.InputToggle, waiting); got != ctlToggleInput {
 		t.Fatalf("ToggleInput must stay live while sharing, got=%v", got)
+	}
+	if got := hit(lw, lw.ReusableToggle, waiting); got != ctlNone {
+		t.Fatalf("ReusableToggle must be locked while sharing, got=%v", got)
+	}
+	if got := hit(lw, lw.ResetPairingBtn, waiting); got != ctlNone {
+		t.Fatalf("ResetPairingBtn must be locked while sharing, got=%v", got)
 	}
 }
 
@@ -271,4 +293,166 @@ func TestHostControllerLoopbackLifecycle(t *testing.T) {
 	if after.Phase != PhaseIdle || after.InviteURL != "" || len(after.QRMatrix) != 0 || after.IsSharing() {
 		t.Fatalf("Stop did not reset controller cleanly: %+v", after)
 	}
+}
+
+func testViewerHandshake(t *testing.T, addr string, secret []byte, sendDisconnect bool) error {
+	t.Helper()
+	conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+
+	clientNonce, err := randomBytes(32)
+	if err != nil {
+		return err
+	}
+	hello, err := MakeViewerHello(secret, clientNonce)
+	if err != nil {
+		return err
+	}
+	hb, err := json.Marshal(hello)
+	if err != nil {
+		return err
+	}
+	if err := writeFramed(conn, hb); err != nil {
+		return err
+	}
+	respBytes, err := readFramed(conn, MaxHandshakeBytes)
+	if err != nil {
+		return err
+	}
+	var resp HandshakeMessage
+	if err := json.Unmarshal(respBytes, &resp); err != nil {
+		return err
+	}
+	if !VerifyHostResponse(resp, secret, clientNonce) {
+		return errAuthRejected
+	}
+	v2hKey, err := DeriveDirectionKey(secret, clientNonce, resp.Nonce, viewerDirectionInfo)
+	if err != nil {
+		return err
+	}
+	sendDir, err := NewCipherDirection(v2hKey, viewerDirectionInfo)
+	if err != nil {
+		return err
+	}
+	readyMsg, err := FrameMessage(MsgTypeReady, nil)
+	if err != nil {
+		return err
+	}
+	box, err := sendDir.Seal(readyMsg)
+	if err != nil {
+		return err
+	}
+	if err := writeFramed(conn, box); err != nil {
+		return err
+	}
+	if sendDisconnect {
+		disc, _ := FrameMessage(MsgTypeDisconnect, nil)
+		discBox, _ := sendDir.Seal(disc)
+		_ = writeFramed(conn, discBox)
+	}
+	return nil
+}
+
+var errAuthRejected = &testError{"auth rejected"}
+
+type testError struct{ msg string }
+
+func (e *testError) Error() string { return e.msg }
+
+func TestHostControllerReusableReconnectAndReset(t *testing.T) {
+	store := &testIdentityStore{}
+	ctrl := NewHostController(HostConfig{
+		HostAddress: "127.0.0.1",
+		Port:        0,
+		MaxWidth:    1920,
+		MaxHeight:   1080,
+		FPS:         60,
+		Bitrate:     12_000_000,
+	}, nil)
+	ctrl.identityMgr = NewHostIdentityManager(store)
+	defer ctrl.Shutdown()
+
+	ctrl.SetReusable(true)
+	ctrl.Start()
+
+	waitForWaiting := func(prevURL string) HostStatusSnapshot {
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			s := ctrl.Snapshot()
+			if s.Phase == PhaseWaiting && s.InviteURL != "" && (prevURL == "" || s.InviteURL == prevURL) {
+				return s
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("controller did not reach PhaseWaiting (last=%+v)", ctrl.Snapshot())
+		return HostStatusSnapshot{}
+	}
+
+	w1 := waitForWaiting("")
+	inv1, err := ParseConnectionInvite(w1.InviteURL)
+	if err != nil {
+		t.Fatalf("invalid reusable invite: %v", err)
+	}
+	if !isCanonicalUUID(inv1.PersistentID) {
+		t.Fatalf("expected canonical uppercase persist UUID, got %q", inv1.PersistentID)
+	}
+	addr1 := "127.0.0.1:" + itoaPort(inv1.Port)
+
+	// Viewer #1 connects, authenticates, disconnects.
+	if err := testViewerHandshake(t, addr1, inv1.Key, true); err != nil {
+		t.Fatalf("viewer #1 failed: %v", err)
+	}
+	// Must return to PhaseWaiting with the SAME invite URL and open listener.
+	time.Sleep(60 * time.Millisecond)
+	w2 := waitForWaiting(w1.InviteURL)
+	if w2.InviteURL != w1.InviteURL {
+		t.Fatalf("reusable invite changed after disconnect")
+	}
+
+	// Viewer #2 reconnects using the SAME saved key without restarting sharing.
+	if err := testViewerHandshake(t, addr1, inv1.Key, true); err != nil {
+		t.Fatalf("viewer #2 reconnect failed: %v", err)
+	}
+
+	// ResetPairing stops sharing and rotates UUID + key.
+	ctrl.ResetPairing()
+	if s := ctrl.Snapshot(); s.IsSharing() {
+		t.Fatalf("ResetPairing did not stop sharing: %+v", s)
+	}
+
+	ctrl.Start()
+	w3 := waitForWaiting("")
+	inv2, err := ParseConnectionInvite(w3.InviteURL)
+	if err != nil {
+		t.Fatalf("invalid post-reset invite: %v", err)
+	}
+	if inv2.PersistentID == inv1.PersistentID || bytes.Equal(inv2.Key, inv1.Key) {
+		t.Fatal("ResetPairing did not rotate both persistent UUID and key")
+	}
+	addr2 := "127.0.0.1:" + itoaPort(inv2.Port)
+	if err := testViewerHandshake(t, addr2, inv1.Key, true); err == nil {
+		t.Fatal("expected old pairing key to be rejected after ResetPairing")
+	}
+}
+
+func itoaPort(p uint16) string {
+	return strings.TrimSpace(string(appendUint(nil, uint64(p))))
+}
+
+func appendUint(dst []byte, v uint64) []byte {
+	if v == 0 {
+		return append(dst, '0')
+	}
+	var buf [20]byte
+	i := len(buf)
+	for v > 0 {
+		i--
+		buf[i] = byte('0' + v%10)
+		v /= 10
+	}
+	return append(dst, buf[i:]...)
 }
