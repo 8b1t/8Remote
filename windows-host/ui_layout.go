@@ -1,0 +1,590 @@
+package main
+
+import (
+	"fmt"
+	"math"
+	"path/filepath"
+	"strings"
+)
+
+const (
+	uiLogicalW = 740
+	uiLogicalH = 476
+)
+
+var (
+	uiQualities     = []string{"720p", "1080p", "1440p", "ipad", "native"}
+	uiQualityLabels = []string{"720p", "1080p", "1440p", "iPad", "Native"}
+	uiFPSOptions    = []int{30, 60, 120}
+)
+
+type uiControlID int
+
+const (
+	ctlNone uiControlID = iota
+	ctlStartStop
+	ctlCopyAddr
+	ctlSwitchAddr
+	ctlToggleInput
+	ctlToggleAwake
+	ctlCopyInvite
+	ctlQuality0
+	ctlQuality1
+	ctlQuality2
+	ctlQuality3
+	ctlQuality4
+	ctlFPS0
+	ctlFPS1
+	ctlFPS2
+)
+
+type uiRect struct {
+	X, Y, W, H int
+}
+
+func (r uiRect) Contains(px, py int) bool {
+	return px >= r.X && py >= r.Y && px < r.X+r.W && py < r.Y+r.H
+}
+
+func (r uiRect) Overlaps(o uiRect) bool {
+	return r.W > 0 && r.H > 0 && o.W > 0 && o.H > 0 &&
+		r.X < o.X+o.W && o.X < r.X+r.W && r.Y < o.Y+o.H && o.Y < r.Y+r.H
+}
+
+type uiTextStyle int
+
+const (
+	fontBrand uiTextStyle = iota
+	fontBadge
+	fontStatus
+	fontButton
+	fontSection
+	fontLabel
+	fontCaption
+	fontMono
+	fontMetricVal
+	fontPill
+)
+
+type uiTextAlign int
+
+const (
+	alignLeft uiTextAlign = iota
+	alignCenter
+	alignRight
+)
+
+type uiTextCmd struct {
+	Rect       uiRect
+	Text       string
+	Style      uiTextStyle
+	Color      uiColor
+	Align      uiTextAlign
+	SingleLine bool
+}
+
+type uiInteractionState struct {
+	Hovered      uiControlID
+	Pressed      uiControlID
+	AddrCopied   bool
+	InviteCopied bool
+}
+
+type uiLayout struct {
+	W, H      int
+	DPI       int
+	Scale     float64
+	BrandMark uiRect
+	BrandText uiRect
+	BadgeBox  uiRect
+	StatusBox uiRect
+	LeftCard  uiRect
+	RightCard uiRect
+
+	StartStopBtn uiRect
+	AddrRow      uiRect
+	AddrLabel    uiRect
+	AddrValue    uiRect
+	SwitchBtn    uiRect
+	CopyAddrBtn  uiRect
+
+	InputRow    uiRect
+	InputToggle uiRect
+	AwakeRow    uiRect
+	AwakeToggle uiRect
+
+	QualityLabel uiRect
+	QualityTrack uiRect
+	QualityBtns  [5]uiRect
+
+	FPSLabel uiRect
+	FPSTrack uiRect
+	FPSBtns  [3]uiRect
+
+	RightTitle   uiRect
+	QRCard       uiRect
+	CopyInvite   uiRect
+	RightNote    uiRect
+	EmblemBox    uiRect
+	Metrics      [4]uiRect
+	FooterLeft   uiRect
+	FooterRight  uiRect
+}
+
+func scalePx(v int, s float64) int {
+	return int(math.Round(float64(v) * s))
+}
+
+func computeUILayout(w, h, dpi int, snap HostStatusSnapshot) uiLayout {
+	if dpi <= 0 {
+		dpi = 96
+	}
+	s := float64(dpi) / 96.0
+	p := func(v int) int { return scalePx(v, s) }
+	r := func(x, y, rw, rh int) uiRect { return uiRect{X: p(x), Y: p(y), W: p(rw), H: p(rh)} }
+
+	l := uiLayout{
+		W:     w,
+		H:     h,
+		DPI:   dpi,
+		Scale: s,
+
+		BrandMark: r(20, 14, 28, 28),
+		BrandText: r(58, 12, 92, 32),
+		BadgeBox:  r(152, 18, 96, 20),
+		StatusBox: r(516, 14, 204, 28),
+
+		LeftCard:  r(20, 62, 384, 378),
+		RightCard: r(420, 62, 300, 378),
+
+		// Left card internal layout (x: 38..386, width 348)
+		StartStopBtn: r(38, 80, 348, 42),
+		AddrRow:      r(38, 134, 348, 38),
+
+		InputRow:    r(38, 188, 348, 48),
+		InputToggle: r(342, 200, 44, 24),
+
+		AwakeRow:    r(38, 246, 348, 48),
+		AwakeToggle: r(342, 258, 44, 24),
+
+		QualityLabel: r(38, 312, 348, 18),
+		QualityTrack: r(38, 332, 348, 34),
+
+		FPSLabel: r(38, 376, 348, 18),
+		FPSTrack: r(38, 396, 348, 30),
+
+		// Right card internal layout (x: 438..702, width 264)
+		RightTitle: r(438, 80, 264, 26),
+		QRCard:     r(458, 114, 224, 224),
+		CopyInvite: r(458, 352, 224, 38),
+		RightNote:  r(438, 398, 264, 28),
+		EmblemBox:  r(480, 128, 180, 140),
+
+		Metrics: [4]uiRect{
+			r(438, 142, 126, 76),
+			r(576, 142, 126, 76),
+			r(438, 228, 126, 76),
+			r(576, 228, 126, 76),
+		},
+
+		FooterLeft:  r(22, 447, 420, 22),
+		FooterRight: r(450, 447, 268, 22),
+	}
+
+	// Address row segments.
+	l.AddrLabel = r(50, 134, 62, 38)
+	l.CopyAddrBtn = r(322, 140, 56, 26)
+	if snap.CanSwitchAddress && !snap.IsSharing() {
+		l.SwitchBtn = r(258, 140, 58, 26)
+		l.AddrValue = r(114, 134, 138, 38)
+	} else {
+		l.AddrValue = r(114, 134, 200, 38)
+	}
+
+	// Quality segmented buttons inside track.
+	qPad := p(3)
+	qInnerW := l.QualityTrack.W - qPad*2
+	qBtnH := l.QualityTrack.H - qPad*2
+	for i := 0; i < 5; i++ {
+		bx0 := l.QualityTrack.X + qPad + (qInnerW*i)/5
+		bx1 := l.QualityTrack.X + qPad + (qInnerW*(i+1))/5
+		l.QualityBtns[i] = uiRect{X: bx0, Y: l.QualityTrack.Y + qPad, W: bx1 - bx0, H: qBtnH}
+	}
+
+	// FPS segmented buttons inside track.
+	fPad := p(3)
+	fInnerW := l.FPSTrack.W - fPad*2
+	fBtnH := l.FPSTrack.H - fPad*2
+	for i := 0; i < 3; i++ {
+		bx0 := l.FPSTrack.X + fPad + (fInnerW*i)/3
+		bx1 := l.FPSTrack.X + fPad + (fInnerW*(i+1))/3
+		l.FPSBtns[i] = uiRect{X: bx0, Y: l.FPSTrack.Y + fPad, W: bx1 - bx0, H: fBtnH}
+	}
+
+	return l
+}
+
+func (l uiLayout) HitTest(x, y int, snap HostStatusSnapshot) uiControlID {
+	if l.StartStopBtn.Contains(x, y) {
+		return ctlStartStop
+	}
+	if l.CopyAddrBtn.Contains(x, y) {
+		return ctlCopyAddr
+	}
+	if snap.CanSwitchAddress && !snap.IsSharing() && l.SwitchBtn.Contains(x, y) {
+		return ctlSwitchAddr
+	}
+	if l.InputRow.Contains(x, y) {
+		return ctlToggleInput
+	}
+	if l.AwakeRow.Contains(x, y) {
+		return ctlToggleAwake
+	}
+	if snap.InviteURL != "" && l.CopyInvite.Contains(x, y) {
+		return ctlCopyInvite
+	}
+	if !snap.IsSharing() {
+		for i, btn := range l.QualityBtns {
+			if btn.Contains(x, y) {
+				return ctlQuality0 + uiControlID(i)
+			}
+		}
+		for i, btn := range l.FPSBtns {
+			if btn.Contains(x, y) {
+				return ctlFPS0 + uiControlID(i)
+			}
+		}
+	}
+	return ctlNone
+}
+
+func renderUI(canvas *uiCanvas, l uiLayout, snap HostStatusSnapshot, ui uiInteractionState, dpi int) []uiTextCmd {
+	s := l.Scale
+	p := func(v int) int { return scalePx(v, s) }
+	var texts []uiTextCmd
+	addText := func(rect uiRect, text string, style uiTextStyle, col uiColor, align uiTextAlign, single bool) {
+		if text == "" {
+			return
+		}
+		texts = append(texts, uiTextCmd{
+			Rect:       rect,
+			Text:       text,
+			Style:      style,
+			Color:      col,
+			Align:      align,
+			SingleLine: single,
+		})
+	}
+
+	canvas.Clear(colCanvas)
+
+	// Header
+	canvas.DrawBrandMark(l.BrandMark.X, l.BrandMark.Y, l.BrandMark.W)
+	addText(l.BrandText, "8Remote", fontBrand, colTextPrimary, alignLeft, true)
+
+	canvas.FillRoundedRect(l.BadgeBox.X, l.BadgeBox.Y, l.BadgeBox.W, l.BadgeBox.H, l.BadgeBox.H/2, colInset)
+	canvas.StrokeRoundedRect(l.BadgeBox.X, l.BadgeBox.Y, l.BadgeBox.W, l.BadgeBox.H, l.BadgeBox.H/2, colCardBorder)
+	addText(l.BadgeBox, "WINDOWS HOST", fontBadge, colTextSecondary, alignCenter, true)
+
+	// Status pill in header
+	pillBg := colCard
+	pillBorder := colCardBorder
+	statusColor := colTextSecondary
+	switch snap.Phase {
+	case PhaseStreaming:
+		statusColor = colLive
+		pillBg = rgb(16, 28, 22)
+		pillBorder = rgb(31, 66, 46)
+	case PhaseStarting, PhaseWaiting:
+		statusColor = colAccentTint
+		pillBg = rgb(18, 24, 38)
+		pillBorder = rgb(36, 56, 98)
+	case PhaseError:
+		statusColor = colAttention
+		pillBg = rgb(32, 24, 15)
+		pillBorder = rgb(78, 54, 24)
+	}
+	canvas.FillRoundedRect(l.StatusBox.X, l.StatusBox.Y, l.StatusBox.W, l.StatusBox.H, l.StatusBox.H/2, pillBg)
+	canvas.StrokeRoundedRect(l.StatusBox.X, l.StatusBox.Y, l.StatusBox.W, l.StatusBox.H, l.StatusBox.H/2, pillBorder)
+	dotCX := float64(l.StatusBox.X + p(16))
+	dotCY := float64(l.StatusBox.Y + l.StatusBox.H/2)
+	canvas.DrawStatusDot(dotCX, dotCY, float64(p(14)), snap.Phase)
+	statusTextRect := uiRect{
+		X: l.StatusBox.X + p(29),
+		Y: l.StatusBox.Y,
+		W: l.StatusBox.W - p(37),
+		H: l.StatusBox.H,
+	}
+	addText(statusTextRect, snap.Title, fontStatus, statusColor, alignLeft, true)
+
+	// Main cards
+	cardR := p(16)
+	canvas.FillRoundedRect(l.LeftCard.X, l.LeftCard.Y, l.LeftCard.W, l.LeftCard.H, cardR, colCard)
+	canvas.StrokeRoundedRect(l.LeftCard.X, l.LeftCard.Y, l.LeftCard.W, l.LeftCard.H, cardR, colCardBorder)
+
+	canvas.FillRoundedRect(l.RightCard.X, l.RightCard.Y, l.RightCard.W, l.RightCard.H, cardR, colCard)
+	canvas.StrokeRoundedRect(l.RightCard.X, l.RightCard.Y, l.RightCard.W, l.RightCard.H, cardR, colCardBorder)
+
+	// Primary Start/Stop button
+	btnR := p(10)
+	if snap.IsSharing() {
+		bg := colStopBg
+		if ui.Hovered == ctlStartStop || ui.Pressed == ctlStartStop {
+			bg = colStopBgHover
+		}
+		canvas.FillRoundedRect(l.StartStopBtn.X, l.StartStopBtn.Y, l.StartStopBtn.W, l.StartStopBtn.H, btnR, bg)
+		canvas.StrokeRoundedRect(l.StartStopBtn.X, l.StartStopBtn.Y, l.StartStopBtn.W, l.StartStopBtn.H, btnR, colStopBorder)
+		addText(l.StartStopBtn, "Stop Sharing", fontButton, colTextPrimary, alignCenter, true)
+	} else {
+		top, bot := colAccent, colAccentDeep
+		if ui.Hovered == ctlStartStop {
+			top = colAccentHover
+		}
+		if ui.Pressed == ctlStartStop {
+			top = colAccentDeep
+		}
+		canvas.FillRoundedRectGradientV(l.StartStopBtn.X, l.StartStopBtn.Y, l.StartStopBtn.W, l.StartStopBtn.H, btnR, top, bot)
+		addText(l.StartStopBtn, "Start Sharing", fontButton, colWhite, alignCenter, true)
+	}
+
+	// Address inset bar
+	canvas.FillRoundedRect(l.AddrRow.X, l.AddrRow.Y, l.AddrRow.W, l.AddrRow.H, p(10), colWell)
+	canvas.StrokeRoundedRect(l.AddrRow.X, l.AddrRow.Y, l.AddrRow.W, l.AddrRow.H, p(10), colCardBorder)
+	addText(l.AddrLabel, snap.AddressLabel, fontCaption, colTextSecondary, alignLeft, true)
+	addText(l.AddrValue, snap.AddressValue, fontMono, colTextPrimary, alignLeft, true)
+
+	if snap.CanSwitchAddress && !snap.IsSharing() {
+		swBg := colInset
+		if ui.Hovered == ctlSwitchAddr || ui.Pressed == ctlSwitchAddr {
+			swBg = colInsetHover
+		}
+		canvas.FillRoundedRect(l.SwitchBtn.X, l.SwitchBtn.Y, l.SwitchBtn.W, l.SwitchBtn.H, p(7), swBg)
+		canvas.StrokeRoundedRect(l.SwitchBtn.X, l.SwitchBtn.Y, l.SwitchBtn.W, l.SwitchBtn.H, p(7), colCardBorder)
+		switchLabel := "LAN"
+		if !snap.UseTailscale {
+			switchLabel = "VPN"
+		}
+		addText(l.SwitchBtn, switchLabel, fontPill, colTextSecondary, alignCenter, true)
+	}
+
+	copyBg := colInset
+	copyCol := colTextPrimary
+	copyLabel := "Copy"
+	if ui.AddrCopied {
+		copyBg = rgb(20, 42, 28)
+		copyCol = colLive
+		copyLabel = "Copied"
+	} else if ui.Hovered == ctlCopyAddr || ui.Pressed == ctlCopyAddr {
+		copyBg = colInsetHover
+	}
+	canvas.FillRoundedRect(l.CopyAddrBtn.X, l.CopyAddrBtn.Y, l.CopyAddrBtn.W, l.CopyAddrBtn.H, p(7), copyBg)
+	canvas.StrokeRoundedRect(l.CopyAddrBtn.X, l.CopyAddrBtn.Y, l.CopyAddrBtn.W, l.CopyAddrBtn.H, p(7), colCardBorder)
+	addText(l.CopyAddrBtn, copyLabel, fontPill, copyCol, alignCenter, true)
+
+	// Toggle dividers
+	canvas.FillRect(l.LeftCard.X+p(18), l.InputRow.Y-p(6), l.LeftCard.W-p(36), 1, colDivider)
+
+	// Toggle 1: Allow remote input
+	inputTitleRect := uiRect{X: l.InputRow.X, Y: l.InputRow.Y + p(4), W: l.InputToggle.X - l.InputRow.X - p(10), H: p(20)}
+	inputSubRect := uiRect{X: l.InputRow.X, Y: l.InputRow.Y + p(24), W: l.InputToggle.X - l.InputRow.X - p(10), H: p(18)}
+	addText(inputTitleRect, "Allow remote input", fontLabel, colTextPrimary, alignLeft, true)
+	addText(inputSubRect, "Control mouse and keyboard", fontCaption, colTextSecondary, alignLeft, true)
+	canvas.DrawToggle(l.InputToggle.X, l.InputToggle.Y, l.InputToggle.W, l.InputToggle.H, snap.AllowInput, ui.Hovered == ctlToggleInput)
+
+	canvas.FillRect(l.LeftCard.X+p(18), l.AwakeRow.Y-p(5), l.LeftCard.W-p(36), 1, colDivider)
+
+	// Toggle 2: Keep PC awake while sharing
+	awakeTitleRect := uiRect{X: l.AwakeRow.X, Y: l.AwakeRow.Y + p(4), W: l.AwakeToggle.X - l.AwakeRow.X - p(10), H: p(20)}
+	awakeSubRect := uiRect{X: l.AwakeRow.X, Y: l.AwakeRow.Y + p(24), W: l.AwakeToggle.X - l.AwakeRow.X - p(10), H: p(18)}
+	awakeSub := "Prevents display and system idle sleep"
+	if snap.KeepAwakeActive {
+		awakeSub = "Active — PC and display stay awake"
+	}
+	awakeSubCol := colTextSecondary
+	if snap.KeepAwakeActive {
+		awakeSubCol = colLive
+	}
+	addText(awakeTitleRect, "Keep PC awake while sharing", fontLabel, colTextPrimary, alignLeft, true)
+	addText(awakeSubRect, awakeSub, fontCaption, awakeSubCol, alignLeft, true)
+	canvas.DrawToggle(l.AwakeToggle.X, l.AwakeToggle.Y, l.AwakeToggle.W, l.AwakeToggle.H, snap.KeepAwake, ui.Hovered == ctlToggleAwake)
+
+	canvas.FillRect(l.LeftCard.X+p(18), l.QualityLabel.Y-p(8), l.LeftCard.W-p(36), 1, colDivider)
+
+	// Segmented Quality selector
+	qLockNote := fmt.Sprintf("Quality · %d Mbps target", snap.BitrateMbps)
+	if snap.IsSharing() {
+		qLockNote = fmt.Sprintf("Quality · %d Mbps (stop to change)", snap.BitrateMbps)
+	}
+	addText(l.QualityLabel, qLockNote, fontCaption, colTextSecondary, alignLeft, true)
+	canvas.FillRoundedRect(l.QualityTrack.X, l.QualityTrack.Y, l.QualityTrack.W, l.QualityTrack.H, p(9), colWell)
+	canvas.StrokeRoundedRect(l.QualityTrack.X, l.QualityTrack.Y, l.QualityTrack.W, l.QualityTrack.H, p(9), colCardBorder)
+	for i, key := range uiQualities {
+		btn := l.QualityBtns[i]
+		selected := snap.Quality == key
+		hovered := !snap.IsSharing() && ui.Hovered == ctlQuality0+uiControlID(i)
+		if selected {
+			selCol := colInsetHover
+			if snap.IsSharing() {
+				selCol = colInset
+			}
+			canvas.FillRoundedRect(btn.X, btn.Y, btn.W, btn.H, p(6), selCol)
+			canvas.StrokeRoundedRect(btn.X, btn.Y, btn.W, btn.H, p(6), colStopBorder)
+		} else if hovered {
+			canvas.FillRoundedRect(btn.X, btn.Y, btn.W, btn.H, p(6), rgba(255, 255, 255, 10))
+		}
+		col := colTextSecondary
+		if selected {
+			col = colTextPrimary
+			if snap.IsSharing() {
+				col = colTextSecondary
+			}
+		} else if snap.IsSharing() {
+			col = colTextMuted
+		}
+		addText(btn, uiQualityLabels[i], fontPill, col, alignCenter, true)
+	}
+
+	// Segmented FPS selector
+	addText(l.FPSLabel, "Target frame rate", fontCaption, colTextSecondary, alignLeft, true)
+	canvas.FillRoundedRect(l.FPSTrack.X, l.FPSTrack.Y, l.FPSTrack.W, l.FPSTrack.H, p(9), colWell)
+	canvas.StrokeRoundedRect(l.FPSTrack.X, l.FPSTrack.Y, l.FPSTrack.W, l.FPSTrack.H, p(9), colCardBorder)
+	for i, fps := range uiFPSOptions {
+		btn := l.FPSBtns[i]
+		selected := snap.FPS == fps
+		hovered := !snap.IsSharing() && ui.Hovered == ctlFPS0+uiControlID(i)
+		if selected {
+			selCol := colInsetHover
+			if snap.IsSharing() {
+				selCol = colInset
+			}
+			canvas.FillRoundedRect(btn.X, btn.Y, btn.W, btn.H, p(6), selCol)
+			canvas.StrokeRoundedRect(btn.X, btn.Y, btn.W, btn.H, p(6), colStopBorder)
+		} else if hovered {
+			canvas.FillRoundedRect(btn.X, btn.Y, btn.W, btn.H, p(6), rgba(255, 255, 255, 10))
+		}
+		col := colTextSecondary
+		if selected {
+			col = colTextPrimary
+			if snap.IsSharing() {
+				col = colTextSecondary
+			}
+		} else if snap.IsSharing() {
+			col = colTextMuted
+		}
+		addText(btn, fmt.Sprintf("%d fps", fps), fontPill, col, alignCenter, true)
+	}
+
+	// Right card content by state
+	switch {
+	case snap.Phase == PhaseWaiting && snap.InviteURL != "":
+		addText(l.RightTitle, "Scan to connect", fontSection, colTextPrimary, alignCenter, true)
+		canvas.DrawQRCard(l.QRCard.X, l.QRCard.Y, l.QRCard.W, snap.QRMatrix)
+		invBg := colInset
+		invCol := colTextPrimary
+		invLabel := "Copy Invite URL"
+		if ui.InviteCopied {
+			invBg = rgb(20, 42, 28)
+			invCol = colLive
+			invLabel = "Copied Invite URL"
+		} else if ui.Hovered == ctlCopyInvite || ui.Pressed == ctlCopyInvite {
+			invBg = colInsetHover
+		}
+		canvas.FillRoundedRect(l.CopyInvite.X, l.CopyInvite.Y, l.CopyInvite.W, l.CopyInvite.H, p(9), invBg)
+		canvas.StrokeRoundedRect(l.CopyInvite.X, l.CopyInvite.Y, l.CopyInvite.W, l.CopyInvite.H, p(9), colStopBorder)
+		addText(l.CopyInvite, invLabel, fontPill, invCol, alignCenter, true)
+		addText(l.RightNote, "Never share this QR code publicly.", fontCaption, colTextMuted, alignCenter, true)
+
+	case snap.Phase == PhaseStreaming:
+		addText(l.RightTitle, "Viewer connected", fontSection, colLive, alignCenter, true)
+		subRect := uiRect{X: l.RightCard.X + p(18), Y: l.RightTitle.Y + p(24), W: l.RightCard.W - p(36), H: p(18)}
+		sub := "Encrypted session active"
+		if snap.EncoderSummary != "" {
+			sub = snap.EncoderSummary
+		}
+		addText(subRect, sub, fontCaption, colTextSecondary, alignCenter, true)
+
+		resText := "—"
+		if snap.StreamWidth > 0 && snap.StreamHeight > 0 {
+			resText = fmt.Sprintf("%d × %d", snap.StreamWidth, snap.StreamHeight)
+		}
+		inputText := "View only"
+		inputCol := colTextSecondary
+		if snap.AllowInput {
+			inputText = "Enabled"
+			inputCol = colLive
+		}
+		labels := [4]string{"Resolution", "Target", "Frames sent", "Remote input"}
+		values := [4]string{
+			resText,
+			fmt.Sprintf("%d fps · %dM", snap.FPS, snap.BitrateMbps),
+			fmt.Sprintf("%d", snap.FramesSent),
+			inputText,
+		}
+		valCols := [4]uiColor{colTextPrimary, colTextPrimary, colTextPrimary, inputCol}
+		for i, tile := range l.Metrics {
+			canvas.FillRoundedRect(tile.X, tile.Y, tile.W, tile.H, p(12), colWell)
+			canvas.StrokeRoundedRect(tile.X, tile.Y, tile.W, tile.H, p(12), colCardBorder)
+			lr := uiRect{X: tile.X + p(12), Y: tile.Y + p(14), W: tile.W - p(24), H: p(16)}
+			vr := uiRect{X: tile.X + p(12), Y: tile.Y + p(34), W: tile.W - p(24), H: p(26)}
+			addText(lr, labels[i], fontCaption, colTextSecondary, alignLeft, true)
+			addText(vr, values[i], fontMetricVal, valCols[i], alignLeft, true)
+		}
+		awakePill := uiRect{X: l.RightCard.X + p(24), Y: l.RightCard.Y + p(268), W: l.RightCard.W - p(48), H: p(34)}
+		pBg, pBorder, pCol, pText := colWell, colCardBorder, colTextSecondary, "Idle sleep: system default"
+		if snap.KeepAwakeActive {
+			pBg, pBorder, pCol, pText = rgb(16, 28, 22), rgb(31, 66, 46), colLive, "Keep awake: active"
+		}
+		canvas.FillRoundedRect(awakePill.X, awakePill.Y, awakePill.W, awakePill.H, p(9), pBg)
+		canvas.StrokeRoundedRect(awakePill.X, awakePill.Y, awakePill.W, awakePill.H, p(9), pBorder)
+		addText(awakePill, pText, fontCaption, pCol, alignCenter, true)
+		addText(l.RightNote, "Use Stop Sharing to disconnect.", fontCaption, colTextMuted, alignCenter, true)
+
+	case snap.Phase == PhaseError:
+		addText(l.RightTitle, "Session stopped", fontSection, colAttention, alignCenter, true)
+		box := uiRect{X: l.RightCard.X + p(20), Y: l.RightCard.Y + p(68), W: l.RightCard.W - p(40), H: p(170)}
+		canvas.FillRoundedRect(box.X, box.Y, box.W, box.H, p(12), colWell)
+		canvas.StrokeRoundedRect(box.X, box.Y, box.W, box.H, p(12), rgb(78, 54, 24))
+		canvas.DrawStatusDot(float64(box.X+box.W/2), float64(box.Y+p(38)), float64(p(24)), PhaseError)
+		msg := snap.ErrorMessage
+		if msg == "" {
+			msg = "The session ended unexpectedly."
+		}
+		msgRect := uiRect{X: box.X + p(16), Y: box.Y + p(66), W: box.W - p(32), H: box.H - p(82)}
+		addText(msgRect, msg, fontCaption, colTextPrimary, alignCenter, false)
+		addText(l.RightNote, "Click Start Sharing to try again.", fontCaption, colTextSecondary, alignCenter, true)
+
+	case snap.Phase == PhaseStarting:
+		addText(l.RightTitle, "Preparing session", fontSection, colTextPrimary, alignCenter, true)
+		canvas.FillRoundedRect(l.EmblemBox.X, l.EmblemBox.Y, l.EmblemBox.W, l.EmblemBox.H, p(16), colWell)
+		canvas.StrokeRoundedRect(l.EmblemBox.X, l.EmblemBox.Y, l.EmblemBox.W, l.EmblemBox.H, p(16), colCardBorder)
+		canvas.DrawStatusDot(float64(l.EmblemBox.X+l.EmblemBox.W/2), float64(l.EmblemBox.Y+l.EmblemBox.H/2), float64(p(36)), PhaseStarting)
+		desc := uiRect{X: l.RightCard.X + p(24), Y: l.EmblemBox.Y + l.EmblemBox.H + p(24), W: l.RightCard.W - p(48), H: p(48)}
+		addText(desc, "Generating a fresh pairing key and opening the listener…", fontCaption, colTextSecondary, alignCenter, false)
+
+	default: // PhaseIdle
+		addText(l.RightTitle, "Ready to share", fontSection, colTextPrimary, alignCenter, true)
+		canvas.FillRoundedRect(l.EmblemBox.X, l.EmblemBox.Y, l.EmblemBox.W, l.EmblemBox.H, p(16), colWell)
+		canvas.StrokeRoundedRect(l.EmblemBox.X, l.EmblemBox.Y, l.EmblemBox.W, l.EmblemBox.H, p(16), colCardBorder)
+		canvas.DrawPlaceholderQREmblem(l.EmblemBox.X+l.EmblemBox.W/2, l.EmblemBox.Y+l.EmblemBox.H/2, p(74))
+		desc := uiRect{X: l.RightCard.X + p(24), Y: l.EmblemBox.Y + l.EmblemBox.H + p(22), W: l.RightCard.W - p(48), H: p(52)}
+		addText(desc, "Press Start Sharing to create a fresh encrypted pairing QR code.", fontCaption, colTextSecondary, alignCenter, false)
+		addText(l.RightNote, "Private network only · Encrypted TCP", fontCaption, colTextMuted, alignCenter, true)
+	}
+
+	// Footer
+	footLeft := "Encrypted TCP · Private addresses only"
+	if snap.RelayMode {
+		footLeft = "Encrypted TCP · Relay mode"
+	}
+	addText(l.FooterLeft, footLeft, fontCaption, colTextMuted, alignLeft, true)
+	footRight := "Log: 8RemoteHost.log"
+	if snap.LogPath != "" {
+		base := filepath.Base(snap.LogPath)
+		if !strings.ContainsAny(base, `/\`) {
+			footRight = "Log: " + base
+		}
+	}
+	addText(l.FooterRight, footRight, fontCaption, colTextMuted, alignRight, true)
+
+	return texts
+}

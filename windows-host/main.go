@@ -23,6 +23,7 @@ type HostConfig struct {
 	Profile            string
 	AllowInput         bool
 	KeepAwake          bool
+	CLI                bool
 	RelayAddress       string
 	NoQR               bool
 	NoPause            bool
@@ -32,6 +33,16 @@ type HostConfig struct {
 	TestHeight         int
 	TestReadyMarker    bool
 	HookStreamControls func(onFeedbackReq func(), onDecodedACK func(uint64))
+	AllowInputCheck    func() bool
+	OnStreamInfo       func(w, h int, encoderSummary string)
+	OnFramesSent       func(frames uint64)
+	OnChannelReady     func(ch *HostChannel)
+	OnSessionReady     func()
+	OnSessionClosed    func(reason string)
+}
+
+func base64RawURL(data []byte) string {
+	return base64.RawURLEncoding.EncodeToString(data)
 }
 
 func presetDimensionsAndBitrate(quality string, fps int) (int, int, int, error) {
@@ -89,8 +100,6 @@ func detectLocalIPv4Candidates() (lan []string, tailscale []string) {
 }
 
 func main() {
-	preparePlatformConsole()
-
 	hostFlag := flag.String("host", "", "Advertised IPv4/IPv6 host address for direct invites (auto-detected if empty)")
 	portFlag := flag.Int("port", 48732, "TCP listen port (1..65535)")
 	qualityFlag := flag.String("quality", "1080p", "Stream preset: 720p, 1080p, 1440p, ipad, native")
@@ -99,6 +108,7 @@ func main() {
 	profileFlag := flag.String("profile", "high", "H.264 profile: high, main, or base")
 	allowInputFlag := flag.Bool("allow-input", false, "Allow remote mouse/keyboard input from authenticated viewer")
 	keepAwakeFlag := flag.Bool("keep-awake", false, "Keep this PC and its display awake while sharing")
+	cliFlag := flag.Bool("cli", false, "Run in console mode instead of the desktop window on Windows")
 	relayFlag := flag.String("relay", "", "Optional 8Remote relay host:port instead of direct TCP listener")
 	noQRFlag := flag.Bool("no-qr", false, "Do not print terminal QR code")
 	noPauseFlag := flag.Bool("no-pause", false, "Exit immediately on disconnect or error without waiting for Enter")
@@ -106,6 +116,11 @@ func main() {
 	testAnnexBFlag := flag.String("test-annexb", "", "")
 	testSizeFlag := flag.String("test-size", "320x180", "")
 	flag.Parse()
+
+	isCLI := *cliFlag || *testAnnexBFlag != "" || *testSecretFlag != ""
+	if isCLI {
+		preparePlatformConsole()
+	}
 
 	initHostLog(*testAnnexBFlag == "")
 	defer closeHostLog()
@@ -169,12 +184,20 @@ func main() {
 		Profile:        prof,
 		AllowInput:     *allowInputFlag,
 		KeepAwake:      *keepAwakeFlag,
+		CLI:            isCLI,
 		RelayAddress:   strings.TrimSpace(*relayFlag),
 		NoQR:           *noQRFlag,
 		NoPause:        *noPauseFlag,
 		TestAnnexBPath: *testAnnexBFlag,
 		TestWidth:      testW,
 		TestHeight:     testH,
+	}
+
+	if !isCLI && runPlatformUI(cfg) {
+		return
+	}
+	if !isCLI {
+		preparePlatformConsole()
 	}
 
 	input := NewWindowsInput()
@@ -380,6 +403,9 @@ func serveConnection(cfg HostConfig, conn net.Conn, secret []byte, relayPrelude 
 		OnRelayWait: onRelayWait,
 		OnReady: func() {
 			hostLogf("Viewer authenticated")
+			if cfg.OnSessionReady != nil {
+				cfg.OnSessionReady()
+			}
 			go runLiveStreamLoop(cfgCopy, ch, stopStream)
 		},
 		OnFeedbackReq: func() {
@@ -400,7 +426,11 @@ func serveConnection(cfg HostConfig, conn net.Conn, secret []byte, relayPrelude 
 			}
 		},
 		OnInput: func(msg InputMessage) {
-			if cfg.AllowInput {
+			allowed := cfg.AllowInput
+			if cfg.AllowInputCheck != nil {
+				allowed = cfg.AllowInputCheck()
+			}
+			if allowed {
 				input.Apply(msg)
 			}
 		},
@@ -408,7 +438,13 @@ func serveConnection(cfg HostConfig, conn net.Conn, secret []byte, relayPrelude 
 			input.ReleaseAll()
 			stopOnce.Do(func() { close(stopStream) })
 			hostLogf("Session closed: %s", reason)
+			if cfg.OnSessionClosed != nil {
+				cfg.OnSessionClosed(reason)
+			}
 		},
 	})
+	if cfg.OnChannelReady != nil {
+		cfg.OnChannelReady(ch)
+	}
 	ch.Run(relayPrelude)
 }

@@ -45,8 +45,8 @@ wait "$HOST_PID" || true
 trap - EXIT
 rm -rf .build/windows-interop
 
-echo "=== 4. Cross-compile standalone Windows x64 executable ==="
-(cd windows-host && GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "$OLDPWD/dist/8RemoteHost.exe" .)
+echo "=== 4. Cross-compile standalone Windows x64 GUI executable ==="
+(cd windows-host && GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -buildvcs=false -trimpath -ldflags="-s -w -H=windowsgui" -o "$OLDPWD/dist/8RemoteHost.exe" .)
 file dist/8RemoteHost.exe
 ls -lh dist/8RemoteHost.exe
 shasum -a 256 dist/8RemoteHost.exe

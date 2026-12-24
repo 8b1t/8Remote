@@ -1,0 +1,700 @@
+package main
+
+import (
+	"fmt"
+	"net"
+	"strings"
+	"sync"
+	"sync/atomic"
+)
+
+type HostPhase int
+
+const (
+	PhaseIdle HostPhase = iota
+	PhaseStarting
+	PhaseWaiting
+	PhaseStreaming
+	PhaseError
+)
+
+type HostStatusSnapshot struct {
+	Phase            HostPhase
+	Title            string
+	Subtitle         string
+	AddressLabel     string
+	AddressValue     string
+	CanSwitchAddress bool
+	UseTailscale     bool
+	RelayMode        bool
+	Quality          string
+	FPS              int
+	BitrateMbps      int
+	AllowInput       bool
+	KeepAwake        bool
+	KeepAwakeActive  bool
+	InviteURL        string
+	QRMatrix         [][]bool
+	StreamWidth      int
+	StreamHeight     int
+	EncoderSummary   string
+	FramesSent       uint64
+	LogPath          string
+	ErrorMessage     string
+}
+
+func (s HostStatusSnapshot) IsSharing() bool {
+	return s.Phase == PhaseStarting || s.Phase == PhaseWaiting || s.Phase == PhaseStreaming
+}
+
+type HostController struct {
+	mu          sync.Mutex
+	baseCfg     HostConfig
+	onChange    func()
+	input       *WindowsInput
+	awake       *KeepAwake
+	allowInput  atomic.Bool
+	runGen      uint64
+	activeLn    net.Listener
+	activeCh    *HostChannel
+	activeDial  net.Conn
+
+	lanIPs       []string
+	tailscaleIPs []string
+	useTailscale bool
+	explicitHost string
+
+	snap HostStatusSnapshot
+}
+
+func normalizeQualityKey(q string) string {
+	switch strings.ToLower(strings.TrimSpace(q)) {
+	case "720p":
+		return "720p"
+	case "1080p", "balanced":
+		return "1080p"
+	case "1440p", "sharper":
+		return "1440p"
+	case "ipad":
+		return "ipad"
+	case "native", "4k":
+		return "native"
+	default:
+		return "1080p"
+	}
+}
+
+func inferQualityKey(maxW, maxH int) string {
+	switch {
+	case maxW <= 1280 && maxH <= 720:
+		return "720p"
+	case maxW <= 1920 && maxH <= 1080:
+		return "1080p"
+	case maxW <= 2360 && maxH <= 1534:
+		return "ipad"
+	case maxW <= 2560 && maxH <= 1440:
+		return "1440p"
+	default:
+		return "native"
+	}
+}
+
+func NewHostController(cfg HostConfig, onChange func()) *HostController {
+	lanIPs, tsIPs := detectLocalIPv4Candidates()
+	qKey := inferQualityKey(cfg.MaxWidth, cfg.MaxHeight)
+	fps := cfg.FPS
+	if fps != 30 && fps != 60 && fps != 120 {
+		fps = 60
+	}
+	bitrate := cfg.Bitrate
+	if bitrate <= 0 {
+		_, _, bitrate, _ = presetDimensionsAndBitrate(qKey, fps)
+	}
+	c := &HostController{
+		baseCfg:      cfg,
+		onChange:     onChange,
+		input:        NewWindowsInput(),
+		lanIPs:       lanIPs,
+		tailscaleIPs: tsIPs,
+		useTailscale: len(tsIPs) > 0,
+		explicitHost: strings.TrimSpace(cfg.HostAddress),
+		snap: HostStatusSnapshot{
+			Phase:      PhaseIdle,
+			Title:      "Ready to share",
+			Subtitle:   "No peer connected",
+			RelayMode:  cfg.RelayAddress != "",
+			Quality:    qKey,
+			FPS:        fps,
+			BitrateMbps: bitrate / 1_000_000,
+			AllowInput: cfg.AllowInput,
+			KeepAwake:  cfg.KeepAwake,
+			LogPath:    hostLogPath(),
+		},
+	}
+	c.allowInput.Store(cfg.AllowInput)
+	c.refreshAddressLocked()
+	return c
+}
+
+func (c *HostController) Snapshot() HostStatusSnapshot {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	cp := c.snap
+	return cp
+}
+
+func (c *HostController) notify() {
+	if c.onChange != nil {
+		c.onChange()
+	}
+}
+
+func (c *HostController) refreshAddressLocked() {
+	if c.baseCfg.RelayAddress != "" {
+		c.snap.RelayMode = true
+		c.snap.AddressLabel = "Relay"
+		c.snap.AddressValue = c.baseCfg.RelayAddress
+		c.snap.CanSwitchAddress = false
+		return
+	}
+	c.snap.RelayMode = false
+	if c.explicitHost != "" {
+		c.snap.AddressLabel = "Address"
+		c.snap.AddressValue = c.explicitHost
+		c.snap.CanSwitchAddress = false
+		return
+	}
+	c.snap.CanSwitchAddress = len(c.tailscaleIPs) > 0 && len(c.lanIPs) > 0
+	if c.useTailscale && len(c.tailscaleIPs) > 0 {
+		c.snap.UseTailscale = true
+		c.snap.AddressLabel = "Tailscale"
+		c.snap.AddressValue = c.tailscaleIPs[0]
+		return
+	}
+	c.snap.UseTailscale = false
+	if len(c.lanIPs) > 0 {
+		c.snap.AddressLabel = "Local IP"
+		c.snap.AddressValue = c.lanIPs[0]
+		return
+	}
+	if len(c.tailscaleIPs) > 0 {
+		c.snap.UseTailscale = true
+		c.snap.AddressLabel = "Tailscale"
+		c.snap.AddressValue = c.tailscaleIPs[0]
+		return
+	}
+	c.snap.AddressLabel = "Local IP"
+	c.snap.AddressValue = "127.0.0.1"
+}
+
+func (c *HostController) SetAllowInput(enabled bool) {
+	c.allowInput.Store(enabled)
+	if !enabled {
+		c.input.ReleaseAll()
+	}
+	c.mu.Lock()
+	c.snap.AllowInput = enabled
+	c.mu.Unlock()
+	c.notify()
+}
+
+func (c *HostController) SetKeepAwake(enabled bool) {
+	c.mu.Lock()
+	c.snap.KeepAwake = enabled
+	sharing := c.snap.IsSharing()
+	prev := c.awake
+	if !sharing {
+		c.snap.KeepAwakeActive = false
+		c.mu.Unlock()
+		c.notify()
+		return
+	}
+	if !enabled {
+		c.awake = nil
+		c.snap.KeepAwakeActive = false
+		c.mu.Unlock()
+		prev.Release()
+		c.notify()
+		return
+	}
+	if prev.Active() {
+		c.mu.Unlock()
+		c.notify()
+		return
+	}
+	c.mu.Unlock()
+
+	awake, err := newPlatformKeepAwake(true)
+	if err != nil {
+		hostLogf("Warning: could not enable keep-awake: %v", err)
+	}
+	c.mu.Lock()
+	if !c.snap.IsSharing() || !c.snap.KeepAwake {
+		c.mu.Unlock()
+		awake.Release()
+		c.notify()
+		return
+	}
+	if c.awake != nil {
+		old := c.awake
+		c.awake = awake
+		c.snap.KeepAwakeActive = awake.Active()
+		c.mu.Unlock()
+		old.Release()
+	} else {
+		c.awake = awake
+		c.snap.KeepAwakeActive = awake.Active()
+		c.mu.Unlock()
+	}
+	c.notify()
+}
+
+func (c *HostController) SetQuality(q string) {
+	c.mu.Lock()
+	if c.snap.IsSharing() {
+		c.mu.Unlock()
+		return
+	}
+	qKey := normalizeQualityKey(q)
+	_, _, br, err := presetDimensionsAndBitrate(qKey, c.snap.FPS)
+	if err != nil {
+		c.mu.Unlock()
+		return
+	}
+	c.snap.Quality = qKey
+	c.snap.BitrateMbps = br / 1_000_000
+	c.mu.Unlock()
+	c.notify()
+}
+
+func (c *HostController) SetFPS(fps int) {
+	if fps != 30 && fps != 60 && fps != 120 {
+		return
+	}
+	c.mu.Lock()
+	if c.snap.IsSharing() {
+		c.mu.Unlock()
+		return
+	}
+	_, _, br, err := presetDimensionsAndBitrate(c.snap.Quality, fps)
+	if err != nil {
+		c.mu.Unlock()
+		return
+	}
+	c.snap.FPS = fps
+	c.snap.BitrateMbps = br / 1_000_000
+	c.mu.Unlock()
+	c.notify()
+}
+
+func (c *HostController) SwitchAddressMode() {
+	c.mu.Lock()
+	if c.snap.IsSharing() || !c.snap.CanSwitchAddress {
+		c.mu.Unlock()
+		return
+	}
+	c.useTailscale = !c.useTailscale
+	c.refreshAddressLocked()
+	c.mu.Unlock()
+	c.notify()
+}
+
+func (c *HostController) Start() {
+	c.mu.Lock()
+	if c.snap.IsSharing() {
+		c.mu.Unlock()
+		return
+	}
+	c.runGen++
+	gen := c.runGen
+	if c.explicitHost == "" && c.baseCfg.RelayAddress == "" {
+		c.lanIPs, c.tailscaleIPs = detectLocalIPv4Candidates()
+		c.refreshAddressLocked()
+	}
+	qKey := c.snap.Quality
+	fps := c.snap.FPS
+	wantAwake := c.snap.KeepAwake
+	advertised := c.snap.AddressValue
+	maxW, maxH, bitrate, err := presetDimensionsAndBitrate(qKey, fps)
+	if err != nil {
+		c.snap.Phase = PhaseError
+		c.snap.Title = "Invalid settings"
+		c.snap.Subtitle = "Check quality and frame rate"
+		c.snap.ErrorMessage = err.Error()
+		c.mu.Unlock()
+		c.notify()
+		return
+	}
+	cfg := c.baseCfg
+	cfg.MaxWidth = maxW
+	cfg.MaxHeight = maxH
+	cfg.FPS = fps
+	if c.baseCfg.Bitrate > 0 && qKey == inferQualityKey(c.baseCfg.MaxWidth, c.baseCfg.MaxHeight) && fps == c.baseCfg.FPS {
+		bitrate = c.baseCfg.Bitrate
+	}
+	cfg.Bitrate = bitrate
+	cfg.HostAddress = advertised
+	cfg.AllowInputCheck = func() bool { return c.allowInput.Load() }
+
+	c.snap.Phase = PhaseStarting
+	c.snap.Title = "Starting…"
+	c.snap.Subtitle = "Preparing listener"
+	c.snap.BitrateMbps = bitrate / 1_000_000
+	c.snap.InviteURL = ""
+	c.snap.QRMatrix = nil
+	c.snap.StreamWidth = 0
+	c.snap.StreamHeight = 0
+	c.snap.EncoderSummary = ""
+	c.snap.FramesSent = 0
+	c.snap.ErrorMessage = ""
+	c.snap.KeepAwakeActive = false
+	c.mu.Unlock()
+	c.notify()
+
+	go c.runSession(gen, cfg, advertised, wantAwake)
+}
+
+func (c *HostController) runSession(gen uint64, cfg HostConfig, advertised string, wantAwake bool) {
+	var awake *KeepAwake
+	if wantAwake {
+		var awakeErr error
+		awake, awakeErr = newPlatformKeepAwake(true)
+		if awakeErr != nil {
+			hostLogf("Warning: could not enable keep-awake: %v", awakeErr)
+		} else if awake.Active() {
+			hostLogf("Keep awake enabled (preventing idle display and system sleep)")
+		}
+	}
+
+	c.mu.Lock()
+	if c.runGen != gen {
+		c.mu.Unlock()
+		awake.Release()
+		return
+	}
+	c.awake = awake
+	c.snap.KeepAwakeActive = awake.Active()
+	c.mu.Unlock()
+
+	defer func() {
+		c.input.ReleaseAll()
+		c.mu.Lock()
+		var toRelease *KeepAwake
+		if c.runGen == gen {
+			toRelease = c.awake
+			c.awake = nil
+			c.activeLn = nil
+			c.activeDial = nil
+			c.activeCh = nil
+			c.snap.KeepAwakeActive = false
+		}
+		c.mu.Unlock()
+		toRelease.Release()
+	}()
+
+	secret, err := randomBytes(32)
+	if err != nil {
+		c.finishError(gen, "Could not generate pairing key: "+err.Error())
+		return
+	}
+
+	cfg.OnChannelReady = func(ch *HostChannel) {
+		c.mu.Lock()
+		if c.runGen != gen {
+			c.mu.Unlock()
+			ch.Close("stopped")
+			return
+		}
+		c.activeCh = ch
+		c.mu.Unlock()
+	}
+	cfg.OnStreamInfo = func(w, h int, encoderSummary string) {
+		c.mu.Lock()
+		if c.runGen != gen {
+			c.mu.Unlock()
+			return
+		}
+		c.snap.StreamWidth = w
+		c.snap.StreamHeight = h
+		c.snap.EncoderSummary = encoderSummary
+		c.mu.Unlock()
+		c.notify()
+	}
+	cfg.OnFramesSent = func(frames uint64) {
+		c.mu.Lock()
+		if c.runGen != gen {
+			c.mu.Unlock()
+			return
+		}
+		c.snap.FramesSent = frames
+		c.mu.Unlock()
+		c.notify()
+	}
+
+	if cfg.RelayAddress != "" {
+		c.runRelaySession(gen, cfg, secret)
+		return
+	}
+	c.runDirectSession(gen, cfg, secret, advertised)
+}
+
+func (c *HostController) runDirectSession(gen uint64, cfg HostConfig, secret []byte, advertised string) {
+	listenAddr := fmt.Sprintf("0.0.0.0:%d", cfg.Port)
+	ln, err := net.Listen("tcp", listenAddr)
+	if err != nil {
+		hostLogf("Failed to listen on %s: %v", listenAddr, err)
+		c.finishError(gen, "Could not listen on port "+fmt.Sprint(cfg.Port))
+		return
+	}
+	c.mu.Lock()
+	if c.runGen != gen {
+		c.mu.Unlock()
+		_ = ln.Close()
+		return
+	}
+	c.activeLn = ln
+	c.mu.Unlock()
+	defer func() { _ = ln.Close() }()
+
+	actualPort := ln.Addr().(*net.TCPAddr).Port
+	inv := ConnectionInvite{Host: advertised, Port: uint16(actualPort), Key: secret}
+	invURL, err := inv.URL()
+	if err != nil {
+		c.finishError(gen, "Could not build invite URL")
+		return
+	}
+	qrMatrix, err := encodeQRMatrix(invURL)
+	if err != nil {
+		hostLogf("QR encode error: %v", err)
+	}
+	hostLogf("GUI listening on 0.0.0.0:%d (quality=%dx%d fps=%d bitrate=%dMbps keepAwake=%v)",
+		actualPort, cfg.MaxWidth, cfg.MaxHeight, cfg.FPS, cfg.Bitrate/1_000_000, c.Snapshot().KeepAwakeActive)
+
+	c.mu.Lock()
+	if c.runGen != gen {
+		c.mu.Unlock()
+		return
+	}
+	c.snap.Phase = PhaseWaiting
+	c.snap.Title = "Waiting for viewer"
+	c.snap.Subtitle = fmt.Sprintf("Port %d · Private addresses only", actualPort)
+	c.snap.InviteURL = invURL
+	c.snap.QRMatrix = qrMatrix
+	c.mu.Unlock()
+	c.notify()
+
+	conn, err := acceptPrivateViewer(ln)
+	if err != nil {
+		c.mu.Lock()
+		stopped := c.runGen != gen
+		c.mu.Unlock()
+		if stopped {
+			return
+		}
+		c.finishError(gen, "Listener closed: "+err.Error())
+		return
+	}
+	_ = ln.Close()
+	c.mu.Lock()
+	if c.runGen != gen {
+		c.mu.Unlock()
+		_ = conn.Close()
+		return
+	}
+	c.activeLn = nil
+	c.mu.Unlock()
+
+	c.serveGUI(gen, cfg, conn, secret, "", nil)
+}
+
+func (c *HostController) runRelaySession(gen uint64, cfg HostConfig, secret []byte) {
+	roomRaw, err := randomBytes(16)
+	if err != nil {
+		c.finishError(gen, "Could not generate relay room")
+		return
+	}
+	ticketRaw, err := randomBytes(32)
+	if err != nil {
+		c.finishError(gen, "Could not generate relay ticket")
+		return
+	}
+	room := base64RawURL(roomRaw)
+	ticket := base64RawURL(ticketRaw)
+	relayHost, relayPortStr, err := net.SplitHostPort(cfg.RelayAddress)
+	if err != nil {
+		c.finishError(gen, "Invalid relay host:port")
+		return
+	}
+	var relayPort uint16
+	_, _ = fmt.Sscanf(relayPortStr, "%d", &relayPort)
+	inv := ConnectionInvite{
+		Host:   relayHost,
+		Port:   relayPort,
+		Key:    secret,
+		Relay:  true,
+		Room:   room,
+		Ticket: ticket,
+	}
+	invURL, err := inv.URL()
+	if err != nil {
+		c.finishError(gen, "Could not build relay invite")
+		return
+	}
+	qrMatrix, err := encodeQRMatrix(invURL)
+	if err != nil {
+		hostLogf("Relay QR encode error: %v", err)
+	}
+
+	conn, err := net.Dial("tcp", cfg.RelayAddress)
+	if err != nil {
+		hostLogf("Failed to connect to relay %s: %v", cfg.RelayAddress, err)
+		c.finishError(gen, "Could not connect to relay")
+		return
+	}
+	c.mu.Lock()
+	if c.runGen != gen {
+		c.mu.Unlock()
+		_ = conn.Close()
+		return
+	}
+	c.activeDial = conn
+	c.mu.Unlock()
+
+	prelude := fmt.Sprintf("8REMOTE1 host %s %s\n", room, ticket)
+	var shown bool
+	c.serveGUI(gen, cfg, conn, secret, prelude, func() {
+		if shown {
+			return
+		}
+		shown = true
+		c.mu.Lock()
+		if c.runGen != gen {
+			c.mu.Unlock()
+			return
+		}
+		c.snap.Phase = PhaseWaiting
+		c.snap.Title = "Waiting for viewer"
+		c.snap.Subtitle = "Connected to relay"
+		c.snap.InviteURL = invURL
+		c.snap.QRMatrix = qrMatrix
+		c.mu.Unlock()
+		c.notify()
+	})
+}
+
+func (c *HostController) serveGUI(gen uint64, cfg HostConfig, conn net.Conn, secret []byte, relayPrelude string, onRelayWait func()) {
+	c.mu.Lock()
+	if c.runGen != gen {
+		c.mu.Unlock()
+		_ = conn.Close()
+		return
+	}
+	c.mu.Unlock()
+
+	var closeReason string
+	cfg.OnSessionReady = func() {
+		c.mu.Lock()
+		if c.runGen != gen {
+			c.mu.Unlock()
+			return
+		}
+		c.snap.Phase = PhaseStreaming
+		c.snap.Title = "Sharing your screen"
+		c.snap.Subtitle = "1 viewer connected"
+		c.snap.InviteURL = ""
+		c.snap.QRMatrix = nil
+		c.mu.Unlock()
+		c.notify()
+	}
+	cfg.OnSessionClosed = func(reason string) {
+		closeReason = reason
+	}
+
+	serveConnection(cfg, conn, secret, relayPrelude, c.input, onRelayWait)
+
+	c.mu.Lock()
+	if c.runGen != gen {
+		c.mu.Unlock()
+		return
+	}
+	c.activeCh = nil
+	c.activeDial = nil
+	c.snap.InviteURL = ""
+	c.snap.QRMatrix = nil
+	c.snap.StreamWidth = 0
+	c.snap.StreamHeight = 0
+	c.snap.EncoderSummary = ""
+	c.snap.FramesSent = 0
+	lower := strings.ToLower(closeReason)
+	if closeReason == "" || strings.Contains(lower, "peer disconnected") || strings.Contains(lower, "stopped") {
+		c.snap.Phase = PhaseIdle
+		c.snap.Title = "Ready to share"
+		c.snap.Subtitle = "Session ended"
+		c.snap.ErrorMessage = ""
+	} else {
+		c.snap.Phase = PhaseError
+		c.snap.Title = "Session ended"
+		c.snap.Subtitle = "Click Start Sharing to retry"
+		c.snap.ErrorMessage = closeReason
+	}
+	c.mu.Unlock()
+	c.notify()
+}
+
+func (c *HostController) finishError(gen uint64, msg string) {
+	c.mu.Lock()
+	if c.runGen != gen {
+		c.mu.Unlock()
+		return
+	}
+	c.snap.Phase = PhaseError
+	c.snap.Title = "Sharing stopped"
+	c.snap.Subtitle = "Check details on the right"
+	c.snap.InviteURL = ""
+	c.snap.QRMatrix = nil
+	c.snap.ErrorMessage = msg
+	c.mu.Unlock()
+	c.notify()
+}
+
+func (c *HostController) Stop() {
+	c.input.ReleaseAll()
+	c.mu.Lock()
+	c.runGen++
+	ln := c.activeLn
+	dial := c.activeDial
+	ch := c.activeCh
+	awake := c.awake
+	c.activeLn = nil
+	c.activeDial = nil
+	c.activeCh = nil
+	c.awake = nil
+	c.snap.Phase = PhaseIdle
+	c.snap.Title = "Ready to share"
+	c.snap.Subtitle = "No peer connected"
+	c.snap.InviteURL = ""
+	c.snap.QRMatrix = nil
+	c.snap.KeepAwakeActive = false
+	c.snap.StreamWidth = 0
+	c.snap.StreamHeight = 0
+	c.snap.EncoderSummary = ""
+	c.snap.FramesSent = 0
+	c.snap.ErrorMessage = ""
+	c.mu.Unlock()
+
+	if ln != nil {
+		_ = ln.Close()
+	}
+	if dial != nil {
+		_ = dial.Close()
+	}
+	if ch != nil {
+		ch.Close("stopped")
+	}
+	awake.Release()
+	c.notify()
+}
+
+func (c *HostController) Shutdown() {
+	c.Stop()
+}

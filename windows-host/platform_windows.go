@@ -20,6 +20,7 @@ var (
 	procSetConsoleMode          = modKernel32.NewProc("SetConsoleMode")
 	procSetConsoleOutputCP      = modKernel32.NewProc("SetConsoleOutputCP")
 	procSetThreadExecutionState = modKernel32.NewProc("SetThreadExecutionState")
+	procAttachConsole           = modKernel32.NewProc("AttachConsole")
 	consoleANSI                 bool
 )
 
@@ -37,9 +38,26 @@ func newPlatformKeepAwake(enabled bool) (*KeepAwake, error) {
 
 func preparePlatformConsole() {
 	EnablePerMonitorDPIAwareness()
-	_, _, _ = procSetConsoleOutputCP.Call(65001) // UTF-8 for QR blocks
-	const stdOutputHandle = ^uintptr(10)         // STD_OUTPUT_HANDLE = -11
+	// With -H=windowsgui, attach to the parent shell console when invoked with --cli.
+	const stdOutputHandle = ^uintptr(10) // STD_OUTPUT_HANDLE = -11
 	h, _, _ := procGetStdHandle.Call(stdOutputHandle)
+	if h == 0 || h == ^uintptr(0) {
+		const attachParentProcess = ^uintptr(0) // (DWORD)-1
+		if procAttachConsole.Find() == nil {
+			r, _, _ := procAttachConsole.Call(attachParentProcess)
+			if r != 0 {
+				h, _, _ = procGetStdHandle.Call(stdOutputHandle)
+				if conOut, err := os.OpenFile("CONOUT$", os.O_WRONLY, 0); err == nil {
+					os.Stdout = conOut
+					os.Stderr = conOut
+				}
+				if conIn, err := os.OpenFile("CONIN$", os.O_RDONLY, 0); err == nil {
+					os.Stdin = conIn
+				}
+			}
+		}
+	}
+	_, _, _ = procSetConsoleOutputCP.Call(65001) // UTF-8 for QR blocks
 	if h != 0 && h != ^uintptr(0) {
 		var mode uint32
 		r, _, _ := procGetConsoleMode.Call(h, uintptr(unsafe.Pointer(&mode)))
@@ -96,6 +114,9 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 
 	hostLogf("Media Foundation H.264 encoder ready: %s | streaming %dx%d @ %d fps (%d Mbps)",
 		enc.Summary(), w, h, cfg.FPS, cfg.Bitrate/1_000_000)
+	if cfg.OnStreamInfo != nil {
+		cfg.OnStreamInfo(w, h, enc.Summary())
+	}
 	enc.ForceKeyframe()
 
 	gate := NewVideoFeedbackGate(3)
@@ -130,6 +151,7 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 	var framesSent uint64
 	var loggedFirstFrame bool
 	lastHealthLog := time.Now()
+	var lastGUIUpdate time.Time
 
 	for {
 		select {
@@ -183,6 +205,13 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 					loggedFirstFrame = true
 					hostLogf("First H.264 frame sent: %dx%d key=%v avcc=%d B paramSets=%d ts=%d",
 						pkt.Width, pkt.Height, pkt.IsKeyframe, len(pkt.AVCC), len(pkt.ParameterSets), pkt.TimestampUs)
+					if cfg.OnFramesSent != nil {
+						lastGUIUpdate = now
+						cfg.OnFramesSent(framesSent)
+					}
+				} else if cfg.OnFramesSent != nil && now.Sub(lastGUIUpdate) >= 250*time.Millisecond {
+					lastGUIUpdate = now
+					cfg.OnFramesSent(framesSent)
 				}
 			}
 

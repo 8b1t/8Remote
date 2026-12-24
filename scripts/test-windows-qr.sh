@@ -8,18 +8,54 @@ rm -rf "$build_dir"
 mkdir -p "$build_dir/go" "$build_dir/png" "$build_dir/module-cache"
 trap 'rm -rf "$build_dir"' EXIT
 
-cp windows-host/qr.go "$build_dir/go/qr.go"
+cp windows-host/qr.go windows-host/ui_canvas.go windows-host/ui_layout.go windows-host/session_controller.go "$build_dir/go/"
 cat > "$build_dir/go/main.go" <<'GO'
 package main
 
 import (
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
 )
 
-func consoleSupportsANSI() bool { return true }
+func consoleSupportsANSI() bool             { return true }
+func hostLogPath() string                   { return "8RemoteHost.log" }
+func hostLogf(string, ...any)               {}
+func presetDimensionsAndBitrate(string, int) (int, int, int, error) { return 1920, 1080, 12_000_000, nil }
+func detectLocalIPv4Candidates() ([]string, []string) { return nil, nil }
+func randomBytes(int) ([]byte, error)       { return nil, nil }
+func acceptPrivateViewer(net.Listener) (net.Conn, error) { return nil, nil }
+func serveConnection(HostConfig, net.Conn, []byte, string, *WindowsInput, func()) {}
+func newPlatformKeepAwake(bool) (*KeepAwake, error) { return &KeepAwake{}, nil }
+type HostConfig struct {
+	HostAddress, RelayAddress string
+	Port, MaxWidth, MaxHeight, FPS, Bitrate int
+	AllowInput, KeepAwake bool
+	AllowInputCheck func() bool
+	OnStreamInfo func(int, int, string)
+	OnFramesSent func(uint64)
+	OnChannelReady func(*HostChannel)
+	OnSessionReady func()
+	OnSessionClosed func(string)
+}
+type HostChannel struct{}
+func (c *HostChannel) Close(string) {}
+type WindowsInput struct{}
+func NewWindowsInput() *WindowsInput { return &WindowsInput{} }
+func (w *WindowsInput) ReleaseAll() {}
+type KeepAwake struct{}
+func (k *KeepAwake) Active() bool { return false }
+func (k *KeepAwake) Release() {}
+type ConnectionInvite struct {
+	Host, Room, Ticket string
+	Port uint16
+	Key []byte
+	Relay bool
+}
+func (c ConnectionInvite) URL() (string, error) { return "", nil }
+func base64RawURL([]byte) string { return "" }
 
 func writePBM(path string, grid [][]bool, addQuiet int) error {
 	h := len(grid)
@@ -134,10 +170,41 @@ func main() {
 		}
 		fmt.Fprintf(manifest, "%s\t%s\t%s\n", tc.name, invFlag, tc.payload)
 	}
+
+	// Verify QR straight from the full 740x476 rendered Windows GUI waiting screen.
+	directPayload := "eightremote://connect?v=1&host=192.168.1.50&port=48732&key=qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqo"
+	qr, err := encodeQRMatrix(directPayload)
+	if err != nil {
+		panic(err)
+	}
+	snap := HostStatusSnapshot{
+		Phase:        PhaseWaiting,
+		Title:        "Waiting for viewer",
+		AddressLabel: "Local IP",
+		AddressValue: "192.168.1.50",
+		Quality:      "1080p",
+		FPS:          60,
+		BitrateMbps:  12,
+		AllowInput:   true,
+		KeepAwake:    true,
+		InviteURL:    directPayload,
+		QRMatrix:     qr,
+	}
+	canvas := newUICanvas(uiLogicalW, uiLogicalH)
+	layout := computeUILayout(uiLogicalW, uiLogicalH, 96, snap)
+	_ = renderUI(canvas, layout, snap, uiInteractionState{}, 96)
+	pngBytes, err := canvas.EncodePNG()
+	if err != nil {
+		panic(err)
+	}
+	if err := os.WriteFile(filepath.Join(outDir, "ui-waiting-card.png"), pngBytes, 0o600); err != nil {
+		panic(err)
+	}
+	fmt.Fprintf(manifest, "ui-waiting-card\t1\t%s\n", directPayload)
 }
 GO
 
-(cd "$build_dir/go" && go run main.go qr.go "$build_dir/png")
+(cd "$build_dir/go" && go run main.go qr.go ui_canvas.go ui_layout.go session_controller.go "$build_dir/png")
 for pbm in "$build_dir/png"/*.pbm; do
     name="$(basename "$pbm" .pbm)"
     sips -s format png "$pbm" --out "$build_dir/png/$name.png" >/dev/null
