@@ -289,6 +289,7 @@ struct RemoteSurface: UIViewRepresentable {
     var keyboardResignRequest: UInt64? = nil
     let isKeyboardFocusCurrent: (UInt64) -> Bool
     let canApplyKeyboardFocus: () -> Bool
+    var canAutoFocusHardwareKeyboard: () -> Bool = { true }
     var onHardwareKeyboardChanged: ((Bool) -> Void)? = nil
     #if DEBUG
     var setAVCheckControlsHidden: ((Bool) -> Void)? = nil
@@ -319,6 +320,7 @@ struct RemoteSurface: UIViewRepresentable {
         view.updateControls(panning: panning, trackpadMode: trackpadMode, controlsHidden: controlsHidden, zoom: zoom)
         view.isKeyboardFocusCurrent = isKeyboardFocusCurrent
         view.canApplyKeyboardFocus = canApplyKeyboardFocus
+        view.canAutoFocusHardwareKeyboard = canAutoFocusHardwareKeyboard
         view.onHardwareKeyboardChanged = onHardwareKeyboardChanged
         view.resignKeyboardFocus(keyboardResignRequest)
         view.requestKeyboardFocus(keyboardFocusRequest)
@@ -420,6 +422,7 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate {
     private var initializedKeyboardResign = false
     var isKeyboardFocusCurrent: ((UInt64) -> Bool)?
     var canApplyKeyboardFocus: (() -> Bool)?
+    var canAutoFocusHardwareKeyboard: (() -> Bool)?
     var onHardwareKeyboardChanged: ((Bool) -> Void)?
     private var keyboardFocusAttempt: UInt64?
     private var keyboardFocusRetryDeadline: CFTimeInterval?
@@ -491,6 +494,10 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate {
                                                name: UIScene.willDeactivateNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(keyboardAppWillDeactivate),
                                                name: UIApplication.willResignActiveNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(keyboardSceneDidActivate(_:)),
+                                               name: UIScene.didActivateNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(keyboardWindowDidBecomeKey(_:)),
+                                               name: UIWindow.didBecomeKeyNotification, object: nil)
 
         // Finger touches keep tap-on-release and a drag threshold. Trackpad and
         // mouse buttons use the press recognizers below instead.
@@ -563,7 +570,7 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate {
     }
 
     func updateControls(panning: Bool, trackpadMode: Bool, controlsHidden: Bool, zoom: Double) {
-        if self.panning != panning || self.controlsHidden != controlsHidden || self.trackpadMode != trackpadMode {
+        if self.panning != panning && panning {
             clearPendingKeyboardFocus()
         }
         if self.panning != panning || self.trackpadMode != trackpadMode || self.controlsHidden != controlsHidden || (!panning && self.zoom != zoom) {
@@ -588,15 +595,18 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate {
     func requestKeyboardFocus(_ request: UInt64?) {
         let previousRequest = lastKeyboardFocusRequest
         lastKeyboardFocusRequest = request
-        guard initializedKeyboardFocus else {
-            initializedKeyboardFocus = true
-            return
-        }
+        initializedKeyboardFocus = true
         guard let request else {
             clearPendingKeyboardFocus()
             return
         }
-        guard previousRequest != request, !panning else { return }
+        guard !panning else { return }
+        if previousRequest == request {
+            if !isFirstResponder, pendingKeyboardFocusRequest == request {
+                applyPendingKeyboardFocus()
+            }
+            return
+        }
         clearPendingKeyboardFocus()
         pendingKeyboardFocusRequest = request
         applyPendingKeyboardFocus()
@@ -627,7 +637,7 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate {
             return
         }
         guard !panning, window != nil, session?.connected == true, canBecomeFirstResponder else { return }
-        if keyboardFocusRetryDeadline == nil { keyboardFocusRetryDeadline = CACurrentMediaTime() + 0.5 }
+        if keyboardFocusRetryDeadline == nil { keyboardFocusRetryDeadline = CACurrentMediaTime() + 1.0 }
         keyboardFocusAttempt = request
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self, self.keyboardFocusAttempt == request,
@@ -665,7 +675,11 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate {
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
-        if window == nil { clearPendingKeyboardFocus() }
+        if window == nil {
+            clearPendingKeyboardFocus()
+        } else {
+            applyPendingKeyboardFocus()
+        }
         updateRefreshRate(window?.windowScene?.screen.maximumFramesPerSecond, session: session)
         if VideoRenderer.usesAVRenderer {
             updateAVSurface()
@@ -1398,6 +1412,15 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate {
         !VideoRenderer.usesAVRenderer || session?.renderer?.isAVInputReady == true
     }
 
+    override var canBecomeFocused: Bool {
+        !panning && session?.connected == true && canBecomeFirstResponder
+    }
+
+    override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
+        if isFirstResponder { return false }
+        return super.canPerformAction(action, withSender: sender)
+    }
+
     private static let pointerTouchTypes = [UITouch.TouchType.direct, .indirectPointer].map {
         NSNumber(value: $0.rawValue)
     }
@@ -1477,8 +1500,18 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate {
                 // but cannot turn into repeated destructive shortcuts.
                 stopBackspaceRepeat(release: false)
             }
-            heldKeys[key.keyCode] = code
-            session?.key(code, down: true, modifiers: modifiers(key.modifierFlags))
+            if isModifier(press) {
+                if heldKeys[key.keyCode] != nil { continue }
+                var flags = key.modifierFlags
+                if let own = Self.modifierFlag(forHIDUsage: key.keyCode.rawValue) { flags.insert(own) }
+                if session?.key(code, down: true, modifiers: modifiers(flags)) == true {
+                    heldKeys[key.keyCode] = code
+                }
+                continue
+            }
+            if session?.key(code, down: true, modifiers: modifiers(key.modifierFlags)) == true {
+                heldKeys[key.keyCode] = code
+            }
         }
         let remaining = presses.subtracting(supported)
         if !remaining.isEmpty { super.pressesBegan(remaining, with: event) }
@@ -1549,6 +1582,32 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate {
 
     @objc private func keyboardAppWillDeactivate() { releaseInput() }
 
+    @objc private func keyboardSceneDidActivate(_ notification: Notification) {
+        guard let scene = notification.object as? UIScene, scene === window?.windowScene else { return }
+        DispatchQueue.main.async { [weak self] in self?.reclaimHardwareKeyboardIfEligible() }
+    }
+
+    @objc private func keyboardWindowDidBecomeKey(_ notification: Notification) {
+        guard let target = notification.object as? UIWindow, target === window else { return }
+        DispatchQueue.main.async { [weak self] in self?.reclaimHardwareKeyboardIfEligible() }
+    }
+
+    private func reclaimHardwareKeyboardIfEligible() {
+        #if DEBUG
+        guard avFocusCheck == nil else { return }
+        #endif
+        guard !isFirstResponder, !panning,
+              let window, window.isKeyWindow,
+              window.windowScene?.activationState == .foregroundActive,
+              window.rootViewController?.presentedViewController == nil,
+              session?.connected == true,
+              canBecomeFirstResponder,
+              !hasLocalTextResponder(),
+              canApplyKeyboardFocus?() == true,
+              canAutoFocusHardwareKeyboard?() == true else { return }
+        _ = becomeFirstResponder()
+    }
+
     private func stopBackspaceRepeat(release: Bool) {
         backspaceRepeatTimer?.invalidate()
         backspaceRepeatTimer = nil
@@ -1599,10 +1658,36 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate {
             remaining.remove(press)
             if key.keyCode.rawValue == 0x2a { stopBackspaceRepeat(release: true) }
             if let code = heldKeys.removeValue(forKey: key.keyCode) {
-                session?.key(code, down: false, modifiers: modifiers(key.modifierFlags))
+                var flags = key.modifierFlags
+                if let own = Self.modifierFlag(forHIDUsage: key.keyCode.rawValue),
+                   own != .alphaShift, !hasHeldModifier(matching: own) {
+                    flags.remove(own)
+                }
+                session?.key(code, down: false, modifiers: modifiers(flags))
             }
         }
         return remaining
+    }
+
+    private static func modifierFlag(forHIDUsage usage: Int) -> UIKeyModifierFlags? {
+        switch usage {
+        case 0xe0, 0xe4: return .control
+        case 0xe1, 0xe5: return .shift
+        case 0xe2, 0xe6: return .alternate
+        case 0xe3, 0xe7: return .command
+        case 0x39: return .alphaShift
+        default: return nil
+        }
+    }
+
+    private func hasHeldModifier(matching flag: UIKeyModifierFlags) -> Bool {
+        switch flag {
+        case .control: return heldKeys[.keyboardLeftControl] != nil || heldKeys[.keyboardRightControl] != nil
+        case .shift: return heldKeys[.keyboardLeftShift] != nil || heldKeys[.keyboardRightShift] != nil
+        case .alternate: return heldKeys[.keyboardLeftAlt] != nil || heldKeys[.keyboardRightAlt] != nil
+        case .command: return heldKeys[.keyboardLeftGUI] != nil || heldKeys[.keyboardRightGUI] != nil
+        default: return false
+        }
     }
 
     private func isModifier(_ press: UIPress) -> Bool {
@@ -1619,6 +1704,7 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate {
         guard recognizer.state == .began || recognizer.state == .changed,
               drag == nil, pointerPress == nil,
               let point = normalized(recognizer.location(in: self), session: session) else { return }
+        reclaimHardwareKeyboardIfEligible()
         trackpadCursor = point
         session?.pointer("move", at: point, modifiers: modifiers(recognizer.modifierFlags))
     }
@@ -1801,6 +1887,7 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate {
         let delta = recognizer.translation(in: self)
         switch recognizer.state {
         case .began:
+            reclaimHardwareKeyboardIfEligible()
             if trackpadMode && !recognizer.allowedTouchTypes.isEmpty {
                 scrollAnchors[identifier] = trackpadCursor
             } else {

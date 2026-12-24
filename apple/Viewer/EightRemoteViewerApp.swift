@@ -399,6 +399,7 @@ struct ViewerWindow: View {
     @State private var keyboardFocusRequest: UInt64?
     @State private var keyboardResignRequest: UInt64?
     @State private var hardwareKeyboardActive = false
+    @State private var hardwareKeyboardUserDisabled = false
     #endif
 
     private struct NameEdit {
@@ -539,6 +540,9 @@ struct ViewerWindow: View {
                 session.setSceneActive(ViewerScenePolicy.keepsConnection(phase, iOS: false))
                 #endif
                 if phase == .active { loadSavedHosts() }
+                #if os(iOS)
+                if phase == .active { autoRequestHardwareKeyboard() }
+                #endif
             }
             .onDisappear {
                 #if DEBUG
@@ -568,16 +572,32 @@ struct ViewerWindow: View {
                 if panning {
                     textFocused = false
                     stickyModifiers = 0
+                } else {
+                    #if os(iOS)
+                    autoRequestHardwareKeyboard()
+                    #endif
                 }
             }
+            #if os(iOS)
+            .onChange(of: controlsHidden) { _, _ in autoRequestHardwareKeyboard() }
+            .onChange(of: showingNameEdit) { _, showing in
+                if !showing { autoRequestHardwareKeyboard() }
+            }
+            #endif
             .onChange(of: session.connected) { _, connected in
                 #if DEBUG
                 updateDiagnosticWake()
                 #endif
-                if !connected {
+                if connected {
+                    #if os(iOS)
+                    hardwareKeyboardUserDisabled = false
+                    autoRequestHardwareKeyboard()
+                    #endif
+                } else {
                     #if os(iOS)
                     keyboardFocusRequest = nil
                     hardwareKeyboardActive = false
+                    hardwareKeyboardUserDisabled = false
                     keyboardResignRequest = nil
                     #endif
                     panning = false
@@ -603,9 +623,7 @@ struct ViewerWindow: View {
                     textFocused = false
                     stickyModifiers = 0
                     #if os(iOS)
-                    if session.connected && !panning && !controlsHidden {
-                        requestHardwareKeyboard()
-                    }
+                    autoRequestHardwareKeyboard()
                     #endif
                 }
             }
@@ -680,6 +698,7 @@ struct ViewerWindow: View {
             keyboardFocusRequest: keyboardFocusRequest,
             keyboardResignRequest: keyboardResignRequest,
             hardwareKeyboardActive: $hardwareKeyboardActive,
+            hardwareKeyboardUserDisabled: $hardwareKeyboardUserDisabled,
             inviteFocused: inviteFocused,
             onRequestHardwareKeyboard: requestHardwareKeyboard,
             onResignHardwareKeyboard: resignHardwareKeyboard
@@ -919,13 +938,21 @@ struct ViewerWindow: View {
     #endif
 
     #if os(iOS)
+    private func autoRequestHardwareKeyboard() {
+        guard session.connected, !hardwareKeyboardUserDisabled, !panning,
+              !showingNameEdit, !showingInviteSheet, !textFocused, !inviteFocused else { return }
+        requestHardwareKeyboard()
+    }
+
     private func requestHardwareKeyboard() {
+        hardwareKeyboardUserDisabled = false
         textFocused = false
         keyboardFocusSequence &+= 1
         keyboardFocusRequest = keyboardFocusSequence
     }
 
     private func resignHardwareKeyboard() {
+        hardwareKeyboardUserDisabled = true
         keyboardFocusRequest = nil
         keyboardFocusSequence &+= 1
         keyboardResignRequest = keyboardFocusSequence
@@ -1626,6 +1653,7 @@ private struct ViewerSessionPlatform {
     let keyboardFocusRequest: UInt64?
     let keyboardResignRequest: UInt64?
     @Binding var hardwareKeyboardActive: Bool
+    @Binding var hardwareKeyboardUserDisabled: Bool
     let inviteFocused: Bool
     let onRequestHardwareKeyboard: () -> Void
     let onResignHardwareKeyboard: () -> Void
@@ -2456,10 +2484,17 @@ private struct ViewerSessionView: View {
                     keyboardResignRequest: platform.keyboardResignRequest,
                     isKeyboardFocusCurrent: { request in
                         platform.keyboardFocusRequest == request && !showingNameEdit && !panning
-                            && !controlsHidden && session.connected
+                            && session.connected
                     },
                     canApplyKeyboardFocus: { !textFocused.wrappedValue && !platform.inviteFocused },
-                    onHardwareKeyboardChanged: { active in platform.hardwareKeyboardActive = active }
+                    canAutoFocusHardwareKeyboard: {
+                        !platform.hardwareKeyboardUserDisabled && !showingNameEdit
+                            && !textFocused.wrappedValue && !platform.inviteFocused
+                    },
+                    onHardwareKeyboardChanged: { active in
+                        platform.hardwareKeyboardActive = active
+                        if active { platform.hardwareKeyboardUserDisabled = false }
+                    }
                 )
                 #if DEBUG
                 .onAVCheckControlsHidden { hidden in controlsHidden = hidden }
