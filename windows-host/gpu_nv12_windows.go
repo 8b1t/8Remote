@@ -24,7 +24,7 @@ const (
 	d3d11BindRenderTarget         = 0x20
 	d3d11VPViewDimTexture2D       = 1
 	d3d11VPUsagePlaybackNormal    = 0
-	gpuNV12RingSize               = 4
+	gpuNV12RingSize               = 6
 
 	// D3D11_VIDEO_PROCESSOR_COLOR_SPACE bitfield:
 	// BT.709 matrix (1 << 2) | Nominal_Range 16..235 (2 << 4) = 0x24.

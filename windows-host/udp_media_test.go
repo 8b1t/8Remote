@@ -3,8 +3,10 @@ package main
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/json"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -345,5 +347,127 @@ func TestWriteFramedSingleWrite(t *testing.T) {
 	}
 	if !bytes.Equal(got[4:], payload) {
 		t.Fatalf("payload mismatch: got %q want %q", got[4:], payload)
+	}
+}
+
+func TestUDPMediaRequestCooldown(t *testing.T) {
+	var last time.Time
+	base := time.Date(2026, 12, 25, 13, 0, 0, 0, time.UTC)
+
+	if !allowUDPMediaRequest(&last, base) {
+		t.Fatal("initial request must be allowed")
+	}
+	if allowUDPMediaRequest(&last, base.Add(time.Second)) {
+		t.Fatal("duplicate request at +1s must be suppressed")
+	}
+	if allowUDPMediaRequest(&last, base.Add(udpMediaReqCooldown-time.Millisecond)) {
+		t.Fatal("duplicate request just before cooldown must be suppressed")
+	}
+	if !allowUDPMediaRequest(&last, base.Add(udpMediaReqCooldown)) {
+		t.Fatal("re-request at cooldown boundary must be allowed")
+	}
+	if allowUDPMediaRequest(&last, base.Add(udpMediaReqCooldown+500*time.Millisecond)) {
+		t.Fatal("duplicate request within second cooldown window must be suppressed")
+	}
+	if !allowUDPMediaRequest(&last, base.Add(2*udpMediaReqCooldown)) {
+		t.Fatal("re-request after second cooldown window must be allowed")
+	}
+}
+
+func TestHostChannelUDPMediaRequestCooldown(t *testing.T) {
+	hostConn, viewerConn := net.Pipe()
+	defer viewerConn.Close()
+
+	secret := bytes.Repeat([]byte{0x66}, 32)
+	var reqCount atomic.Int32
+	done := make(chan struct{})
+	ch := NewHostChannel(hostConn, secret, SessionCallbacks{
+		OnUDPMediaReq: func() {
+			reqCount.Add(1)
+		},
+		OnDisconnect: func(string) {
+			close(done)
+		},
+	})
+	go ch.Run("")
+
+	_ = viewerConn.SetDeadline(time.Now().Add(5 * time.Second))
+	viewerNonce := bytes.Repeat([]byte{0x77}, 32)
+	hello, err := MakeViewerHello(secret, viewerNonce)
+	if err != nil {
+		t.Fatal(err)
+	}
+	helloJSON, err := json.Marshal(hello)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeFramed(viewerConn, helloJSON); err != nil {
+		t.Fatal(err)
+	}
+	respJSON, err := readFramed(viewerConn, MaxHandshakeBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var resp HandshakeMessage
+	if err := json.Unmarshal(respJSON, &resp); err != nil || !VerifyHostResponse(resp, secret, viewerNonce) {
+		t.Fatalf("host response verify failed: %v", err)
+	}
+	v2hKey, err := DeriveDirectionKey(secret, viewerNonce, resp.Nonce, viewerDirectionInfo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h2vKey, err := DeriveDirectionKey(secret, viewerNonce, resp.Nonce, hostDirectionInfo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	send, err := NewCipherDirection(v2hKey, viewerDirectionInfo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recv, err := NewCipherDirection(h2vKey, hostDirectionInfo)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sendMsg := func(msgType byte, body []byte) {
+		t.Helper()
+		payload, err := FrameMessage(msgType, body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		box, err := send.Seal(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := writeFramed(viewerConn, box); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	sendMsg(MsgTypeReady, nil)
+	udpReq := []byte{'8', 'R', 'U', 'D', 1, 1}
+	sendMsg(MsgTypePing, udpReq)
+	sendMsg(MsgTypePing, udpReq)
+
+	// Wait for both echoed pongs so we know HostChannel processed both pings.
+	for i := 0; i < 2; i++ {
+		box, err := readFramed(viewerConn, MaxFrameBytes)
+		if err != nil {
+			t.Fatalf("read pong %d: %v", i+1, err)
+		}
+		plain, err := recv.Open(box)
+		if err != nil {
+			t.Fatalf("open pong %d: %v", i+1, err)
+		}
+		if len(plain) != 1+len(udpReq) || plain[0] != MsgTypePong || !bytes.Equal(plain[1:], udpReq) {
+			t.Fatalf("unexpected pong %d: %x", i+1, plain)
+		}
+	}
+
+	sendMsg(MsgTypeDisconnect, nil)
+	<-done
+
+	if got := reqCount.Load(); got != 1 {
+		t.Fatalf("expected OnUDPMediaReq to fire once within cooldown, got %d", got)
 	}
 }

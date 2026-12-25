@@ -24,10 +24,123 @@ var (
 	procSetConsoleOutputCP      = modKernel32.NewProc("SetConsoleOutputCP")
 	procSetThreadExecutionState = modKernel32.NewProc("SetThreadExecutionState")
 	procAttachConsole           = modKernel32.NewProc("AttachConsole")
+	procGetCurrentProcess       = modKernel32.NewProc("GetCurrentProcess")
+	procGetCurrentThread        = modKernel32.NewProc("GetCurrentThread")
+	procSetPriorityClass        = modKernel32.NewProc("SetPriorityClass")
+	procSetThreadPriority       = modKernel32.NewProc("SetThreadPriority")
+	procSetProcessInformation   = modKernel32.NewProc("SetProcessInformation")
 	procTimeBeginPeriod         = modWinmm.NewProc("timeBeginPeriod")
 	procTimeEndPeriod           = modWinmm.NewProc("timeEndPeriod")
 	consoleANSI                 bool
 )
+
+const (
+	normalPriorityClass                         = 0x00000020
+	aboveNormalPriorityClass                    = 0x00008000
+	threadPriorityNormal                        = 0
+	threadPriorityHighest                       = 2
+	processPowerThrottlingClass                 = 4
+	processPowerThrottlingCurrentVersion        = 1
+	processPowerThrottlingExecutionSpeed        = 0x1
+	processPowerThrottlingIgnoreTimerResolution = 0x4
+)
+
+type processPowerThrottlingState struct {
+	Version     uint32
+	ControlMask uint32
+	StateMask   uint32
+}
+
+var _ [12]byte = [unsafe.Sizeof(processPowerThrottlingState{})]byte{}
+
+func enterStreamingPriority() func() {
+	var hProc, hThread uintptr
+	var processAboveNormal, threadHighest, powerDisabled, timerDisabled bool
+
+	if procGetCurrentProcess.Find() == nil {
+		hProc, _, _ = procGetCurrentProcess.Call()
+	}
+	if procGetCurrentThread.Find() == nil {
+		hThread, _, _ = procGetCurrentThread.Call()
+	}
+	if hProc != 0 && procSetPriorityClass.Find() == nil {
+		r, _, _ := procSetPriorityClass.Call(hProc, aboveNormalPriorityClass)
+		processAboveNormal = r != 0
+	}
+	if hThread != 0 && procSetThreadPriority.Find() == nil {
+		r, _, _ := procSetThreadPriority.Call(hThread, threadPriorityHighest)
+		threadHighest = r != 0
+	}
+	if hProc != 0 && procSetProcessInformation.Find() == nil {
+		state := processPowerThrottlingState{
+			Version:     processPowerThrottlingCurrentVersion,
+			ControlMask: processPowerThrottlingExecutionSpeed | processPowerThrottlingIgnoreTimerResolution,
+			StateMask:   0,
+		}
+		r, _, _ := procSetProcessInformation.Call(
+			hProc,
+			processPowerThrottlingClass,
+			uintptr(unsafe.Pointer(&state)),
+			unsafe.Sizeof(state),
+		)
+		runtime.KeepAlive(state)
+		if r != 0 {
+			powerDisabled = true
+			timerDisabled = true
+		} else {
+			fallback := processPowerThrottlingState{
+				Version:     processPowerThrottlingCurrentVersion,
+				ControlMask: processPowerThrottlingExecutionSpeed,
+				StateMask:   0,
+			}
+			r2, _, _ := procSetProcessInformation.Call(
+				hProc,
+				processPowerThrottlingClass,
+				uintptr(unsafe.Pointer(&fallback)),
+				unsafe.Sizeof(fallback),
+			)
+			runtime.KeepAlive(fallback)
+			if r2 != 0 {
+				powerDisabled = true
+			}
+		}
+	}
+
+	hostLogf("Windows streaming priority active: processAboveNormal=%v threadHighest=%v powerThrottlingDisabled=%v timerThrottlingDisabled=%v",
+		processAboveNormal, threadHighest, powerDisabled, timerDisabled)
+
+	return func() {
+		if hThread != 0 && threadHighest && procSetThreadPriority.Find() == nil {
+			_, _, _ = procSetThreadPriority.Call(hThread, threadPriorityNormal)
+		}
+		if hProc != 0 && processAboveNormal && procSetPriorityClass.Find() == nil {
+			_, _, _ = procSetPriorityClass.Call(hProc, normalPriorityClass)
+		}
+		if hProc != 0 && (powerDisabled || timerDisabled) && procSetProcessInformation.Find() == nil {
+			reset := processPowerThrottlingState{
+				Version:     processPowerThrottlingCurrentVersion,
+				ControlMask: 0,
+				StateMask:   0,
+			}
+			_, _, _ = procSetProcessInformation.Call(
+				hProc,
+				processPowerThrottlingClass,
+				uintptr(unsafe.Pointer(&reset)),
+				unsafe.Sizeof(reset),
+			)
+			runtime.KeepAlive(reset)
+		}
+	}
+}
+
+func stopAndDrainTimer(t *time.Timer) {
+	if !t.Stop() {
+		select {
+		case <-t.C:
+		default:
+		}
+	}
+}
 
 func consoleSupportsANSI() bool { return consoleANSI }
 
@@ -100,6 +213,9 @@ func streamMinInterval(fps int) time.Duration {
 func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
+
+	restorePriority := enterStreamingPriority()
+	defer restorePriority()
 
 	if procTimeBeginPeriod.Find() == nil {
 		_, _, _ = procTimeBeginPeriod.Call(1)
@@ -604,7 +720,7 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 							lastGUIUpdate = now
 							cfg.OnFramesSent(framesSent)
 						}
-					} else if cfg.OnFramesSent != nil && now.Sub(lastGUIUpdate) >= 250*time.Millisecond {
+					} else if cfg.OnFramesSent != nil && now.Sub(lastGUIUpdate) >= time.Second {
 						lastGUIUpdate = now
 						cfg.OnFramesSent(framesSent)
 					}
@@ -632,34 +748,46 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 	abrSupported := cfg.AdaptiveBitrate
 	lastHealthLog := time.Now()
 
+	loopTimer := time.NewTimer(time.Hour)
+	stopAndDrainTimer(loopTimer)
+	defer loopTimer.Stop()
+
 	waitBriefly := func(d time.Duration) bool {
-		timer := time.NewTimer(d)
-		defer timer.Stop()
+		if d <= 0 {
+			return true
+		}
+		stopAndDrainTimer(loopTimer)
+		loopTimer.Reset(d)
 		select {
 		case <-stopCh:
+			stopAndDrainTimer(loopTimer)
 			return false
 		case err := <-sendErrCh:
+			stopAndDrainTimer(loopTimer)
 			hostLogf("%v", err)
 			ch.Close(err.Error())
 			return false
-		case <-timer.C:
+		case <-loopTimer.C:
 			return true
 		}
 	}
 
 	waitForCredit := func() bool {
-		timer := time.NewTimer(16 * time.Millisecond)
-		defer timer.Stop()
+		stopAndDrainTimer(loopTimer)
+		loopTimer.Reset(16 * time.Millisecond)
 		select {
 		case <-stopCh:
+			stopAndDrainTimer(loopTimer)
 			return false
 		case err := <-sendErrCh:
+			stopAndDrainTimer(loopTimer)
 			hostLogf("%v", err)
 			ch.Close(err.Error())
 			return false
 		case <-gate.WakeCh():
+			stopAndDrainTimer(loopTimer)
 			return true
-		case <-timer.C:
+		case <-loopTimer.C:
 			return true
 		}
 	}

@@ -98,6 +98,8 @@ final class ViewerSession: ObservableObject {
     private var channel: SecureChannel?
     private var udpReceiver: UDPMediaReceiver?
     private var lastUDPRTTAt: TimeInterval = 0
+    private var udpRecoveryTimer: DispatchSourceTimer?
+    private var udpRecoveryAttempt = 0
     private var audioPlayer: ViewerAudioPlayer?
     private nonisolated let audioBox = AudioPlayerBox()
     private var gamepadBridge: ViewerGamepadBridge?
@@ -556,6 +558,7 @@ final class ViewerSession: ObservableObject {
         #endif
         let generation = UUID()
         self.generation = generation
+        cancelUDPRecovery(resetAttempts: true)
         #if DEBUG && os(iOS)
         let backspaceProbe = BackspaceMeasurement.make(sessionID: generation)
         backspaceMeasurement = backspaceProbe
@@ -745,15 +748,19 @@ final class ViewerSession: ObservableObject {
         var hybridUDP = HybridUDPDecodeState()
         self.onUDPToggle = { enabled in
             decoderQueue.async {
+                if let old = hybridUDP.activeGopID {
+                    hybridUDP.retiredGopID = max(hybridUDP.retiredGopID, old)
+                    hybridUDP.activeGopID = nil
+                }
                 if enabled {
                     hybridUDP.downgradedToTCP = false
                     hybridUDP.consecutiveUDPFailures = 0
+                    hybridUDP.decodedUDPFrames = 0
                     hybridUDP.pendingOrderedPackets.removeAll()
                     hybridUDP.reassembler.reset()
                 } else {
                     hybridUDP.downgradedToTCP = true
                     hybridUDP.awaitingKeyframe = true
-                    hybridUDP.needsDecoderReset = true
                     hybridUDP.pendingOrderedPackets.removeAll()
                     hybridUDP.reassembler.reset()
                 }
@@ -761,20 +768,26 @@ final class ViewerSession: ObservableObject {
         }
         let downgradeUDPToTCP: () -> Void = { [weak self, weak channel] in
             guard !hybridUDP.downgradedToTCP else { return }
+            if let old = hybridUDP.activeGopID {
+                hybridUDP.retiredGopID = max(hybridUDP.retiredGopID, old)
+                hybridUDP.activeGopID = nil
+            }
             hybridUDP.downgradedToTCP = true
             hybridUDP.awaitingKeyframe = true
-            hybridUDP.needsDecoderReset = true
             hybridUDP.pendingOrderedPackets.removeAll()
             hybridUDP.reassembler.reset()
             if let dis = try? UDPMediaControl.disable.encode() {
                 channel?.send(.status(dis))
             }
-            DispatchQueue.main.async { [weak self] in
+            DispatchQueue.main.async { [weak self, weak channel] in
                 guard let self, self.generation == generation, !self.terminating else { return }
                 self.udpReceiver?.stop()
                 self.udpReceiver = nil
                 self.udpVideoActive = false
                 self.lastUDPRTTAt = 0
+                if !invite.relay, let channel {
+                    self.scheduleUDPRecovery(generation: generation, channel: channel)
+                }
             }
         }
         let requestUDPKeyframe: () -> Void = { [weak channel] in
@@ -782,7 +795,7 @@ final class ViewerSession: ObservableObject {
             guard nowNs - hybridUDP.lastKeyframeReqNs >= 250_000_000 else { return }
             hybridUDP.lastKeyframeReqNs = nowNs
             hybridUDP.consecutiveUDPFailures += 1
-            if hybridUDP.consecutiveUDPFailures >= 4 {
+            if hybridUDP.consecutiveUDPFailures >= 8 {
                 downgradeUDPToTCP()
                 return
             }
@@ -800,7 +813,6 @@ final class ViewerSession: ObservableObject {
             } catch {
                 hybridUDP.pendingOrderedPackets.removeAll()
                 hybridUDP.awaitingKeyframe = true
-                hybridUDP.needsDecoderReset = true
                 requestUDPKeyframe()
                 return
             }
@@ -814,7 +826,6 @@ final class ViewerSession: ObservableObject {
                 let delta = hybridUDP.reassembler.expiredFrameCount - prevExpired
                 hybridUDP.pendingOrderedPackets.removeAll()
                 hybridUDP.awaitingKeyframe = true
-                hybridUDP.needsDecoderReset = true
                 requestUDPKeyframe()
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.generation == generation, !self.terminating else { return }
@@ -833,7 +844,6 @@ final class ViewerSession: ObservableObject {
                 guard pIndex == 1 else {
                     hybridUDP.pendingOrderedPackets.removeAll()
                     hybridUDP.awaitingKeyframe = true
-                    hybridUDP.needsDecoderReset = true
                     requestUDPKeyframe()
                     return
                 }
@@ -850,7 +860,6 @@ final class ViewerSession: ObservableObject {
                 }
                 hybridUDP.pendingOrderedPackets.removeAll()
                 hybridUDP.awaitingKeyframe = true
-                hybridUDP.needsDecoderReset = true
                 requestUDPKeyframe()
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.generation == generation, !self.terminating else { return }
@@ -869,6 +878,12 @@ final class ViewerSession: ObservableObject {
                     _ = renderer.recordDecodeDuration(startedAt: started, completedAt: completed, generation: generation)
                     hybridUDP.consecutiveUDPFailures = 0
                     hybridUDP.decodedUDPFrames += 1
+                    if hybridUDP.decodedUDPFrames == 60 {
+                        DispatchQueue.main.async { [weak self] in
+                            guard let self, self.generation == generation, !self.terminating else { return }
+                            self.cancelUDPRecovery(resetAttempts: true)
+                        }
+                    }
                     if acknowledgesVideo.value {
                         sendFeedback(.decoded(timestampUs: current.packet.timestampUs))
                     }
@@ -1002,11 +1017,13 @@ final class ViewerSession: ObservableObject {
                         guard let self, self.generation == generation, !self.terminating, let channel else { return }
                         self.hostSupportsUDP = true
                         guard self.udpVideoRequested else {
+                            self.cancelUDPRecovery(resetAttempts: true)
                             if let dis = try? UDPMediaControl.disable.encode() {
                                 channel.send(.status(dis))
                             }
                             return
                         }
+                        self.cancelUDPRecovery(resetAttempts: false)
                         self.udpReceiver?.stop()
                         guard let receiver = try? UDPMediaReceiver(
                             host: destination, port: udpPort, secret: invite.key, sessionID: sessionID,
@@ -1033,18 +1050,24 @@ final class ViewerSession: ObservableObject {
                     }
                 case .disable:
                     decoderQueue.async {
+                        if let old = hybridUDP.activeGopID {
+                            hybridUDP.retiredGopID = max(hybridUDP.retiredGopID, old)
+                            hybridUDP.activeGopID = nil
+                        }
                         hybridUDP.downgradedToTCP = true
                         hybridUDP.awaitingKeyframe = true
-                        hybridUDP.needsDecoderReset = true
                         hybridUDP.pendingOrderedPackets.removeAll()
                         hybridUDP.reassembler.reset()
                     }
-                    DispatchQueue.main.async { [weak self] in
+                    DispatchQueue.main.async { [weak self, weak channel] in
                         guard let self, self.generation == generation, !self.terminating else { return }
                         self.udpReceiver?.stop()
                         self.udpReceiver = nil
                         self.udpVideoActive = false
                         self.lastUDPRTTAt = 0
+                        if !invite.relay, let channel {
+                            self.scheduleUDPRecovery(generation: generation, channel: channel)
+                        }
                     }
                 case .request, .keyframeRequest:
                     break
@@ -1539,10 +1562,43 @@ final class ViewerSession: ObservableObject {
         }
     }
 
+    private func cancelUDPRecovery(resetAttempts: Bool) {
+        udpRecoveryTimer?.cancel()
+        udpRecoveryTimer = nil
+        if resetAttempts {
+            udpRecoveryAttempt = 0
+        }
+    }
+
+    private func scheduleUDPRecovery(generation: UUID, channel: SecureChannel) {
+        guard self.generation == generation, connected, !terminating,
+              udpVideoRequested, !udpVideoActive, hostSupportsUDP,
+              udpRecoveryTimer == nil else { return }
+        let delays = [15, 30, 60, 120]
+        guard udpRecoveryAttempt < delays.count else { return }
+        let delay = delays[udpRecoveryAttempt]
+        udpRecoveryAttempt += 1
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now() + .seconds(delay))
+        timer.setEventHandler { [weak self, weak channel] in
+            guard let self else { return }
+            self.udpRecoveryTimer = nil
+            guard let channel, self.generation == generation, self.connected, !self.terminating,
+                  self.udpVideoRequested, !self.udpVideoActive, self.hostSupportsUDP else { return }
+            self.onUDPToggle?(true)
+            if let req = try? UDPMediaControl.request.encode() {
+                channel.send(.ping(req))
+            }
+        }
+        udpRecoveryTimer = timer
+        timer.resume()
+    }
+
     func toggleUDPVideo() {
         let next = !udpVideoRequested
         udpVideoRequested = next
         UserDefaults.standard.set(next, forKey: "viewerUDPVideo")
+        cancelUDPRecovery(resetAttempts: true)
         guard let channel, connected, hostSupportsUDP else { return }
         onUDPToggle?(next)
         if next {
@@ -1568,6 +1624,7 @@ final class ViewerSession: ObservableObject {
 
     func disconnect() {
         pendingHEVCFallbackRetry = nil
+        cancelUDPRecovery(resetAttempts: true)
         let wasWaiting = reconnectPending
         cancelSavedIntent()
         if wasWaiting { state = "Disconnected" }
@@ -1579,6 +1636,7 @@ final class ViewerSession: ObservableObject {
     }
 
     private func closeCurrentTransport() {
+        cancelUDPRecovery(resetAttempts: true)
         #if DEBUG
         liveMedia?.stop(); liveMedia = nil
         #endif
@@ -2220,6 +2278,7 @@ final class ViewerSession: ObservableObject {
 
     private func failSession(_ detail: String) {
         pendingHEVCFallbackRetry = nil
+        cancelUDPRecovery(resetAttempts: true)
         cancelSavedIntent()
         #if DEBUG && os(iOS)
         scrollBenchmarkTask?.cancel()
@@ -2259,6 +2318,7 @@ final class ViewerSession: ObservableObject {
     }
 
     private func finish() {
+        cancelUDPRecovery(resetAttempts: true)
         #if DEBUG
         liveMedia?.stop(); liveMedia = nil
         #endif

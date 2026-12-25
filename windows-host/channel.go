@@ -32,6 +32,16 @@ type SessionCallbacks struct {
 	OnDisconnect        func(reason string)
 }
 
+const udpMediaReqCooldown = 3 * time.Second
+
+func allowUDPMediaRequest(last *time.Time, now time.Time) bool {
+	if last.IsZero() || now.Sub(*last) >= udpMediaReqCooldown {
+		*last = now
+		return true
+	}
+	return false
+}
+
 type HostChannel struct {
 	conn   net.Conn
 	secret []byte
@@ -235,7 +245,7 @@ func (c *HostChannel) Run(relayPrelude string) {
 	admittedRelativeMouseReq := false
 	admittedHEVCReq := false
 	admittedLocalCursorReq := false
-	admittedUDPMediaReq := false
+	var lastUDPMediaReq time.Time
 	admittedAudioReq := false
 	admittedGamepadReq := false
 	for {
@@ -290,9 +300,10 @@ func (c *HostChannel) Run(relayPrelude string) {
 			} else if !admittedLocalCursorReq && IsLocalCursorRequest(body) && c.cb.OnLocalCursorReq != nil {
 				admittedLocalCursorReq = true
 				c.cb.OnLocalCursorReq()
-			} else if !admittedUDPMediaReq && IsUDPMediaRequest(body) && c.cb.OnUDPMediaReq != nil {
-				admittedUDPMediaReq = true
-				c.cb.OnUDPMediaReq()
+			} else if IsUDPMediaRequest(body) && c.cb.OnUDPMediaReq != nil {
+				if allowUDPMediaRequest(&lastUDPMediaReq, time.Now()) {
+					c.cb.OnUDPMediaReq()
+				}
 			} else if !admittedAudioReq && IsAudioRequest(body) && c.cb.OnAudioReq != nil {
 				admittedAudioReq = true
 				c.cb.OnAudioReq()

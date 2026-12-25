@@ -684,37 +684,40 @@ final class VideoRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
     }
 
     func reset(to generation: UUID, onRenderFailure: (@MainActor () -> Void)? = nil) {
-        lock.lock()
-        defer { lock.unlock() }
-        self.generation = generation
-        self.onRenderFailure = onRenderFailure
-        #if DEBUG && os(iOS)
-        onScrollPresentation = nil
-        metalDeadlineWake = nil
-        #endif
-        latestFrame = nil
-        viewport = VideoViewport()
-        presentedViewport = nil
-        pendingSubmission = nil
-        #if os(iOS)
-        stopArrivalRetry()
-        avGeometry = nil
-        avReadyViewport = nil
-        avBootstrap = nil
-        #if DEBUG
-        rendererCheckFailureView = nil
-        rendererCheckHold = nil
-        rendererCheckFailures = 0
-        rendererCheckRetries = 0
-        #endif
-        #endif
-        lastPresentedFrameID = 0
-        lastUniquePresentationTime = nil
-        lastTextureReadyTime = nil
-        #if DEBUG
-        lastSuccessfulDecodeUptime = nil
-        #endif
-        statistics = Statistics(gpuInflightLimit: gpuInflightLimit)
+        lock.withLock {
+            self.generation = generation
+            self.onRenderFailure = onRenderFailure
+            #if DEBUG && os(iOS)
+            onScrollPresentation = nil
+            metalDeadlineWake = nil
+            #endif
+            latestFrame = nil
+            viewport = VideoViewport()
+            presentedViewport = nil
+            pendingSubmission = nil
+            #if os(iOS)
+            stopArrivalRetry()
+            avGeometry = nil
+            avReadyViewport = nil
+            avBootstrap = nil
+            #if DEBUG
+            rendererCheckFailureView = nil
+            rendererCheckHold = nil
+            rendererCheckFailures = 0
+            rendererCheckRetries = 0
+            #endif
+            #endif
+            lastPresentedFrameID = 0
+            lastUniquePresentationTime = nil
+            lastTextureReadyTime = nil
+            #if DEBUG
+            lastSuccessfulDecodeUptime = nil
+            #endif
+            statistics = Statistics(gpuInflightLimit: gpuInflightLimit)
+        }
+        textureCacheLock.withLock {
+            CVMetalTextureCacheFlush(textureCache, 0)
+        }
     }
 
     func recordEncodedBytes(_ count: Int, generation: UUID) -> Bool {
@@ -898,6 +901,7 @@ final class VideoRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
     private func makeFrameContent(_ pixels: CVPixelBuffer, width: Int, height: Int) throws -> FrameContent {
         textureCacheLock.lock()
         defer { textureCacheLock.unlock() }
+        CVMetalTextureCacheFlush(textureCache, 0)
         let format = CVPixelBufferGetPixelFormatType(pixels)
         switch format {
         case kCVPixelFormatType_32BGRA:
