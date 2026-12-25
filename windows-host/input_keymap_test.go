@@ -61,16 +61,24 @@ func TestInputEngineScanCodesAndUnicodeText(t *testing.T) {
 	e := newInputEngine(testScanCode)
 
 	down := e.apply(InputMessage{Kind: "keyDown", KeyCode: u16Ptr(0), Modifiers: u64Ptr(0)})
-	wantDown := []inputOp{{inputType: inputKeyboard, vk: 'A', scan: testScanCode('A'), flags: 0}}
+	wantDown := []inputOp{{inputType: inputKeyboard, vk: 0, scan: 0x1E, flags: keyEventScanCode}}
 	if !reflect.DeepEqual(down, wantDown) {
 		t.Fatalf("keyDown A = %+v, want %+v", down, wantDown)
 	}
 
 	up := e.apply(InputMessage{Kind: "keyUp", KeyCode: u16Ptr(0), Modifiers: u64Ptr(0)})
-	wantUp := []inputOp{{inputType: inputKeyboard, vk: 'A', scan: testScanCode('A'), flags: keyEventKeyUp}}
+	wantUp := []inputOp{{inputType: inputKeyboard, vk: 0, scan: 0x1E, flags: keyEventScanCode | keyEventKeyUp}}
 	if !reflect.DeepEqual(up, wantUp) {
 		t.Fatalf("keyUp A = %+v, want %+v", up, wantUp)
 	}
+
+	// Virtual-only F13 has no Set-1 scan code and falls back to VK injection.
+	f13Down := e.apply(InputMessage{Kind: "keyDown", KeyCode: u16Ptr(105), Modifiers: u64Ptr(0)})
+	wantF13 := []inputOp{{inputType: inputKeyboard, vk: 0x7C, scan: testScanCode(0x7C), flags: 0}}
+	if !reflect.DeepEqual(f13Down, wantF13) {
+		t.Fatalf("keyDown F13 = %+v, want %+v", f13Down, wantF13)
+	}
+	_ = e.apply(InputMessage{Kind: "keyUp", KeyCode: u16Ptr(105), Modifiers: u64Ptr(0)})
 
 	txt := e.apply(InputMessage{Kind: "text", Text: strPtr("č")})
 	wantTxt := []inputOp{
@@ -79,6 +87,97 @@ func TestInputEngineScanCodesAndUnicodeText(t *testing.T) {
 	}
 	if !reflect.DeepEqual(txt, wantTxt) {
 		t.Fatalf("text = %+v, want %+v", txt, wantTxt)
+	}
+}
+
+func TestInputEngineGameKeysDirectInputScanCodes(t *testing.T) {
+	e := newInputEngine(testScanCode)
+	cases := []struct {
+		name string
+		code uint16
+		scan uint16
+		ext  bool
+	}{
+		{"W", 13, 0x11, false},
+		{"A", 0, 0x1E, false},
+		{"S", 1, 0x1F, false},
+		{"D", 2, 0x20, false},
+		{"Space", 49, 0x39, false},
+		{"Esc", 53, 0x01, false},
+		{"Tab", 48, 0x0F, false},
+		{"Enter", 36, 0x1C, false},
+		{"1", 18, 0x02, false},
+		{"2", 19, 0x03, false},
+		{"3", 20, 0x04, false},
+		{"4", 21, 0x05, false},
+		{"5", 23, 0x06, false},
+		{"6", 22, 0x07, false},
+		{"7", 26, 0x08, false},
+		{"8", 28, 0x09, false},
+		{"9", 25, 0x0A, false},
+		{"0", 29, 0x0B, false},
+		{"LShift", 56, 0x2A, false},
+		{"RShift", 60, 0x36, false},
+		{"LCtrl", 59, 0x1D, false},
+		{"RCtrl", 62, 0x1D, true},
+		{"LAlt", 58, 0x38, false},
+		{"RAlt", 61, 0x38, true},
+		{"F1", 122, 0x3B, false},
+		{"F2", 120, 0x3C, false},
+		{"F3", 99, 0x3D, false},
+		{"F4", 118, 0x3E, false},
+		{"F5", 96, 0x3F, false},
+		{"F6", 97, 0x40, false},
+		{"F7", 98, 0x41, false},
+		{"F8", 100, 0x42, false},
+		{"F9", 101, 0x43, false},
+		{"F10", 109, 0x44, false},
+		{"F11", 103, 0x57, false},
+		{"F12", 111, 0x58, false},
+		{"Left", 123, 0x4B, true},
+		{"Right", 124, 0x4D, true},
+		{"Down", 125, 0x50, true},
+		{"Up", 126, 0x48, true},
+	}
+
+	wantHeld := make(map[inputOp]bool, len(cases))
+	for _, tc := range cases {
+		ops := e.apply(InputMessage{Kind: "keyDown", KeyCode: u16Ptr(tc.code)})
+		wantFlags := uint32(keyEventScanCode)
+		if tc.ext {
+			wantFlags |= keyEventExtended
+		}
+		want := []inputOp{{inputType: inputKeyboard, vk: 0, scan: tc.scan, flags: wantFlags}}
+		if !reflect.DeepEqual(ops, want) {
+			t.Errorf("%s (code %d) keyDown = %+v, want %+v", tc.name, tc.code, ops, want)
+		}
+		wantHeld[inputOp{inputType: inputKeyboard, vk: 0, scan: tc.scan, flags: wantFlags | keyEventKeyUp}] = true
+	}
+
+	rel := e.apply(InputMessage{Kind: "releaseAll"})
+	if len(rel) != len(wantHeld) {
+		t.Fatalf("releaseAll emitted %d ops, want %d: %+v", len(rel), len(wantHeld), rel)
+	}
+	for _, op := range rel {
+		if !wantHeld[op] {
+			t.Errorf("unexpected releaseAll op: %+v", op)
+		}
+		delete(wantHeld, op)
+	}
+	if len(wantHeld) != 0 {
+		t.Fatalf("releaseAll missed %d keyUp ops: %+v", len(wantHeld), wantHeld)
+	}
+
+	// Verify NumpadEnter separately because it shares VK_RETURN (0x0D) in heldKeys with main Enter.
+	numEnterDown := e.apply(InputMessage{Kind: "keyDown", KeyCode: u16Ptr(76)})
+	wantNumEnterDown := []inputOp{{inputType: inputKeyboard, vk: 0, scan: 0x1C, flags: keyEventScanCode | keyEventExtended}}
+	if !reflect.DeepEqual(numEnterDown, wantNumEnterDown) {
+		t.Fatalf("NumpadEnter keyDown = %+v, want %+v", numEnterDown, wantNumEnterDown)
+	}
+	numEnterRel := e.apply(InputMessage{Kind: "releaseAll"})
+	wantNumEnterRel := []inputOp{{inputType: inputKeyboard, vk: 0, scan: 0x1C, flags: keyEventScanCode | keyEventExtended | keyEventKeyUp}}
+	if !reflect.DeepEqual(numEnterRel, wantNumEnterRel) {
+		t.Fatalf("NumpadEnter releaseAll = %+v, want %+v", numEnterRel, wantNumEnterRel)
 	}
 }
 
@@ -94,10 +193,10 @@ func TestInputEngineShiftANoDoubleOrStuckModifier(t *testing.T) {
 	got = append(got, e.apply(InputMessage{Kind: "keyUp", KeyCode: u16Ptr(56), Modifiers: u64Ptr(shiftFlag)})...)
 
 	want := []inputOp{
-		{inputType: inputKeyboard, vk: 0xA0, scan: testScanCode(0xA0), flags: 0},
-		{inputType: inputKeyboard, vk: 'A', scan: testScanCode('A'), flags: 0},
-		{inputType: inputKeyboard, vk: 'A', scan: testScanCode('A'), flags: keyEventKeyUp},
-		{inputType: inputKeyboard, vk: 0xA0, scan: testScanCode(0xA0), flags: keyEventKeyUp},
+		{inputType: inputKeyboard, vk: 0, scan: 0x2A, flags: keyEventScanCode},
+		{inputType: inputKeyboard, vk: 0, scan: 0x1E, flags: keyEventScanCode},
+		{inputType: inputKeyboard, vk: 0, scan: 0x1E, flags: keyEventScanCode | keyEventKeyUp},
+		{inputType: inputKeyboard, vk: 0, scan: 0x2A, flags: keyEventScanCode | keyEventKeyUp},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("Shift+A ops = %+v, want %+v", got, want)
@@ -118,10 +217,10 @@ func TestInputEngineRightOptionNoGenericMenu(t *testing.T) {
 	got = append(got, e.apply(InputMessage{Kind: "keyUp", KeyCode: u16Ptr(61), Modifiers: u64Ptr(0)})...)
 
 	want := []inputOp{
-		{inputType: inputKeyboard, vk: 0xA5, scan: testScanCode(0xA5), flags: keyEventExtended},
-		{inputType: inputKeyboard, vk: 'Q', scan: testScanCode('Q'), flags: 0},
-		{inputType: inputKeyboard, vk: 'Q', scan: testScanCode('Q'), flags: keyEventKeyUp},
-		{inputType: inputKeyboard, vk: 0xA5, scan: testScanCode(0xA5), flags: keyEventExtended | keyEventKeyUp},
+		{inputType: inputKeyboard, vk: 0, scan: 0x38, flags: keyEventExtended | keyEventScanCode},
+		{inputType: inputKeyboard, vk: 0, scan: 0x10, flags: keyEventScanCode},
+		{inputType: inputKeyboard, vk: 0, scan: 0x10, flags: keyEventScanCode | keyEventKeyUp},
+		{inputType: inputKeyboard, vk: 0, scan: 0x38, flags: keyEventExtended | keyEventScanCode | keyEventKeyUp},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("RightOption+Q ops = %+v, want %+v", got, want)
@@ -139,8 +238,8 @@ func TestInputEngineMissedModifierKeyUpRecovery(t *testing.T) {
 	got := e.apply(InputMessage{Kind: "keyDown", KeyCode: u16Ptr(0), Modifiers: u64Ptr(0)})
 
 	want := []inputOp{
-		{inputType: inputKeyboard, vk: 0xA0, scan: testScanCode(0xA0), flags: keyEventKeyUp},
-		{inputType: inputKeyboard, vk: 'A', scan: testScanCode('A'), flags: 0},
+		{inputType: inputKeyboard, vk: 0, scan: 0x2A, flags: keyEventScanCode | keyEventKeyUp},
+		{inputType: inputKeyboard, vk: 0, scan: 0x1E, flags: keyEventScanCode},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("missed keyUp recovery = %+v, want %+v", got, want)
@@ -158,13 +257,13 @@ func TestInputEngineSynthesizedPointerModifierAndReleaseAll(t *testing.T) {
 	downOps := e.apply(InputMessage{
 		Kind: "down", X: f64Ptr(0.5), Y: f64Ptr(0.5), Button: intPtr(0), Modifiers: u64Ptr(ctrlFlag),
 	})
-	if len(downOps) != 2 || downOps[0].vk != 0x11 || downOps[0].scan != testScanCode(0x11) || downOps[0].flags != 0 {
+	if len(downOps) != 2 || downOps[0].vk != 0 || downOps[0].scan != 0x1D || downOps[0].flags != keyEventScanCode {
 		t.Fatalf("unexpected pointer down ops: %+v", downOps)
 	}
 	upOps := e.apply(InputMessage{
 		Kind: "up", X: f64Ptr(0.5), Y: f64Ptr(0.5), Button: intPtr(0), Modifiers: u64Ptr(0),
 	})
-	if len(upOps) != 2 || upOps[0].vk != 0x11 || upOps[0].scan != testScanCode(0x11) || upOps[0].flags != keyEventKeyUp {
+	if len(upOps) != 2 || upOps[0].vk != 0 || upOps[0].scan != 0x1D || upOps[0].flags != (keyEventScanCode|keyEventKeyUp) {
 		t.Fatalf("unexpected pointer up ops: %+v", upOps)
 	}
 
@@ -181,11 +280,11 @@ func TestInputEngineSynthesizedPointerModifierAndReleaseAll(t *testing.T) {
 	for _, op := range rel {
 		if op.inputType == inputMouse && op.flags == mouseEventRightUp {
 			sawBtn = true
-		} else if op.inputType == inputKeyboard && op.vk == 0x25 && op.scan == testScanCode(0x25) && op.flags == (keyEventExtended|keyEventKeyUp) {
+		} else if op.inputType == inputKeyboard && op.vk == 0 && op.scan == 0x4B && op.flags == (keyEventExtended|keyEventScanCode|keyEventKeyUp) {
 			sawLeft = true
-		} else if op.inputType == inputKeyboard && op.vk == 0x5B && op.scan == testScanCode(0x5B) && op.flags == (keyEventExtended|keyEventKeyUp) {
+		} else if op.inputType == inputKeyboard && op.vk == 0 && op.scan == 0x5B && op.flags == (keyEventExtended|keyEventScanCode|keyEventKeyUp) {
 			sawWin = true
-		} else if op.inputType == inputKeyboard && op.vk == 0x10 && op.scan == testScanCode(0x10) && op.flags == keyEventKeyUp {
+		} else if op.inputType == inputKeyboard && op.vk == 0 && op.scan == 0x2A && op.flags == (keyEventScanCode|keyEventKeyUp) {
 			sawShift = true
 		}
 	}
@@ -215,7 +314,7 @@ func TestInputEnginePhysicalLeftWinAdoptsSynthesizedGeneric(t *testing.T) {
 		t.Fatalf("expected ownership transfer to heldKeys: heldMod=%v heldKeys=%v", e.heldModifier, e.heldKeys)
 	}
 	up := e.apply(InputMessage{Kind: "keyUp", KeyCode: u16Ptr(55), Modifiers: u64Ptr(winFlag)})
-	wantUp := []inputOp{{inputType: inputKeyboard, vk: 0x5B, scan: testScanCode(0x5B), flags: keyEventExtended | keyEventKeyUp}}
+	wantUp := []inputOp{{inputType: inputKeyboard, vk: 0, scan: 0x5B, flags: keyEventExtended | keyEventScanCode | keyEventKeyUp}}
 	if !reflect.DeepEqual(up, wantUp) {
 		t.Fatalf("keyUp LeftWin = %+v, want %+v", up, wantUp)
 	}

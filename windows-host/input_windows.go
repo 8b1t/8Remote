@@ -25,7 +25,10 @@ type winInput struct {
 
 var _ [40]byte = [unsafe.Sizeof(winInput{})]byte{}
 
-var lastSendInputErrLogNs atomic.Int64
+var (
+	sendInputErrCount     atomic.Uint64
+	lastSendInputErrLogNs atomic.Int64
+)
 
 func winScanCode(vk uint16) uint16 {
 	r, _, _ := procMapVirtualKeyW.Call(uintptr(vk), mapVKToVSC)
@@ -42,6 +45,7 @@ func sendWinInputs(inputs ...winInput) {
 		unsafe.Sizeof(inputs[0]),
 	)
 	if int(r) != len(inputs) {
+		sendInputErrCount.Add(1)
 		now := time.Now().UnixNano()
 		prev := lastSendInputErrLogNs.Load()
 		if now-prev >= int64(5*time.Second) && lastSendInputErrLogNs.CompareAndSwap(prev, now) {
@@ -113,4 +117,8 @@ func (w *WindowsInput) ReleaseAll() {
 	ops := w.engine.releaseAll()
 	w.mu.Unlock()
 	sendInputOps(ops)
+}
+
+func (w *WindowsInput) SendInputErrors() uint64 {
+	return sendInputErrCount.Load()
 }

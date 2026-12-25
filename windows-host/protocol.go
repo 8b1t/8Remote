@@ -346,6 +346,9 @@ type HostTelemetrySample struct {
 	UDPPkts         uint32  `json:"udpPkts"`
 	UDPMaxDg        uint32  `json:"udpMaxDg"`
 	MaxKB           uint32  `json:"maxKB"`
+	AllowIn         bool    `json:"allowIn"`
+	KeysRx          uint32  `json:"keysRx,omitempty"`
+	InErr           uint32  `json:"inErr,omitempty"`
 }
 
 func IsHostTelemetryRequest(data []byte) bool {

@@ -1715,6 +1715,61 @@ struct HostTelemetrySample: Codable, Equatable, Sendable {
     let udpPkts: UInt32
     let udpMaxDg: UInt32
     let maxKB: UInt32
+    let allowIn: Bool?
+    let keysRx: UInt32?
+    let inErr: UInt32?
+
+    init(
+        v: Int,
+        seq: UInt32,
+        fps: Double,
+        capAvgMs: Double,
+        capMaxMs: Double,
+        encAvgMs: Double,
+        encMaxMs: Double,
+        sendMaxMs: Double,
+        creditWaitMaxMs: Double,
+        hostGapMaxMs: Double,
+        ackRttMs: Double,
+        out: Int,
+        brMbps: Double,
+        udp: Bool,
+        gpuPrio: Bool,
+        noNew: UInt32,
+        idrSent: UInt32,
+        idrSkip: UInt32,
+        udpPkts: UInt32,
+        udpMaxDg: UInt32,
+        maxKB: UInt32,
+        allowIn: Bool? = nil,
+        keysRx: UInt32? = nil,
+        inErr: UInt32? = nil
+    ) {
+        self.v = v
+        self.seq = seq
+        self.fps = fps
+        self.capAvgMs = capAvgMs
+        self.capMaxMs = capMaxMs
+        self.encAvgMs = encAvgMs
+        self.encMaxMs = encMaxMs
+        self.sendMaxMs = sendMaxMs
+        self.creditWaitMaxMs = creditWaitMaxMs
+        self.hostGapMaxMs = hostGapMaxMs
+        self.ackRttMs = ackRttMs
+        self.out = out
+        self.brMbps = brMbps
+        self.udp = udp
+        self.gpuPrio = gpuPrio
+        self.noNew = noNew
+        self.idrSent = idrSent
+        self.idrSkip = idrSkip
+        self.udpPkts = udpPkts
+        self.udpMaxDg = udpMaxDg
+        self.maxKB = maxKB
+        self.allowIn = allowIn
+        self.keysRx = keysRx
+        self.inErr = inErr
+    }
 
     fileprivate var isFiniteAndNonNegative: Bool {
         let values = [fps, capAvgMs, capMaxMs, encAvgMs, encMaxMs, sendMaxMs, creditWaitMaxMs, hostGapMaxMs, ackRttMs, brMbps]

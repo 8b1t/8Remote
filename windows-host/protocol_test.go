@@ -650,6 +650,9 @@ func TestHostTelemetryControlRoundTripAndBounds(t *testing.T) {
 		UDPPkts:         140,
 		UDPMaxDg:        18,
 		MaxKB:           64,
+		AllowIn:         true,
+		KeysRx:          4,
+		InErr:           1,
 	}
 	wire, err := EncodeHostTelemetrySample(sample)
 	if err != nil {
@@ -664,6 +667,15 @@ func TestHostTelemetryControlRoundTripAndBounds(t *testing.T) {
 	}
 	if decoded != sample {
 		t.Fatalf("telemetry round-trip mismatch:\n got %+v\nwant %+v", decoded, sample)
+	}
+
+	legacyWire := []byte(`8RTM` + "\x01\x02" + `{"v":1,"seq":1,"fps":60,"capAvgMs":1,"capMaxMs":2,"encAvgMs":1,"encMaxMs":2,"sendMaxMs":1,"creditWaitMaxMs":0,"hostGapMaxMs":16,"ackRttMs":5,"out":1,"brMbps":12,"udp":true,"gpuPrio":true,"noNew":0,"idrSent":0,"idrSkip":0,"udpPkts":10,"udpMaxDg":2,"maxKB":20}`)
+	legacy, err := DecodeHostTelemetrySample(legacyWire)
+	if err != nil {
+		t.Fatalf("DecodeHostTelemetrySample legacy failed: %v", err)
+	}
+	if legacy.AllowIn || legacy.KeysRx != 0 || legacy.InErr != 0 {
+		t.Fatalf("unexpected legacy defaults: %+v", legacy)
 	}
 
 	badVersion := sample

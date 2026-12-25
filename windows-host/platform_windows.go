@@ -1149,6 +1149,11 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 				capAvgMs = float64(winCapNs) * inv
 				encAvgMs = float64(winEncNs) * inv
 			}
+			allowIn := cfg.AllowInput
+			var keysRx, inErr uint32
+			if cfg.InputTelemetrySnapshot != nil {
+				allowIn, keysRx, inErr = cfg.InputTelemetrySnapshot()
+			}
 			teleSeq++
 			sample := HostTelemetrySample{
 				V:               1,
@@ -1172,6 +1177,9 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 				UDPPkts:         tx.udpPkts,
 				UDPMaxDg:        tx.udpMaxDg,
 				MaxKB:           (tx.maxFrameBytes + 1023) / 1024,
+				AllowIn:         allowIn,
+				KeysRx:          keysRx,
+				InErr:           inErr,
 			}
 			winFrames, winCapNs, winCapMaxNs, winEncNs, winEncMaxNs, winCreditWaitMaxNs, winHostGapMaxUs, winNoNew = 0, 0, 0, 0, 0, 0, 0, 0
 			if payload, terr := EncodeHostTelemetrySample(sample); terr == nil {

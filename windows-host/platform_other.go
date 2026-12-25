@@ -13,6 +13,7 @@ type WindowsInput struct{}
 func NewWindowsInput() *WindowsInput { return &WindowsInput{} }
 func (w *WindowsInput) Apply(InputMessage) {}
 func (w *WindowsInput) ReleaseAll()        {}
+func (w *WindowsInput) SendInputErrors() uint64 { return 0 }
 
 func preparePlatformConsole()           {}
 func pauseBeforeExitOnWindows(HostConfig) {}

@@ -282,6 +282,26 @@ else:
     for tag, count in tag_counts.most_common():
         print(f"  {tag:<20}: {count}")
 
+ipad_keys = sum(int(e.get("keyEvents", 0) or 0) for e in shown)
+pcs = [e["pc"] for e in shown if e.get("pc")]
+pc_keys = sum(int(p.get("keysRx", 0) or 0) for p in pcs)
+pc_in_err = sum(int(p.get("inErr", 0) or 0) for p in pcs)
+allow_vals = [p["allowIn"] for p in pcs if "allowIn" in p and p["allowIn"] is not None]
+if not allow_vals:
+    allow_str = "unknown"
+elif all(allow_vals):
+    allow_str = "ON"
+elif not any(allow_vals):
+    allow_str = "OFF"
+else:
+    allow_str = "mixed"
+print("\nKeyboard Input:")
+print(f"  iPad sent={ipad_keys} | PC rx={pc_keys} | allowIn={allow_str} | SendInput err={pc_in_err}")
+if allow_vals and not all(allow_vals):
+    print("  Action: Allow remote input was OFF on PC — enable it in 8RemoteHost.exe.")
+if pc_in_err > 0:
+    print("  Action: Windows UIPI blocked SendInput — check if the game runs as Administrator.")
+
 has_pc = any(e.get("pc") for e in shown)
 if not has_pc:
     print("\nNote: No 8RTM host telemetry received from PC yet (update Windows Host to v0.1.31-windows).")

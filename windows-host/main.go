@@ -55,8 +55,9 @@ type HostConfig struct {
 	TestReadyMarker    bool
 	HookStreamControls func(onFeedbackReq func(), onDecodedACK func(uint64))
 	HookV18Controls    func(h StreamV18Hooks)
-	AllowInputCheck    func() bool
-	OnStreamInfo       func(w, h int, encoderSummary string)
+	AllowInputCheck        func() bool
+	InputTelemetrySnapshot func() (allowIn bool, keysRx uint32, inErr uint32)
+	OnStreamInfo           func(w, h int, encoderSummary string)
 	OnFramesSent       func(frames uint64)
 	OnChannelReady     func(ch *HostChannel)
 	OnSessionReady     func()
@@ -712,6 +713,27 @@ func serveConnectionWithAuth(cfg HostConfig, conn net.Conn, secret []byte, relay
 		}
 		return cfg.AllowInput
 	}
+	var keysRxCount atomic.Uint64
+	var inTeleMu sync.Mutex
+	var prevKeysRx uint64
+	var prevInErr uint64
+	if input != nil {
+		prevInErr = input.SendInputErrors()
+	}
+	cfgCopy.InputTelemetrySnapshot = func() (bool, uint32, uint32) {
+		inTeleMu.Lock()
+		defer inTeleMu.Unlock()
+		curKeys := keysRxCount.Load()
+		dKeys := curKeys - prevKeysRx
+		prevKeysRx = curKeys
+		var curErr uint64
+		if input != nil {
+			curErr = input.SendInputErrors()
+		}
+		dErr := curErr - prevInErr
+		prevInErr = curErr
+		return allowCheck(), uint32(dKeys), uint32(dErr)
+	}
 	dispatcher := NewInputDispatcher(input.Apply, input.ReleaseAll, allowCheck)
 	defer dispatcher.Close()
 
@@ -719,6 +741,9 @@ func serveConnectionWithAuth(cfg HostConfig, conn net.Conn, secret []byte, relay
 	defer gamepad.Close()
 
 	cfgCopy.OnUDPInput = func(msg InputMessage) {
+		if msg.Kind == "keyDown" || msg.Kind == "keyUp" || msg.Kind == "text" {
+			keysRxCount.Add(1)
+		}
 		if !allowCheck() {
 			return
 		}
@@ -862,6 +887,9 @@ func serveConnectionWithAuth(cfg HostConfig, conn net.Conn, secret []byte, relay
 			}
 		},
 		OnInput: func(msg InputMessage) {
+			if msg.Kind == "keyDown" || msg.Kind == "keyUp" || msg.Kind == "text" {
+				keysRxCount.Add(1)
+			}
 			if !allowCheck() {
 				if (msg.Kind == "keyDown" || msg.Kind == "text") && !loggedInputDisabled.Swap(true) {
 					hostLogf("Keyboard input ignored because Allow remote input is OFF")

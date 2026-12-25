@@ -62,6 +62,7 @@ final class ViewerSession: ObservableObject {
     @Published private(set) var hostTelemetry: HostTelemetrySample?
     @Published private(set) var scrollDiag: String = ""
     private var mouseEventsThisWindow = 0
+    private var keyEventsThisWindow = 0
     private var lastPipelineCounters = PipelineCounters()
     private let pipelineRecorder = LivePipelineRecorder()
     private var pipelineStartUptime: TimeInterval = 0
@@ -579,6 +580,7 @@ final class ViewerSession: ObservableObject {
         udpInputSeq = 1
         hostTelemetry = nil
         mouseEventsThisWindow = 0
+        keyEventsThisWindow = 0
         lastPipelineCounters = PipelineCounters()
         let pipelineStartUptime = ProcessInfo.processInfo.systemUptime
         self.pipelineStartUptime = pipelineStartUptime
@@ -1921,6 +1923,8 @@ final class ViewerSession: ObservableObject {
         )
         let mouseCount = mouseEventsThisWindow
         mouseEventsThisWindow = 0
+        let keyCount = keyEventsThisWindow
+        keyEventsThisWindow = 0
         let codecLabel: String = {
             switch activeCodec {
             case .hevc: return "HEVC"
@@ -1949,6 +1953,7 @@ final class ViewerSession: ObservableObject {
             height: current.height,
             deltas: currentCounters.delta(since: lastPipelineCounters),
             mouseEvents: mouseCount,
+            keyEvents: keyCount,
             gameLock: scrollDiag.hasSuffix("lock 1"),
             host: hostTelemetry
         )
@@ -2102,6 +2107,7 @@ final class ViewerSession: ObservableObject {
         tcpKeyframeCount = 0
         hostTelemetry = nil
         mouseEventsThisWindow = 0
+        keyEventsThisWindow = 0
         lastPipelineCounters = PipelineCounters()
         scrollDiag = ""
         cursorModel.reset()
@@ -2466,6 +2472,7 @@ final class ViewerSession: ObservableObject {
         let started = physicalBackspace && down ? DispatchTime.now().uptimeNanoseconds : 0
         #endif
         let admitted = enqueue(InputMessage(kind: down ? "keyDown" : "keyUp", seq: 1, keyCode: code, modifiers: modifiers))
+        if admitted { keyEventsThisWindow += 1 }
         #if DEBUG && os(iOS)
         if admitted, started != 0, code == 51, modifiers ?? 0 == 0 {
             measurePhysicalBackspace(repeated: false, at: started)
@@ -2534,7 +2541,9 @@ final class ViewerSession: ObservableObject {
             return false
         }
         error = nil
-        return enqueue(InputMessage(kind: "text", seq: 1, text: text))
+        let admitted = enqueue(InputMessage(kind: "text", seq: 1, text: text))
+        if admitted { keyEventsThisWindow += 1 }
+        return admitted
     }
 
     @discardableResult
@@ -2785,6 +2794,7 @@ final class ViewerSession: ObservableObject {
         tcpKeyframeCount = 0
         hostTelemetry = nil
         mouseEventsThisWindow = 0
+        keyEventsThisWindow = 0
         lastPipelineCounters = PipelineCounters()
         scrollDiag = ""
         cursorModel.reset()
@@ -2871,6 +2881,7 @@ final class ViewerSession: ObservableObject {
         tcpKeyframeCount = 0
         hostTelemetry = nil
         mouseEventsThisWindow = 0
+        keyEventsThisWindow = 0
         lastPipelineCounters = PipelineCounters()
         pipelineRecorder.endSession(generation: generation)
         scrollDiag = ""
@@ -4916,6 +4927,7 @@ private final class LivePipelineRecorder: @unchecked Sendable {
         let oooD: Int
         let decDropD: Int
         let mouseEvents: Int
+        let keyEvents: Int
         let gameLock: Bool
         let pc: HostTelemetrySample?
     }
@@ -4998,6 +5010,7 @@ private final class LivePipelineRecorder: @unchecked Sendable {
         height: Int,
         deltas: PipelineCounters,
         mouseEvents: Int,
+        keyEvents: Int,
         gameLock: Bool,
         host: HostTelemetrySample?
     ) {
@@ -5028,6 +5041,7 @@ private final class LivePipelineRecorder: @unchecked Sendable {
             oooD: deltas.ooo,
             decDropD: deltas.decDrop,
             mouseEvents: mouseEvents,
+            keyEvents: keyEvents,
             gameLock: gameLock,
             pc: host
         )

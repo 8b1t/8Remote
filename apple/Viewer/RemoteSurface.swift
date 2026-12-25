@@ -1010,6 +1010,10 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate, UIPointerInte
         }
         pointerInteraction?.invalidate()
         updateGCMouseHandlers()
+        if locked {
+            reclaimHardwareKeyboardIfEligible()
+            updateGCKeyboardHandler()
+        }
     }
 
     @objc private func pointerLockStateDidChange(_ notification: Notification) {
@@ -1212,6 +1216,7 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate, UIPointerInte
     private func handleGCMouseButton(_ button: Int, pressed: Bool) {
         guard relativeMouseMode, pointerLockActive, !panning, session?.connected == true else { return }
         if pressed {
+            reclaimHardwareKeyboardIfEligible()
             guard gcHeldButtons.insert(button).inserted else { return }
             session?.relativeButton("down", button: button, modifiers: currentHeldKeyboardModifierFlags())
         } else {
@@ -2250,8 +2255,13 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate, UIPointerInte
         for press in supported.sorted(by: { isModifier($0) && !isModifier($1) }) {
             guard let key = press.key, let code = Self.macKeyCode(forHIDUsage: key.keyCode.rawValue) else { continue }
             let usage = key.keyCode.rawValue
-            if let gc = gcHeldUsages[usage],
-               isModifier(press) || usage == 0x2a || CACurrentMediaTime() - gc.downAt < 0.25 {
+            if let gc = gcHeldUsages[usage] {
+                if relativeMouseMode || isModifier(press) || usage == 0x2a || CACurrentMediaTime() - gc.downAt < 0.25 {
+                    continue
+                }
+                // Non-game text repeat while GCKeyboard owns the physical hold: forward repeat keyDown
+                // without inserting into heldKeys so release() never emits a duplicate keyUp.
+                _ = session?.key(code, down: true, modifiers: modifiers(key.modifierFlags))
                 continue
             }
             if usage == 0x2a {

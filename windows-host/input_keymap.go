@@ -23,6 +23,7 @@ const (
 	keyEventExtended = 0x0001
 	keyEventKeyUp    = 0x0002
 	keyEventUnicode  = 0x0004
+	keyEventScanCode = 0x0008
 
 	wheelDelta = 120
 )
@@ -108,11 +109,233 @@ func (e *inputEngine) vkOp(vk uint16, extended, keyUp bool) inputOp {
 	if keyUp {
 		flags |= keyEventKeyUp
 	}
+	if scan := winVKToSet1Scan(vk); scan != 0 {
+		return inputOp{
+			inputType: inputKeyboard,
+			vk:        0,
+			scan:      scan,
+			flags:     flags | keyEventScanCode,
+		}
+	}
 	return inputOp{
 		inputType: inputKeyboard,
 		vk:        vk,
 		scan:      e.lookupScan(vk),
 		flags:     flags,
+	}
+}
+
+// winVKToSet1Scan maps Win32 virtual-key codes to fixed AT Set-1 hardware make codes
+// so DirectInput/RawInput games receive layout-independent scan codes with KEYEVENTF_SCANCODE.
+// Virtual-only keys (e.g. F13-F20) return 0 and fall back to VK injection.
+func winVKToSet1Scan(vk uint16) uint16 {
+	switch vk {
+	// Letters
+	case 'Q':
+		return 0x10
+	case 'W':
+		return 0x11
+	case 'E':
+		return 0x12
+	case 'R':
+		return 0x13
+	case 'T':
+		return 0x14
+	case 'Y':
+		return 0x15
+	case 'U':
+		return 0x16
+	case 'I':
+		return 0x17
+	case 'O':
+		return 0x18
+	case 'P':
+		return 0x19
+	case 'A':
+		return 0x1E
+	case 'S':
+		return 0x1F
+	case 'D':
+		return 0x20
+	case 'F':
+		return 0x21
+	case 'G':
+		return 0x22
+	case 'H':
+		return 0x23
+	case 'J':
+		return 0x24
+	case 'K':
+		return 0x25
+	case 'L':
+		return 0x26
+	case 'Z':
+		return 0x2C
+	case 'X':
+		return 0x2D
+	case 'C':
+		return 0x2E
+	case 'V':
+		return 0x2F
+	case 'B':
+		return 0x30
+	case 'N':
+		return 0x31
+	case 'M':
+		return 0x32
+	// Digits
+	case '1':
+		return 0x02
+	case '2':
+		return 0x03
+	case '3':
+		return 0x04
+	case '4':
+		return 0x05
+	case '5':
+		return 0x06
+	case '6':
+		return 0x07
+	case '7':
+		return 0x08
+	case '8':
+		return 0x09
+	case '9':
+		return 0x0A
+	case '0':
+		return 0x0B
+	// Controls & whitespace
+	case 0x1B: // VK_ESCAPE
+		return 0x01
+	case 0x08: // VK_BACK
+		return 0x0E
+	case 0x09: // VK_TAB
+		return 0x0F
+	case 0x0D: // VK_RETURN / Numpad Enter (extended)
+		return 0x1C
+	case 0x20: // VK_SPACE
+		return 0x39
+	case 0x14: // VK_CAPITAL
+		return 0x3A
+	// Punctuation / OEM
+	case 0xBD: // -
+		return 0x0C
+	case 0xBB: // =
+		return 0x0D
+	case 0xDB: // [
+		return 0x1A
+	case 0xDD: // ]
+		return 0x1B
+	case 0xBA: // ;
+		return 0x27
+	case 0xDE: // '
+		return 0x28
+	case 0xC0: // `
+		return 0x29
+	case 0xDC: // \
+		return 0x2B
+	case 0xBC: // ,
+		return 0x33
+	case 0xBE: // .
+		return 0x34
+	case 0xBF: // /
+		return 0x35
+	case 0xE2: // VK_OEM_102
+		return 0x56
+	// Modifiers (RShift 0x36 is NOT extended; RCtrl/RAlt/LWin/RWin use extended from macKeyToWinVK/modifierBits)
+	case 0x10, 0xA0: // VK_SHIFT, VK_LSHIFT
+		return 0x2A
+	case 0xA1: // VK_RSHIFT
+		return 0x36
+	case 0x11, 0xA2, 0xA3: // VK_CONTROL, VK_LCONTROL, VK_RCONTROL
+		return 0x1D
+	case 0x12, 0xA4, 0xA5: // VK_MENU, VK_LMENU, VK_RMENU
+		return 0x38
+	case 0x5B: // VK_LWIN
+		return 0x5B
+	case 0x5C: // VK_RWIN
+		return 0x5C
+	// Function keys F1-F12
+	case 0x70:
+		return 0x3B
+	case 0x71:
+		return 0x3C
+	case 0x72:
+		return 0x3D
+	case 0x73:
+		return 0x3E
+	case 0x74:
+		return 0x3F
+	case 0x75:
+		return 0x40
+	case 0x76:
+		return 0x41
+	case 0x77:
+		return 0x42
+	case 0x78:
+		return 0x43
+	case 0x79:
+		return 0x44
+	case 0x7A:
+		return 0x57
+	case 0x7B:
+		return 0x58
+	// Navigation (extended in macKeyToWinVK)
+	case 0x2D: // VK_INSERT
+		return 0x52
+	case 0x2E: // VK_DELETE
+		return 0x53
+	case 0x24: // VK_HOME
+		return 0x47
+	case 0x23: // VK_END
+		return 0x4F
+	case 0x21: // VK_PRIOR
+		return 0x49
+	case 0x22: // VK_NEXT
+		return 0x51
+	case 0x26: // VK_UP
+		return 0x48
+	case 0x28: // VK_DOWN
+		return 0x50
+	case 0x25: // VK_LEFT
+		return 0x4B
+	case 0x27: // VK_RIGHT
+		return 0x4D
+	// Numpad
+	case 0x90: // VK_NUMLOCK (extended)
+		return 0x45
+	case 0x6F: // VK_DIVIDE (extended)
+		return 0x35
+	case 0x6A: // VK_MULTIPLY
+		return 0x37
+	case 0x6D: // VK_SUBTRACT
+		return 0x4A
+	case 0x6B: // VK_ADD
+		return 0x4E
+	case 0x67: // VK_NUMPAD7
+		return 0x47
+	case 0x68: // VK_NUMPAD8
+		return 0x48
+	case 0x69: // VK_NUMPAD9
+		return 0x49
+	case 0x64: // VK_NUMPAD4
+		return 0x4B
+	case 0x65: // VK_NUMPAD5
+		return 0x4C
+	case 0x66: // VK_NUMPAD6
+		return 0x4D
+	case 0x61: // VK_NUMPAD1
+		return 0x4F
+	case 0x62: // VK_NUMPAD2
+		return 0x50
+	case 0x63: // VK_NUMPAD3
+		return 0x51
+	case 0x60: // VK_NUMPAD0
+		return 0x52
+	case 0x6E: // VK_DECIMAL
+		return 0x53
+	default:
+		return 0
 	}
 }
 
