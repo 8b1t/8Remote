@@ -261,3 +261,56 @@ func TestInputEngineRelativeMoveAndInPlaceClicks(t *testing.T) {
 		t.Fatalf("expected remainder cleared by releaseAll, got %+v", after)
 	}
 }
+
+func TestInputEngineScrollNotchesAndMovePersistence(t *testing.T) {
+	e := newInputEngine(testScanCode)
+
+	// 1. Single notch dy=10 emits exact +120 WHEEL_DELTA.
+	got := e.apply(InputMessage{Kind: "scroll", Dx: f64Ptr(0), Dy: f64Ptr(10.0)})
+	want := []inputOp{{inputType: inputMouse, mouseData: 120, flags: mouseEventWheel}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("single notch = %+v, want %+v", got, want)
+	}
+
+	// 2. Fractional dy=4 interleaved with relativeMove/move accumulates to 144 -> emits +120, keeps remainder 24.
+	if ops := e.apply(InputMessage{Kind: "scroll", Dx: f64Ptr(0), Dy: f64Ptr(4.0)}); len(ops) != 0 {
+		t.Fatalf("fractional scroll 1 emitted prematurely: %+v", ops)
+	}
+	_ = e.apply(InputMessage{Kind: "relativeMove", Dx: f64Ptr(2), Dy: f64Ptr(-1)})
+	if ops := e.apply(InputMessage{Kind: "scroll", Dx: f64Ptr(0), Dy: f64Ptr(4.0)}); len(ops) != 0 {
+		t.Fatalf("fractional scroll 2 emitted prematurely: %+v", ops)
+	}
+	_ = e.apply(InputMessage{Kind: "move", X: f64Ptr(0.5), Y: f64Ptr(0.5)})
+	got3 := e.apply(InputMessage{Kind: "scroll", Dx: f64Ptr(0), Dy: f64Ptr(4.0)})
+	if !reflect.DeepEqual(got3, want) {
+		t.Fatalf("accumulated fractional notch = %+v, want %+v", got3, want)
+	}
+	if e.scrollRemY != 24.0 {
+		t.Fatalf("scrollRemY = %v, want 24", e.scrollRemY)
+	}
+
+	// 3. Direction reversal clears positive remainder and emits exact -120.
+	neg := e.apply(InputMessage{Kind: "scroll", Dx: f64Ptr(0), Dy: f64Ptr(-10.0)})
+	neg120 := int32(-120)
+	wantNeg := []inputOp{{inputType: inputMouse, mouseData: uint32(neg120), flags: mouseEventWheel}}
+	if !reflect.DeepEqual(neg, wantNeg) {
+		t.Fatalf("direction reversal notch = %+v, want %+v", neg, wantNeg)
+	}
+	if e.scrollRemY != 0 {
+		t.Fatalf("scrollRemY after reversal = %v, want 0", e.scrollRemY)
+	}
+
+	// 4. Horizontal scroll dx=10 emits -120 on mouseEventHWheel.
+	h := e.apply(InputMessage{Kind: "scroll", Dx: f64Ptr(10.0), Dy: f64Ptr(0)})
+	wantH := []inputOp{{inputType: inputMouse, mouseData: uint32(neg120), flags: mouseEventHWheel}}
+	if !reflect.DeepEqual(h, wantH) {
+		t.Fatalf("horizontal notch = %+v, want %+v", h, wantH)
+	}
+
+	// 5. releaseAll resets scroll remainder.
+	_ = e.apply(InputMessage{Kind: "scroll", Dx: f64Ptr(5.0), Dy: f64Ptr(5.0)})
+	_ = e.apply(InputMessage{Kind: "releaseAll"})
+	if e.scrollRemX != 0 || e.scrollRemY != 0 {
+		t.Fatalf("scroll remainders not cleared by releaseAll: x=%v y=%v", e.scrollRemX, e.scrollRemY)
+	}
+}

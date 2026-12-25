@@ -530,6 +530,7 @@ func serveConnection(cfg HostConfig, conn net.Conn, secret []byte, relayPrelude 
 	var mu sync.Mutex
 	var loggedFirstKeyInput atomic.Bool
 	var loggedFirstRelMouse atomic.Bool
+	var loggedFirstScroll atomic.Bool
 	var loggedInputDisabled atomic.Bool
 	var onFeedbackReq func()
 	var onDecodedACK func(uint64)
@@ -701,6 +702,9 @@ func serveConnection(cfg HostConfig, conn net.Conn, secret []byte, relayPrelude 
 			}
 			if msg.Kind == "relativeMove" && msg.Dx != nil && msg.Dy != nil && !loggedFirstRelMouse.Swap(true) {
 				hostLogf("First relative mouse input accepted (dx=%.1f dy=%.1f)", *msg.Dx, *msg.Dy)
+			}
+			if msg.Kind == "scroll" && msg.Dx != nil && msg.Dy != nil && !loggedFirstScroll.Swap(true) {
+				hostLogf("First scroll input accepted (dx=%.1f dy=%.1f rel=%v)", *msg.Dx, *msg.Dy, msg.X == nil)
 			}
 			if !dispatcher.Enqueue(msg) {
 				ch.Close("input queue overflow")

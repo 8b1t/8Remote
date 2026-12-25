@@ -138,9 +138,6 @@ func (e *inputEngine) apply(msg InputMessage) []inputOp {
 	if msg.Kind == "releaseAll" {
 		return e.releaseAll()
 	}
-	if msg.Kind != "scroll" {
-		e.scrollRemX, e.scrollRemY = 0, 0
-	}
 
 	var vk uint16
 	var ext, keyOK bool
@@ -210,16 +207,24 @@ func (e *inputEngine) apply(msg InputMessage) []inputOp {
 			batch = append(batch, mouseOp(0, 0, 0, flag))
 		}
 	case "scroll":
+		if (e.scrollRemX > 0 && *msg.Dx < 0) || (e.scrollRemX < 0 && *msg.Dx > 0) {
+			e.scrollRemX = 0
+		}
+		if (e.scrollRemY > 0 && *msg.Dy < 0) || (e.scrollRemY < 0 && *msg.Dy > 0) {
+			e.scrollRemY = 0
+		}
 		e.scrollRemX += *msg.Dx * 12.0
 		e.scrollRemY += *msg.Dy * 12.0
-		ix := int32(math.Trunc(e.scrollRemX))
-		iy := int32(math.Trunc(e.scrollRemY))
-		e.scrollRemX -= float64(ix)
-		e.scrollRemY -= float64(iy)
-		if iy != 0 {
+		vNotches := int32(math.Trunc(e.scrollRemY / float64(wheelDelta)))
+		hNotches := int32(math.Trunc(e.scrollRemX / float64(wheelDelta)))
+		if vNotches != 0 {
+			iy := vNotches * wheelDelta
+			e.scrollRemY -= float64(iy)
 			batch = append(batch, mouseOp(0, 0, uint32(iy), mouseEventWheel))
 		}
-		if ix != 0 {
+		if hNotches != 0 {
+			ix := hNotches * wheelDelta
+			e.scrollRemX -= float64(ix)
 			batch = append(batch, mouseOp(0, 0, uint32(-ix), mouseEventHWheel))
 		}
 	case "keyDown":
