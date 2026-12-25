@@ -1092,9 +1092,9 @@ final class ViewerSession: ObservableObject {
             } else {
                 if fragPIndex == 1 {
                     hybridUDP.activeGopID = fragGopID
-                } else if hybridUDP.pendingOrderedPackets.count < 2 &&
-                          (fragPIndex == 2 ||
-                           (fragPIndex == 3 &&
+                } else if hybridUDP.pendingOrderedPackets.count < 4 &&
+                          (fragPIndex <= 3 ||
+                           (fragPIndex <= 5 &&
                             hybridUDP.reassembler.hasPartial(frameID: UDPMediaCodec.makeFrameID(gopID: fragGopID, pIndex: 1)))) {
                     hybridUDP.activeGopID = fragGopID
                     hybridUDP.pendingOrderedPackets[fragPIndex] = (packet, payload.count)
@@ -1113,9 +1113,9 @@ final class ViewerSession: ObservableObject {
             if fragPIndex < hybridUDP.expectedPIndex { return }
             if fragPIndex > hybridUDP.expectedPIndex {
                 let expectedFrameID = UDPMediaCodec.makeFrameID(gopID: fragGopID, pIndex: hybridUDP.expectedPIndex)
-                if hybridUDP.pendingOrderedPackets.count < 2 &&
-                   (fragPIndex - hybridUDP.expectedPIndex == 1 ||
-                    (fragPIndex - hybridUDP.expectedPIndex <= 2 &&
+                if hybridUDP.pendingOrderedPackets.count < 4 &&
+                   (fragPIndex - hybridUDP.expectedPIndex <= 2 ||
+                    (fragPIndex - hybridUDP.expectedPIndex <= 4 &&
                      hybridUDP.reassembler.hasPartial(frameID: expectedFrameID))) {
                     hybridUDP.pendingOrderedPackets[fragPIndex] = (packet, payload.count)
                     scheduleReorderTimer(fragGopID, hybridUDP.expectedPIndex)
@@ -1542,11 +1542,11 @@ final class ViewerSession: ObservableObject {
                                 decodeOrderedUDPChain(first.packet, first.byteCount)
                             } else if !valid.isEmpty {
                                 let ordered = valid.sorted(by: { $0.key < $1.key })
-                                if ordered[0].key == 2
-                                    || (ordered[0].key == 3 && hybridUDP.reassembler.hasPartial(frameID: UDPMediaCodec.makeFrameID(gopID: nextGop, pIndex: 1))) {
+                                if ordered[0].key <= 3
+                                    || (ordered[0].key <= 5 && hybridUDP.reassembler.hasPartial(frameID: UDPMediaCodec.makeFrameID(gopID: nextGop, pIndex: 1))) {
                                     hybridUDP.activeGopID = nextGop
                                     hybridUDP.expectedPIndex = 1
-                                    for (idx, entry) in ordered.prefix(2) where idx <= 3 {
+                                    for (idx, entry) in ordered.prefix(4) where idx <= 5 {
                                         hybridUDP.pendingOrderedPackets[idx] = entry
                                     }
                                     scheduleReorderTimer(nextGop, 1)
