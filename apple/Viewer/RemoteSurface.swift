@@ -579,6 +579,10 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate {
     private var lastGCMouseMoveAt: CFTimeInterval = 0
     private var lastGCMouseScrollAt: CFTimeInterval = 0
     private var lastPanScrollAt: CFTimeInterval = 0
+    private var discreteGestureMovedX: Double = 0
+    private var discreteGestureMovedY: Double = 0
+    private var discreteGestureSentX: Double = 0
+    private var discreteGestureSentY: Double = 0
     private var lastRelativeHoverLocation: CGPoint?
     private var lastRelativePressLocation: CGPoint?
     private var gcHeldButtons: Set<Int> = []
@@ -600,7 +604,8 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate {
     private var dragGesture: UIPanGestureRecognizer?
     private var tapGesture: UITapGestureRecognizer?
     private var secondaryTapGesture: UITapGestureRecognizer?
-    private var pointerScrollGesture: UIPanGestureRecognizer?
+    private var discreteScrollGesture: UIPanGestureRecognizer?
+    private var continuousScrollGesture: UIPanGestureRecognizer?
     private var scrollingGesture: UIPanGestureRecognizer?
     private var threeFingerPanGesture: UIPanGestureRecognizer?
     private var trackpadDragGesture: UILongPressGestureRecognizer?
@@ -720,9 +725,13 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate {
         threeFingerPan.maximumNumberOfTouches = 3
         threeFingerPan.allowedTouchTypes = Self.directTouchTypes
 
-        let pointerScroll = UIPanGestureRecognizer(target: self, action: #selector(scroll))
-        pointerScroll.allowedTouchTypes = []
-        pointerScroll.allowedScrollTypesMask = .all
+        let discreteScroll = UIPanGestureRecognizer(target: self, action: #selector(scroll))
+        discreteScroll.allowedTouchTypes = []
+        discreteScroll.allowedScrollTypesMask = .discrete
+
+        let continuousScroll = UIPanGestureRecognizer(target: self, action: #selector(scroll))
+        continuousScroll.allowedTouchTypes = []
+        continuousScroll.allowedScrollTypesMask = .continuous
 
         let tap = UITapGestureRecognizer(target: self, action: #selector(click))
         tap.require(toFail: drag)
@@ -750,10 +759,11 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate {
         tapGesture = tap
         secondaryTapGesture = secondaryTap
         scrollingGesture = scrolling
-        pointerScrollGesture = pointerScroll
+        discreteScrollGesture = discreteScroll
+        continuousScrollGesture = continuousScroll
         threeFingerPanGesture = threeFingerPan
         trackpadDragGesture = trackpadDrag
-        remoteGestures = [drag, scrolling, threeFingerPan, pointerScroll, tap, secondaryTap, pointerButton, hover]
+        remoteGestures = [drag, scrolling, threeFingerPan, discreteScroll, continuousScroll, tap, secondaryTap, pointerButton, hover]
         for gesture in remoteGestures { addGestureRecognizer(gesture) }
         addGestureRecognizer(trackpadDrag)
 
@@ -897,13 +907,15 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate {
             }
             input.scroll.valueChangedHandler = { [weak self] _, xValue, yValue in
                 guard xValue != 0 || yValue != 0 else { return }
-                let dx = Double(xValue) * 10.0
-                let dy = Double(yValue) * 10.0
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.relativeMouseMode, (self.pointerLockActive || self.isHoveringVideo),
                           !self.panning, self.session?.connected == true,
-                          CACurrentMediaTime() - self.lastPanScrollAt > 0.20 else { return }
-                    self.lastGCMouseScrollAt = CACurrentMediaTime()
+                          CACurrentMediaTime() - self.lastPanScrollAt > 0.08 else { return }
+                    let now = CACurrentMediaTime()
+                    let dt = now - self.lastGCMouseScrollAt
+                    self.lastGCMouseScrollAt = now
+                    let dx = Self.scaleGCScroll(xValue, dt: dt)
+                    let dy = Self.scaleGCScroll(yValue, dt: dt)
                     self.session?.relativeScroll(dx: dx, dy: dy, modifiers: self.currentHeldKeyboardModifierFlags())
                 }
             }
@@ -924,6 +936,14 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate {
                 releaseGCHeldButtons()
             }
         }
+    }
+
+    private static func scaleGCScroll(_ v: Float, dt: CFTimeInterval) -> Double {
+        guard v != 0 else { return 0 }
+        let mag = abs(Double(v))
+        if mag >= 1.0 { return Double(v) * 10.0 }
+        if mag >= 0.08 || dt > 0.025 { return v > 0 ? 10.0 : -10.0 }
+        return Double(v) * 40.0
     }
 
     private func drainGCMouseDeltas() {
@@ -2081,6 +2101,10 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate {
         gcDrainScheduled = false
         gcDeltaLock.unlock()
         isHoveringVideo = false
+        discreteGestureMovedX = 0
+        discreteGestureMovedY = 0
+        discreteGestureSentX = 0
+        discreteGestureSentY = 0
         lastRelativeHoverLocation = nil
         lastRelativePressLocation = nil
         drag = nil
@@ -2292,7 +2316,7 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate {
             return !VideoRenderer.usesAVRenderer || session?.renderer?.isAVInputReady == true
         }
         if panning { return localGestures.contains(gestureRecognizer) }
-        if gestureRecognizer === pointerScrollGesture {
+        if gestureRecognizer === discreteScrollGesture || gestureRecognizer === continuousScrollGesture {
             return !VideoRenderer.usesAVRenderer || session?.renderer?.isAVInputReady == true
         }
         if gestureRecognizer === threeFingerPanGesture {
@@ -2510,25 +2534,92 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate {
     }
 
     @objc private func scroll(_ recognizer: UIPanGestureRecognizer) {
-        if recognizer === pointerScrollGesture && CACurrentMediaTime() - lastGCMouseScrollAt < 0.20 {
+        let isDiscrete = (recognizer === discreteScrollGesture)
+        let isContinuous = (recognizer === continuousScrollGesture)
+        let isPointerScroll = isDiscrete || isContinuous
+        if isPointerScroll && CACurrentMediaTime() - lastGCMouseScrollAt < 0.08 {
             recognizer.setTranslation(.zero, in: self)
+            if isDiscrete {
+                discreteGestureMovedX = 0
+                discreteGestureMovedY = 0
+                discreteGestureSentX = 0
+                discreteGestureSentY = 0
+            }
             return
         }
+        let identifier = ObjectIdentifier(recognizer)
+        if isDiscrete {
+            switch recognizer.state {
+            case .began:
+                discreteGestureMovedX = 0
+                discreteGestureMovedY = 0
+                discreteGestureSentX = 0
+                discreteGestureSentY = 0
+                if !relativeMouseMode {
+                    reclaimHardwareKeyboardIfEligible()
+                    scrollAnchors[identifier] = normalized(recognizer.location(in: self), session: session) ?? trackpadCursor
+                }
+            case .changed, .ended:
+                if !relativeMouseMode && scrollAnchors[identifier] == nil {
+                    scrollAnchors[identifier] = normalized(recognizer.location(in: self), session: session) ?? trackpadCursor
+                }
+            default:
+                discreteGestureMovedX = 0
+                discreteGestureMovedY = 0
+                discreteGestureSentX = 0
+                discreteGestureSentY = 0
+                scrollAnchors.removeValue(forKey: identifier)
+                recognizer.setTranslation(.zero, in: self)
+                return
+            }
+            let raw = recognizer.translation(in: self)
+            recognizer.setTranslation(.zero, in: self)
+            var sendX = Double(raw.x) * 3.0
+            var sendY = Double(raw.y) * 3.0
+            discreteGestureMovedX += Double(raw.x)
+            discreteGestureMovedY += Double(raw.y)
+            discreteGestureSentX += sendX
+            discreteGestureSentY += sendY
+            if recognizer.state == .ended {
+                if discreteGestureMovedY != 0 && abs(discreteGestureSentY) < 10.0 {
+                    sendY += (discreteGestureMovedY > 0 ? 10.0 : -10.0) - discreteGestureSentY
+                }
+                if discreteGestureMovedX != 0 && abs(discreteGestureSentX) < 10.0 {
+                    sendX += (discreteGestureMovedX > 0 ? 10.0 : -10.0) - discreteGestureSentX
+                }
+                discreteGestureMovedX = 0
+                discreteGestureMovedY = 0
+                discreteGestureSentX = 0
+                discreteGestureSentY = 0
+            }
+            if sendX != 0 || sendY != 0 {
+                lastPanScrollAt = CACurrentMediaTime()
+                if relativeMouseMode {
+                    session?.relativeScroll(dx: sendX, dy: sendY, modifiers: modifiers(recognizer.modifierFlags))
+                } else if let scrollPoint = scrollAnchors[identifier] ?? Optional(trackpadCursor) {
+                    session?.scroll(dx: sendX, dy: sendY, at: scrollPoint, modifiers: modifiers(recognizer.modifierFlags))
+                }
+            }
+            if recognizer.state == .ended {
+                scrollAnchors.removeValue(forKey: identifier)
+            }
+            return
+        }
+        let scale: Double = isContinuous ? 2.5 : 1.0
         if relativeMouseMode {
             if recognizer.state == .began || recognizer.state == .changed || recognizer.state == .ended {
                 let delta = recognizer.translation(in: self)
                 recognizer.setTranslation(.zero, in: self)
                 if delta != .zero {
-                    if recognizer === pointerScrollGesture {
+                    if isContinuous {
                         lastPanScrollAt = CACurrentMediaTime()
                     }
-                    session?.relativeScroll(dx: Double(delta.x), dy: Double(delta.y),
+                    session?.relativeScroll(dx: Double(delta.x) * scale, dy: Double(delta.y) * scale,
                                             modifiers: modifiers(recognizer.modifierFlags))
                 }
             }
             return
         }
-        let identifier = ObjectIdentifier(recognizer)
         let delta = recognizer.translation(in: self)
         switch recognizer.state {
         case .began:
@@ -2539,7 +2630,7 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate {
                 let point = recognizer.location(in: self)
                 let origin = recognizer.allowedTouchTypes.isEmpty ? point : CGPoint(x: point.x - delta.x, y: point.y - delta.y)
                 scrollAnchors[identifier] = normalized(origin, session: session)
-                    ?? (recognizer === pointerScrollGesture ? trackpadCursor : nil)
+                    ?? (isContinuous ? trackpadCursor : nil)
             }
         case .changed, .ended:
             break
@@ -2548,10 +2639,10 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate {
         }
         recognizer.setTranslation(.zero, in: self)
         if let scrollPoint = scrollAnchors[identifier], delta != .zero {
-            if recognizer === pointerScrollGesture {
+            if isContinuous {
                 lastPanScrollAt = CACurrentMediaTime()
             }
-            session?.scroll(dx: Double(delta.x), dy: Double(delta.y), at: scrollPoint,
+            session?.scroll(dx: Double(delta.x) * scale, dy: Double(delta.y) * scale, at: scrollPoint,
                             modifiers: modifiers(recognizer.modifierFlags))
         }
         if recognizer.state == .ended { scrollAnchors.removeValue(forKey: identifier) }

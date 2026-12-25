@@ -220,12 +220,36 @@ func (e *inputEngine) apply(msg InputMessage) []inputOp {
 		if vNotches != 0 {
 			iy := vNotches * wheelDelta
 			e.scrollRemY -= float64(iy)
-			batch = append(batch, mouseOp(0, 0, uint32(iy), mouseEventWheel))
+			n := vNotches
+			step := int32(wheelDelta)
+			if n < 0 {
+				n = -n
+				step = -step
+			}
+			if n <= 8 {
+				for i := int32(0); i < n; i++ {
+					batch = append(batch, mouseOp(0, 0, uint32(step), mouseEventWheel))
+				}
+			} else {
+				batch = append(batch, mouseOp(0, 0, uint32(iy), mouseEventWheel))
+			}
 		}
 		if hNotches != 0 {
 			ix := hNotches * wheelDelta
 			e.scrollRemX -= float64(ix)
-			batch = append(batch, mouseOp(0, 0, uint32(-ix), mouseEventHWheel))
+			n := hNotches
+			step := int32(-wheelDelta)
+			if n < 0 {
+				n = -n
+				step = -step
+			}
+			if n <= 8 {
+				for i := int32(0); i < n; i++ {
+					batch = append(batch, mouseOp(0, 0, uint32(step), mouseEventHWheel))
+				}
+			} else {
+				batch = append(batch, mouseOp(0, 0, uint32(-ix), mouseEventHWheel))
+			}
 		}
 	case "keyDown":
 		if keyOK {

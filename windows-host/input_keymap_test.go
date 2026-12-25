@@ -307,7 +307,23 @@ func TestInputEngineScrollNotchesAndMovePersistence(t *testing.T) {
 		t.Fatalf("horizontal notch = %+v, want %+v", h, wantH)
 	}
 
-	// 5. releaseAll resets scroll remainder.
+	// 5. Fast spin dy=30 emits 3 individual +120 ops; dy=100 (10 notches > 8) emits 1 bulk +1200 op.
+	spin3 := e.apply(InputMessage{Kind: "scroll", Dx: f64Ptr(0), Dy: f64Ptr(30.0)})
+	wantSpin3 := []inputOp{
+		{inputType: inputMouse, mouseData: 120, flags: mouseEventWheel},
+		{inputType: inputMouse, mouseData: 120, flags: mouseEventWheel},
+		{inputType: inputMouse, mouseData: 120, flags: mouseEventWheel},
+	}
+	if !reflect.DeepEqual(spin3, wantSpin3) {
+		t.Fatalf("3-notch spin = %+v, want %+v", spin3, wantSpin3)
+	}
+	bulk10 := e.apply(InputMessage{Kind: "scroll", Dx: f64Ptr(0), Dy: f64Ptr(100.0)})
+	wantBulk10 := []inputOp{{inputType: inputMouse, mouseData: 1200, flags: mouseEventWheel}}
+	if !reflect.DeepEqual(bulk10, wantBulk10) {
+		t.Fatalf("10-notch bulk spin = %+v, want %+v", bulk10, wantBulk10)
+	}
+
+	// 6. releaseAll resets scroll remainder.
 	_ = e.apply(InputMessage{Kind: "scroll", Dx: f64Ptr(5.0), Dy: f64Ptr(5.0)})
 	_ = e.apply(InputMessage{Kind: "releaseAll"})
 	if e.scrollRemX != 0 || e.scrollRemY != 0 {
