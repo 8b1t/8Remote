@@ -761,6 +761,8 @@ final class ViewerSession: ObservableObject {
             hybridUDP.keyframeRetryWork = nil
             hybridUDP.reorderTimerWork?.cancel()
             hybridUDP.reorderTimerWork = nil
+            hybridUDP.partialExpiryWork?.cancel()
+            hybridUDP.partialExpiryWork = nil
         }
         self.onUDPToggle = { enabled in
             decoderQueue.async {
@@ -889,6 +891,32 @@ final class ViewerSession: ObservableObject {
             hybridUDP.reorderTimerWork = work
             decoderQueue.asyncAfter(deadline: .now() + .milliseconds(hasPartial ? 35 : 18), execute: work)
         }
+        var schedulePartialExpiryTimer: (() -> Void)?
+        schedulePartialExpiryTimer = { [weak self, weak channel] in
+            guard hybridUDP.partialExpiryWork == nil, !hybridUDP.downgradedToTCP,
+                  hybridUDP.reassembler.partialFrameCount > 0 else { return }
+            let work = DispatchWorkItem { [weak self, weak channel] in
+                hybridUDP.partialExpiryWork = nil
+                guard channel != nil, !hybridUDP.downgradedToTCP else { return }
+                let prevExpired = hybridUDP.reassembler.expiredFrameCount
+                try? hybridUDP.reassembler.expire(at: DispatchTime.now().uptimeNanoseconds)
+                if hybridUDP.reassembler.expiredFrameCount > prevExpired {
+                    let delta = hybridUDP.reassembler.expiredFrameCount - prevExpired
+                    if hybridUDP.activeGopID != nil || !hybridUDP.awaitingKeyframe {
+                        enterAwaitingKeyframe(hybridUDP.activeGopID, false)
+                    }
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.generation == generation, !self.terminating else { return }
+                        self.udpDroppedFrames += delta
+                    }
+                }
+                if hybridUDP.reassembler.partialFrameCount > 0 {
+                    schedulePartialExpiryTimer?()
+                }
+            }
+            hybridUDP.partialExpiryWork = work
+            decoderQueue.asyncAfter(deadline: .now() + .milliseconds(50), execute: work)
+        }
         let decodeOrderedUDPChain: (VideoPacket, Int) -> Void = { [weak self, weak renderer] firstPacket, firstByteCount in
             guard let renderer else { return }
             var nextToDecode: (packet: VideoPacket, byteCount: Int)? = (firstPacket, firstByteCount)
@@ -974,6 +1002,12 @@ final class ViewerSession: ObservableObject {
                     guard let self, self.generation == generation, !self.terminating else { return }
                     self.udpDroppedFrames += delta
                 }
+            }
+            if hybridUDP.reassembler.partialFrameCount == 0 {
+                hybridUDP.partialExpiryWork?.cancel()
+                hybridUDP.partialExpiryWork = nil
+            } else {
+                schedulePartialExpiryTimer?()
             }
             guard let payload = assembled else { return }
             guard let packet = try? VideoPacket.decode(payload), !packet.isKeyframe else { return }
@@ -1554,6 +1588,7 @@ final class ViewerSession: ObservableObject {
                 hybridUDP.downgradedToTCP = true
                 cancelUDPTimers()
                 requestUDPKeyframe = nil
+                schedulePartialExpiryTimer = nil
             }
             DispatchQueue.main.async {
                 guard let self, self.generation == generation else { return }
@@ -4192,6 +4227,7 @@ private struct HybridUDPDecodeState {
     var hasReceivedUDP = false
     var keyframeRetryWork: DispatchWorkItem?
     var reorderTimerWork: DispatchWorkItem?
+    var partialExpiryWork: DispatchWorkItem?
 }
 
 private final class ViewerAudioPlayer {

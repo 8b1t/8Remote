@@ -28,7 +28,7 @@ type VideoFeedbackGate struct {
 func NewVideoFeedbackGate(maxWindow int) *VideoFeedbackGate {
 	return &VideoFeedbackGate{
 		credits:    NewCreditWindow(maxWindow),
-		ackTimeout: 3 * time.Second,
+		ackTimeout: 8 * time.Second,
 		wakeCh:     make(chan struct{}),
 	}
 }
@@ -174,6 +174,15 @@ func (g *VideoFeedbackGate) IsFull() bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return g.feedbackActive && g.credits.IsFull()
+}
+
+func (g *VideoFeedbackGate) OldestAge(now time.Time) (time.Duration, bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if !g.feedbackActive {
+		return 0, false
+	}
+	return g.credits.OldestAge(now)
 }
 
 func (g *VideoFeedbackGate) OldestExpired(now time.Time) bool {

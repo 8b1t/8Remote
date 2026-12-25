@@ -799,6 +799,9 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 	appliedBitrate := cfg.Bitrate
 	abrSupported := cfg.AdaptiveBitrate
 	lastHealthLog := time.Now()
+	var lastUDPStallRecovery time.Time
+	var lastObservedAcked uint64
+	var consecutiveUDPStalls int
 
 	loopTimer := time.NewTimer(time.Hour)
 	stopAndDrainTimer(loopTimer)
@@ -857,8 +860,30 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 		}
 
 		now := time.Now()
+		_, _, currentAcked := gate.Stats()
+		if currentAcked > lastObservedAcked {
+			lastObservedAcked = currentAcked
+			consecutiveUDPStalls = 0
+		}
+		if udpEnabled.Load() {
+			if oldest, ok := gate.OldestAge(now); ok && oldest >= 250*time.Millisecond &&
+				(lastUDPStallRecovery.IsZero() || now.Sub(lastUDPStallRecovery) >= 250*time.Millisecond) {
+				lastUDPStallRecovery = now
+				consecutiveUDPStalls++
+				if consecutiveUDPStalls >= 6 {
+					hostLogf("8RUD stalled repeatedly (%d recoveries); falling back to reliable TCP video", consecutiveUDPStalls)
+					consecutiveUDPStalls = 0
+					disableUDP(true)
+				} else {
+					hostLogf("8RUD credit stall recovery #%d (oldest=%v); forcing TCP IDR keyframe", consecutiveUDPStalls, oldest.Round(time.Millisecond))
+					needRecoveryIDR.Store(true)
+					forceKeyPending.Store(true)
+					gate.ResetForKeyframe()
+				}
+			}
+		}
 		if gate.OldestExpired(now) {
-			hostLogf("Viewer ACK watchdog expired after 3s (framesEncoded=%d)", framesEncoded)
+			hostLogf("Viewer ACK watchdog expired after 8s (framesEncoded=%d)", framesEncoded)
 			ch.Close("viewer stopped acknowledging video")
 			return
 		}

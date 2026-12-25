@@ -151,3 +151,28 @@ func TestVideoFeedbackGateBroadcastWakeNoStall(t *testing.T) {
 		g.ResetForKeyframe()
 	})
 }
+
+func TestVideoFeedbackGateOldestAgeAndReset(t *testing.T) {
+	gate := NewVideoFeedbackGate(3)
+	if gate.ackTimeout != 8*time.Second {
+		t.Fatalf("expected default ackTimeout 8s, got %v", gate.ackTimeout)
+	}
+	if err := gate.AcceptFeedback(func() error { return nil }); err != nil {
+		t.Fatalf("AcceptFeedback: %v", err)
+	}
+	gate.SetLossTolerant(true)
+	stopCh := make(chan struct{})
+	pkt := VideoPacket{TimestampUs: 100, Width: 64, Height: 64, IsKeyframe: true, AVCC: []byte{0, 0, 0, 1, 0x65}}
+	if err := gate.WaitAndSendPacket(&pkt, stopCh, func([]byte, bool) error { return nil }); err != nil {
+		t.Fatalf("WaitAndSendPacket: %v", err)
+	}
+	time.Sleep(20 * time.Millisecond)
+	age, ok := gate.OldestAge(time.Now())
+	if !ok || age < 15*time.Millisecond {
+		t.Fatalf("expected OldestAge >= 15ms with ok=true, got age=%v ok=%v", age, ok)
+	}
+	gate.ResetForKeyframe()
+	if age, ok := gate.OldestAge(time.Now()); ok || age != 0 {
+		t.Fatalf("expected OldestAge (0, false) after ResetForKeyframe, got age=%v ok=%v", age, ok)
+	}
+}
