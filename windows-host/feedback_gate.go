@@ -29,12 +29,30 @@ func NewVideoFeedbackGate(maxWindow int) *VideoFeedbackGate {
 	return &VideoFeedbackGate{
 		credits:    NewCreditWindow(maxWindow),
 		ackTimeout: 3 * time.Second,
-		wakeCh:     make(chan struct{}, 1),
+		wakeCh:     make(chan struct{}),
 	}
 }
 
+func (g *VideoFeedbackGate) broadcastWakeLocked() {
+	close(g.wakeCh)
+	g.wakeCh = make(chan struct{})
+}
+
 func (g *VideoFeedbackGate) WakeCh() <-chan struct{} {
-	return g.wakeCh
+	g.mu.Lock()
+	ch := g.wakeCh
+	g.mu.Unlock()
+	return ch
+}
+
+// IsFullAndWakeCh atomically checks whether the credit window is full and returns the
+// current broadcast wake channel so callers cannot miss a wakeup between check and select.
+func (g *VideoFeedbackGate) IsFullAndWakeCh() (bool, <-chan struct{}) {
+	g.mu.Lock()
+	full := g.feedbackActive && g.credits.IsFull()
+	ch := g.wakeCh
+	g.mu.Unlock()
+	return full, ch
 }
 
 // AcceptFeedback sends FeedbackAccepted and enables credit tracking strictly under sendMu
@@ -79,11 +97,8 @@ func (g *VideoFeedbackGate) DisableLossTolerant() {
 	}
 	g.credits.outstanding = g.credits.outstanding[:0]
 	g.lossTolerant = false
+	g.broadcastWakeLocked()
 	g.mu.Unlock()
-	select {
-	case g.wakeCh <- struct{}{}:
-	default:
-	}
 }
 
 // ResetForKeyframe clears outstanding credits in loss-tolerant UDP mode so a burst of
@@ -99,11 +114,8 @@ func (g *VideoFeedbackGate) ResetForKeyframe() {
 		g.clearedUpTo = g.lastSentTs
 	}
 	g.credits.outstanding = g.credits.outstanding[:0]
+	g.broadcastWakeLocked()
 	g.mu.Unlock()
-	select {
-	case g.wakeCh <- struct{}{}:
-	default:
-	}
 }
 
 // Acknowledge records a viewer decoded-frame ACK. Invalid or out-of-order ACKs fail closed
@@ -151,13 +163,10 @@ func (g *VideoFeedbackGate) AcknowledgeWithRTT(ts uint64, now time.Time) (elapse
 			}
 		}
 	}
-	g.mu.Unlock()
 	if err == nil {
-		select {
-		case g.wakeCh <- struct{}{}:
-		default:
-		}
+		g.broadcastWakeLocked()
 	}
+	g.mu.Unlock()
 	return elapsed, hasSample, err
 }
 
@@ -204,15 +213,20 @@ func (g *VideoFeedbackGate) WaitAndSendPacket(pkt *VideoPacket, stopCh <-chan st
 				g.sendMu.Unlock()
 				return errors.New("viewer stopped acknowledging video")
 			}
+			wakeCh := g.wakeCh
+			poll := 20 * time.Millisecond
+			if g.ackTimeout > 0 && g.ackTimeout < poll {
+				poll = g.ackTimeout
+			}
 			g.mu.Unlock()
 			g.sendMu.Unlock()
 
-			timer := time.NewTimer(250 * time.Millisecond)
+			timer := time.NewTimer(poll)
 			select {
 			case <-stopCh:
 				timer.Stop()
 				return nil
-			case <-g.wakeCh:
+			case <-wakeCh:
 				timer.Stop()
 			case <-timer.C:
 			}

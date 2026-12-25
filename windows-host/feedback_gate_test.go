@@ -76,3 +76,78 @@ func TestVideoFeedbackGateDisableLossTolerantTransition(t *testing.T) {
 		t.Fatalf("expected covered stale ACK ts=60 ignored with hasSample=false, got hasSample=%v err=%v", hasSample, err)
 	}
 }
+
+func TestVideoFeedbackGateBroadcastWakeNoStall(t *testing.T) {
+	runCase := func(name string, lossTolerant bool, trigger func(*VideoFeedbackGate)) {
+		t.Run(name, func(t *testing.T) {
+			gate := NewVideoFeedbackGate(2)
+			if err := gate.AcceptFeedback(func() error { return nil }); err != nil {
+				t.Fatalf("AcceptFeedback: %v", err)
+			}
+			gate.SetLossTolerant(lossTolerant)
+			stopCh := make(chan struct{})
+			defer close(stopCh)
+
+			for _, ts := range []uint64{10, 20} {
+				pkt := VideoPacket{TimestampUs: ts, Width: 64, Height: 64, IsKeyframe: ts == 10, AVCC: []byte{0, 0, 0, 1, 0x65}}
+				if err := gate.WaitAndSendPacket(&pkt, stopCh, func([]byte, bool) error { return nil }); err != nil {
+					t.Fatalf("send ts=%d: %v", ts, err)
+				}
+			}
+			full, capWake := gate.IsFullAndWakeCh()
+			if !full {
+				t.Fatalf("expected gate full after 2 un-ACKed frames")
+			}
+
+			capWoke := make(chan time.Duration, 1)
+			go func() {
+				start := time.Now()
+				select {
+				case <-capWake:
+					capWoke <- time.Since(start)
+				case <-time.After(150 * time.Millisecond):
+					capWoke <- -1
+				}
+			}()
+
+			sendStarted := make(chan struct{})
+			sendWoke := make(chan time.Duration, 1)
+			sendErr := make(chan error, 1)
+			go func() {
+				pkt := VideoPacket{TimestampUs: 30, Width: 64, Height: 64, IsKeyframe: true, AVCC: []byte{0, 0, 0, 1, 0x65}}
+				close(sendStarted)
+				start := time.Now()
+				err := gate.WaitAndSendPacket(&pkt, stopCh, func([]byte, bool) error { return nil })
+				sendWoke <- time.Since(start)
+				sendErr <- err
+			}()
+
+			<-sendStarted
+			// Wait briefly so WaitAndSendPacket enters its select on wakeCh before triggering.
+			time.Sleep(5 * time.Millisecond)
+			triggerStart := time.Now()
+			trigger(gate)
+
+			capElapsed := <-capWoke
+			if capElapsed < 0 || time.Since(triggerStart) >= 80*time.Millisecond {
+				t.Fatalf("capture waiter failed to wake promptly: elapsed=%v", capElapsed)
+			}
+			sendElapsed := <-sendWoke
+			if err := <-sendErr; err != nil {
+				t.Fatalf("WaitAndSendPacket failed: %v", err)
+			}
+			if sendElapsed >= 80*time.Millisecond {
+				t.Fatalf("sender waiter stalled instead of waking immediately: elapsed=%v", sendElapsed)
+			}
+		})
+	}
+
+	runCase("Acknowledge", false, func(g *VideoFeedbackGate) {
+		if err := g.Acknowledge(10, time.Now()); err != nil {
+			t.Errorf("Acknowledge(10): %v", err)
+		}
+	})
+	runCase("ResetForKeyframe", true, func(g *VideoFeedbackGate) {
+		g.ResetForKeyframe()
+	})
+}

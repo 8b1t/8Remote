@@ -22,6 +22,8 @@ final class VideoRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
         var nv12DecodedFPS = 0.0
         var videoMbps = 0.0
         var meanDecodeMs = 0.0
+        var maximumDecodeGapMs = 0.0
+        var decodeGapsOver40Ms: UInt64 = 0
         var meanPresentationMs = 0.0
         var maximumPresentationMs = 0.0
         var presentationGaps: UInt64 = 0
@@ -137,6 +139,8 @@ final class VideoRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
         var encodedBytes: UInt64 = 0
         var timedDecodeCount: UInt64 = 0
         var totalDecodeNanoseconds: UInt64 = 0
+        var decodeGapsOver40Ms: UInt64 = 0
+        var maximumDecodeGapNanoseconds: UInt64 = 0
         #if DEBUG
         var timingMaxima = NetworkTimingMaxima()
         var peakGPUCommandsInFlight = 0
@@ -179,6 +183,7 @@ final class VideoRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
                   encodedBytes >= previous.encodedBytes,
                   timedDecodeCount >= previous.timedDecodeCount,
                   totalDecodeNanoseconds >= previous.totalDecodeNanoseconds,
+                  decodeGapsOver40Ms >= previous.decodeGapsOver40Ms,
                   timedPresentationCount >= previous.timedPresentationCount,
                   totalPresentationSeconds >= previous.totalPresentationSeconds,
                   presentationGaps >= previous.presentationGaps,
@@ -210,6 +215,8 @@ final class VideoRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
                 nv12DecodedFPS: Double(nv12Frames - previous.nv12Frames) / elapsed,
                 videoMbps: Double(encodedBytes - previous.encodedBytes) * 8 / (elapsed * 1_000_000),
                 meanDecodeMs: timingCount == 0 ? 0 : Double(decodeNanoseconds) / Double(timingCount) / 1_000_000,
+                maximumDecodeGapMs: Double(maximumDecodeGapNanoseconds) / 1_000_000,
+                decodeGapsOver40Ms: decodeGapsOver40Ms - previous.decodeGapsOver40Ms,
                 meanPresentationMs: presentationCount == 0 ? 0 : presentationSeconds * 1000 / Double(presentationCount),
                 maximumPresentationMs: presentationCount == 0 ? 0 : maximumPresentationSeconds * 1000,
                 presentationGaps: presentationGaps - previous.presentationGaps,
@@ -529,6 +536,7 @@ final class VideoRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
     #endif
     private var lastPresentedFrameID: UInt64 = 0
     private var lastTextureReadyTime: CFTimeInterval?
+    private var lastDecodeCompletedUptime: UInt64?
     #if DEBUG
     private var lastSuccessfulDecodeUptime: UInt64?
     #endif
@@ -710,6 +718,7 @@ final class VideoRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
             lastPresentedFrameID = 0
             lastUniquePresentationTime = nil
             lastTextureReadyTime = nil
+            lastDecodeCompletedUptime = nil
             #if DEBUG
             lastSuccessfulDecodeUptime = nil
             #endif
@@ -743,6 +752,12 @@ final class VideoRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
         guard generation == self.generation else { return false }
         statistics.timedDecodeCount += 1
         statistics.totalDecodeNanoseconds += nanoseconds
+        if let previous = lastDecodeCompletedUptime, completedAt >= previous {
+            let gap = completedAt - previous
+            if gap > 40_000_000 { statistics.decodeGapsOver40Ms += 1 }
+            statistics.maximumDecodeGapNanoseconds = max(statistics.maximumDecodeGapNanoseconds, gap)
+        }
+        lastDecodeCompletedUptime = completedAt
         #if DEBUG
         if Self.collectsDiagnostics {
             if let previous = lastSuccessfulDecodeUptime, completedAt >= previous {
@@ -994,6 +1009,7 @@ final class VideoRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
                 statistics.maximumDecodedTextureGapSeconds = 0
                 statistics.maximumDrawableAcquisitionSeconds = 0
                 statistics.maximumPresentRequestToDisplaySeconds = 0
+                statistics.maximumDecodeGapNanoseconds = 0
                 #if DEBUG
                 statistics.timingMaxima = NetworkTimingMaxima()
                 statistics.maximumDecodedCompletionGapNanoseconds = 0

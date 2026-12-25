@@ -383,12 +383,12 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 		if cfg.FPS > 60 {
 			creditWindow = 4
 		} else {
-			creditWindow = 2
+			creditWindow = 3
 		}
 	} else if cfg.FPS > 60 {
 		creditWindow = 5
 	}
-	useFEC := !cfg.LowPing && !cfg.DisableFEC
+	useFEC := !cfg.DisableFEC
 	paceBatches := cfg.LowPing
 	hostLogf("Low-ping options: lowPing=%v fec=%v paceBatches=%v creditWindow=%d", cfg.LowPing, useFEC, paceBatches, creditWindow)
 	gate := NewVideoFeedbackGate(creditWindow)
@@ -514,6 +514,7 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 			},
 			OnUDPKeyframeReq: func() {
 				abr.ObserveUDPKeyframeRequest(time.Now())
+				needRecoveryIDR.Store(true)
 				forceKeyPending.Store(true)
 				gate.ResetForKeyframe()
 			},
@@ -661,6 +662,7 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 		var pIndex uint32
 		var loggedFirstFrame bool
 		var lastGUIUpdate time.Time
+		var recoverySkipped int
 		defer func() {
 			hostLogf("Stream sender exiting (framesSent=%d)", framesSent)
 		}()
@@ -674,8 +676,18 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 				}
 				for i := range pkts {
 					pkt := pkts[i]
-					if !pkt.IsKeyframe && needRecoveryIDR.Load() {
-						continue
+					if pkt.IsKeyframe {
+						recoverySkipped = 0
+					} else if needRecoveryIDR.Load() {
+						recoverySkipped++
+						if recoverySkipped == 3 || recoverySkipped == 6 {
+							forceKeyPending.Store(true)
+						}
+						if recoverySkipped <= 12 {
+							continue
+						}
+						needRecoveryIDR.Store(false)
+						recoverySkipped = 0
 					}
 					if err := gate.WaitAndSendPacket(&pkt, stopCh, func(raw []byte, isKeyframe bool) error {
 						if isKeyframe {
@@ -812,7 +824,7 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 		}
 	}
 
-	waitForCredit := func() bool {
+	waitForCredit := func(wakeCh <-chan struct{}) bool {
 		stopAndDrainTimer(loopTimer)
 		loopTimer.Reset(16 * time.Millisecond)
 		select {
@@ -824,7 +836,7 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 			hostLogf("%v", err)
 			ch.Close(err.Error())
 			return false
-		case <-gate.WakeCh():
+		case <-wakeCh:
 			stopAndDrainTimer(loopTimer)
 			return true
 		case <-loopTimer.C:
@@ -873,8 +885,8 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 		}
 
 		// Drop only unencoded frames when credits or the 1-slot sender handoff are full.
-		if gate.IsFull() {
-			if !waitForCredit() {
+		if full, wakeCh := gate.IsFullAndWakeCh(); full {
+			if !waitForCredit(wakeCh) {
 				return
 			}
 			continue
@@ -917,7 +929,7 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 
 		var pkts []VideoPacket
 		var capNs, nv12Ns, encNs int64
-		forceFrame := !gotFirstPacket || forceKeyPending.Load()
+		forceFrame := !gotFirstPacket || forceKeyPending.Load() || needRecoveryIDR.Load()
 		if useGPUZeroCopy && isDXGI && enc.IsZeroCopyGPU() {
 			sample, cns, cerr := dxgiCap.CaptureNextGPU(16, forceFrame, tsUs, durationUs)
 			if cerr != nil {
