@@ -128,9 +128,8 @@ final class VideoDecoder: @unchecked Sendable {
         if let session { VTDecompressionSessionInvalidate(session) }
     }
 
-    #if DEBUG
-    /// Only experimental loss recovery calls this, immediately before decoding
-    /// a validated SPS/PPS/IDR object. Dependent frames cannot reuse stale refs.
+    /// Resets VideoToolbox immediately before decoding a validated keyframe after
+    /// hybrid UDP packet loss recovery so dependent frames cannot reuse stale refs.
     func resetForRecovery() {
         lock.lock()
         defer { lock.unlock() }
@@ -142,7 +141,6 @@ final class VideoDecoder: @unchecked Sendable {
         timestamp = nil
         lastObservedPixelFormat = nil
     }
-    #endif
 
     @discardableResult
     func decode(_ packet: VideoPacket) throws -> CVPixelBuffer {

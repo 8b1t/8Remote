@@ -26,22 +26,39 @@ type HostConfig struct {
 	Reusable           bool
 	ForceSW            bool
 	ForceGDI           bool
+	ForceH264          bool
+	ForceCPUNV12       bool
+	DisableUDP         bool
+	DisableAudio       bool
+	IsRelay            bool
 	CLI                bool
 	RelayAddress       string
 	NoQR               bool
 	NoPause            bool
+	SessionSecret      []byte
 	TestSecretB64URL   string
 	TestAnnexBPath     string
 	TestWidth          int
 	TestHeight         int
 	TestReadyMarker    bool
 	HookStreamControls func(onFeedbackReq func(), onDecodedACK func(uint64))
+	HookV18Controls    func(h StreamV18Hooks)
 	AllowInputCheck    func() bool
 	OnStreamInfo       func(w, h int, encoderSummary string)
 	OnFramesSent       func(frames uint64)
 	OnChannelReady     func(ch *HostChannel)
 	OnSessionReady     func()
 	OnSessionClosed    func(reason string)
+}
+
+type StreamV18Hooks struct {
+	OnHEVCReq        func()
+	OnLocalCursorReq func()
+	OnUDPMediaReq    func()
+	OnUDPKeyframeReq func()
+	OnUDPDisable     func()
+	OnAudioReq       func()
+	OnAudioMute      func(bool)
 }
 
 func base64RawURL(data []byte) string {
@@ -115,6 +132,10 @@ func main() {
 	resetPairingFlag := flag.Bool("reset-pairing", false, "Rotate the saved reusable pairing identity and exit")
 	swEncoderFlag := flag.Bool("sw-encoder", false, "Force software H.264 encoder instead of hardware MFT")
 	gdiFlag := flag.Bool("gdi", false, "Force GDI BitBlt capture instead of DXGI Desktop Duplication")
+	h264Flag := flag.Bool("h264", false, "Disable HEVC negotiation and force H.264 video")
+	cpuNV12Flag := flag.Bool("cpu-nv12", false, "Disable D3D11 zero-copy GPU NV12 path and use CPU conversion")
+	noUDPFlag := flag.Bool("no-udp", false, "Disable hybrid UDP + XOR FEC P-frames and keep all video on TCP")
+	noAudioFlag := flag.Bool("no-audio", false, "Disable WASAPI loopback PCM audio forwarding")
 	cliFlag := flag.Bool("cli", false, "Run in console mode instead of the desktop window on Windows")
 	relayFlag := flag.String("relay", "", "Optional 8Remote relay host:port instead of direct TCP listener")
 	noQRFlag := flag.Bool("no-qr", false, "Do not print terminal QR code")
@@ -208,6 +229,11 @@ func main() {
 		Reusable:       *reusableFlag && strings.TrimSpace(*relayFlag) == "",
 		ForceSW:        *swEncoderFlag,
 		ForceGDI:       *gdiFlag,
+		ForceH264:      *h264Flag,
+		ForceCPUNV12:   *cpuNV12Flag,
+		DisableUDP:     *noUDPFlag,
+		DisableAudio:   *noAudioFlag,
+		IsRelay:        strings.TrimSpace(*relayFlag) != "",
 		CLI:            isCLI,
 		RelayAddress:   strings.TrimSpace(*relayFlag),
 		NoQR:           *noQRFlag,
@@ -485,8 +511,12 @@ func serveConnection(cfg HostConfig, conn net.Conn, secret []byte, relayPrelude 
 	var onFeedbackReq func()
 	var onDecodedACK func(uint64)
 	var fbRequested bool
+	var v18 StreamV18Hooks
+	var hevcReq, cursorReq, udpReq, audioReq bool
 
 	cfgCopy := cfg
+	cfgCopy.IsRelay = relayPrelude != ""
+	cfgCopy.SessionSecret = append([]byte(nil), secret...)
 	cfgCopy.HookStreamControls = func(req func(), ack func(uint64)) {
 		mu.Lock()
 		onFeedbackReq = req
@@ -495,6 +525,24 @@ func serveConnection(cfg HostConfig, conn net.Conn, secret []byte, relayPrelude 
 		mu.Unlock()
 		if pendingReq && req != nil {
 			req()
+		}
+	}
+	cfgCopy.HookV18Controls = func(h StreamV18Hooks) {
+		mu.Lock()
+		v18 = h
+		pHEVC, pCur, pUDP, pAud := hevcReq, cursorReq, udpReq, audioReq
+		mu.Unlock()
+		if pHEVC && h.OnHEVCReq != nil {
+			h.OnHEVCReq()
+		}
+		if pCur && h.OnLocalCursorReq != nil {
+			h.OnLocalCursorReq()
+		}
+		if pUDP && h.OnUDPMediaReq != nil {
+			h.OnUDPMediaReq()
+		}
+		if pAud && h.OnAudioReq != nil {
+			h.OnAudioReq()
 		}
 	}
 
@@ -506,6 +554,9 @@ func serveConnection(cfg HostConfig, conn net.Conn, secret []byte, relayPrelude 
 	}
 	dispatcher := NewInputDispatcher(input.Apply, input.ReleaseAll, allowCheck)
 	defer dispatcher.Close()
+
+	gamepad := OpenViGEmGamepad()
+	defer gamepad.Close()
 
 	var ch *HostChannel
 	ch = NewHostChannel(conn, secret, SessionCallbacks{
@@ -531,6 +582,82 @@ func serveConnection(cfg HostConfig, conn net.Conn, secret []byte, relayPrelude 
 				_ = ch.SendMessage(MsgTypeStatus, EncodeRelativeMouseAccepted())
 			}()
 		},
+		OnVideoCodecHEVCReq: func() {
+			mu.Lock()
+			hevcReq = true
+			fn := v18.OnHEVCReq
+			mu.Unlock()
+			if fn != nil {
+				fn()
+			}
+		},
+		OnLocalCursorReq: func() {
+			mu.Lock()
+			cursorReq = true
+			fn := v18.OnLocalCursorReq
+			mu.Unlock()
+			if fn != nil {
+				fn()
+			}
+		},
+		OnUDPMediaReq: func() {
+			mu.Lock()
+			udpReq = true
+			fn := v18.OnUDPMediaReq
+			mu.Unlock()
+			if fn != nil {
+				fn()
+			}
+		},
+		OnUDPKeyframeReq: func() {
+			mu.Lock()
+			fn := v18.OnUDPKeyframeReq
+			mu.Unlock()
+			if fn != nil {
+				fn()
+			}
+		},
+		OnUDPDisable: func() {
+			mu.Lock()
+			fn := v18.OnUDPDisable
+			mu.Unlock()
+			if fn != nil {
+				fn()
+			}
+		},
+		OnAudioReq: func() {
+			mu.Lock()
+			audioReq = true
+			fn := v18.OnAudioReq
+			mu.Unlock()
+			if fn != nil {
+				fn()
+			}
+		},
+		OnAudioMute: func(muted bool) {
+			mu.Lock()
+			fn := v18.OnAudioMute
+			mu.Unlock()
+			if fn != nil {
+				fn(muted)
+			}
+		},
+		OnGamepadReq: func() {
+			ready := gamepad.Ready()
+			go func() {
+				_ = ch.SendMessage(MsgTypeStatus, EncodeGamepadAccepted(ready))
+			}()
+			hostLogf("8RGP gamepad negotiated (ViGEmBus ready=%v)", ready)
+		},
+		OnGamepadState: func(st GamepadState) {
+			if !allowCheck() {
+				return
+			}
+			_ = gamepad.Apply(st)
+		},
+		OnGamepadReleaseAll: func() {
+			gamepad.ReleaseAll()
+		},
 		OnDecodedACK: func(ts uint64) {
 			mu.Lock()
 			fn := onDecodedACK
@@ -549,6 +676,7 @@ func serveConnection(cfg HostConfig, conn net.Conn, secret []byte, relayPrelude 
 		},
 		OnDisconnect: func(reason string) {
 			dispatcher.ReleaseAll()
+			gamepad.ReleaseAll()
 			stopOnce.Do(func() { close(stopStream) })
 			hostLogf("Session closed: %s", reason)
 			if cfg.OnSessionClosed != nil {

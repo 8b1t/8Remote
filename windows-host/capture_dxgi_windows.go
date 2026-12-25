@@ -125,6 +125,15 @@ type DXGICapturer struct {
 	lastPointerY   int32
 	lastPointerVis bool
 	accessLostRuns int
+
+	localCursorMode bool
+	onCursorUpdate  func(x, y float32, kind LocalCursorKind, visible bool)
+	hasEmittedCur   bool
+	lastEmitX       float32
+	lastEmitY       float32
+	lastEmitKind    LocalCursorKind
+	lastEmitVis     bool
+	gpuProc         *DXGIGPUProcessor
 }
 
 func NewDXGICapturer(maxW, maxH int) (*DXGICapturer, error) {
@@ -141,7 +150,7 @@ func NewDXGICapturer(maxW, maxH int) (*DXGICapturer, error) {
 		0, // default adapter
 		d3dDriverTypeHardware,
 		0, // no software rasterizer
-		d3d11CreateDeviceBGRADefine,
+		d3d11CreateDeviceBGRADefine|d3d11CreateDeviceVideoSupport,
 		0, // default feature levels
 		0,
 		d3d11SDKVersion,
@@ -149,6 +158,21 @@ func NewDXGICapturer(maxW, maxH int) (*DXGICapturer, error) {
 		uintptr(unsafe.Pointer(&featureLevel)),
 		uintptr(unsafe.Pointer(&ctx)),
 	)
+	if hrFailed(hr) || device == nil || ctx == nil {
+		// Retry without video support flag for CPU NV12 fallback compatibility.
+		hr, _, _ = procD3D11CreateDevice.Call(
+			0,
+			d3dDriverTypeHardware,
+			0,
+			d3d11CreateDeviceBGRADefine,
+			0,
+			0,
+			d3d11SDKVersion,
+			uintptr(unsafe.Pointer(&device)),
+			uintptr(unsafe.Pointer(&featureLevel)),
+			uintptr(unsafe.Pointer(&ctx)),
+		)
+	}
 	if hrFailed(hr) || device == nil || ctx == nil {
 		return nil, fmt.Errorf("D3D11CreateDevice failed: 0x%08x", uint32(hr))
 	}
@@ -309,16 +333,223 @@ func (c *DXGICapturer) ensureStagingTexture(desc d3d11Texture2DDesc) error {
 
 func (c *DXGICapturer) Size() (int, int)       { return c.dstW, c.dstH }
 func (c *DXGICapturer) SourceSize() (int, int) { return c.srcW, c.srcH }
-func (c *DXGICapturer) BackendName() string    { return "DXGI Duplication" }
+func (c *DXGICapturer) BackendName() string {
+	if c.gpuProc != nil {
+		return "DXGI Zero-Copy GPU"
+	}
+	return "DXGI Duplication"
+}
+
+func (c *DXGICapturer) SetLocalCursorMode(enabled bool) {
+	c.localCursorMode = enabled
+}
+
+func (c *DXGICapturer) SetOnCursorUpdate(fn func(x, y float32, kind LocalCursorKind, visible bool)) {
+	c.onCursorUpdate = fn
+}
+
+func (c *DXGICapturer) EnableGPUZeroCopy(fps int) (unsafe.Pointer, error) {
+	if c.gpuProc != nil {
+		return c.gpuProc.Manager(), nil
+	}
+	proc, err := NewDXGIGPUProcessor(c.device, c.context, c.srcW, c.srcH, c.dstW, c.dstH, fps)
+	if err != nil {
+		return nil, err
+	}
+	c.gpuProc = proc
+	return proc.Manager(), nil
+}
+
+func (c *DXGICapturer) DisableGPUZeroCopy() {
+	if c.gpuProc != nil {
+		c.gpuProc.Close()
+		c.gpuProc = nil
+	}
+}
+
+func (c *DXGICapturer) maybeEmitCursor() {
+	if !c.localCursorMode || c.onCursorUpdate == nil {
+		return
+	}
+	x, y, kind, vis, ok := QueryWindowsCursor(c.srcW, c.srcH)
+	if !ok {
+		return
+	}
+	if !c.hasEmittedCur || x != c.lastEmitX || y != c.lastEmitY || kind != c.lastEmitKind || vis != c.lastEmitVis {
+		c.hasEmittedCur = true
+		c.lastEmitX = x
+		c.lastEmitY = y
+		c.lastEmitKind = kind
+		c.lastEmitVis = vis
+		c.onCursorUpdate(x, y, kind, vis)
+	}
+}
 
 func (c *DXGICapturer) composeOutputWithCursor() []byte {
 	copy(c.nv12Buf, c.cleanNV12Buf)
-	if c.lastPointerVis {
+	if !c.localCursorMode && c.lastPointerVis {
 		px := int(c.lastPointerX) * c.dstW / c.srcW
 		py := int(c.lastPointerY) * c.dstH / c.srcH
 		DrawNV12Cursor(c.nv12Buf, c.dstW, c.dstH, px, py)
 	}
 	return c.nv12Buf
+}
+
+// CaptureNextGPU acquires a desktop texture and converts it directly on the GPU to an NV12 IMFSample.
+func (c *DXGICapturer) CaptureNextGPU(timeoutMs uint32, forceFrame bool, timestampUs, durationUs uint64) (unsafe.Pointer, int64, error) {
+	if c.gpuProc == nil {
+		return nil, 0, errors.New("GPU zero-copy processor not enabled")
+	}
+	t0 := time.Now()
+	if c.dupl == nil {
+		if err := c.createDuplication(); err != nil {
+			c.accessLostRuns++
+			if c.accessLostRuns > 30 {
+				return nil, 0, err
+			}
+			return nil, 0, errNoNewFrame
+		}
+		c.accessLostRuns = 0
+	}
+
+	deadline := time.Now().Add(time.Duration(timeoutMs) * time.Millisecond)
+	const maxDrain = 8
+	cursorDirty := false
+
+	var desktopRes unsafe.Pointer
+	var frameInfo dxgiOutduplFrameInfo
+	var hr uintptr
+	acquired := false
+	for attempt := 0; attempt < maxDrain; attempt++ {
+		var waitMs uint32
+		if !cursorDirty {
+			rem := time.Until(deadline)
+			if rem > 0 {
+				waitMs = uint32((rem + time.Millisecond - 1) / time.Millisecond)
+			}
+		}
+		frameInfo = dxgiOutduplFrameInfo{}
+		desktopRes = nil
+		hr, _, _ = syscall.SyscallN(
+			comSlot(c.dupl, 8),
+			uintptr(c.dupl),
+			uintptr(waitMs),
+			uintptr(unsafe.Pointer(&frameInfo)),
+			uintptr(unsafe.Pointer(&desktopRes)),
+		)
+		if uint32(hr) == dxgiErrorWaitTime {
+			if cursorDirty {
+				c.maybeEmitCursor()
+			}
+			if forceFrame && c.hasFrame {
+				if sample, ok, err := c.gpuProc.LastSample(timestampUs, durationUs); err == nil && ok {
+					return sample, time.Since(t0).Nanoseconds(), nil
+				}
+			}
+			return nil, 0, errNoNewFrame
+		}
+		if uint32(hr) == dxgiErrorAccessLost {
+			c.accessLostRuns++
+			comRelease(c.dupl)
+			c.dupl = nil
+			if c.accessLostRuns > 30 {
+				return nil, 0, errors.New("DXGI desktop duplication access lost")
+			}
+			if err := c.createDuplication(); err != nil {
+				return nil, 0, errNoNewFrame
+			}
+			c.accessLostRuns = 0
+			return nil, 0, errNoNewFrame
+		}
+		if hrFailed(hr) {
+			return nil, 0, fmt.Errorf("AcquireNextFrame failed: 0x%08x", uint32(hr))
+		}
+		c.accessLostRuns = 0
+
+		if frameInfo.lastMouseUpdateTime != 0 {
+			vis := frameInfo.pointerPosition.visible != 0
+			x := frameInfo.pointerPosition.x
+			y := frameInfo.pointerPosition.y
+			if cursorStateChanged(c.lastPointerVis, c.lastPointerX, c.lastPointerY, vis, x, y) {
+				cursorDirty = true
+			}
+			c.lastPointerX = x
+			c.lastPointerY = y
+			c.lastPointerVis = vis
+			c.maybeEmitCursor()
+		}
+
+		desktopUpdated := frameInfo.lastPresentTime != 0 || !c.hasFrame
+		if !desktopUpdated {
+			if desktopRes != nil {
+				comRelease(desktopRes)
+				desktopRes = nil
+			}
+			_, _, _ = syscall.SyscallN(comSlot(c.dupl, 14), uintptr(c.dupl))
+			if attempt+1 < maxDrain && (cursorDirty || time.Now().Before(deadline)) {
+				continue
+			}
+			if forceFrame && c.hasFrame {
+				if sample, ok, err := c.gpuProc.LastSample(timestampUs, durationUs); err == nil && ok {
+					return sample, time.Since(t0).Nanoseconds(), nil
+				}
+			}
+			return nil, 0, errNoNewFrame
+		}
+		acquired = true
+		break
+	}
+	if !acquired {
+		if forceFrame && c.hasFrame {
+			if sample, ok, err := c.gpuProc.LastSample(timestampUs, durationUs); err == nil && ok {
+				return sample, time.Since(t0).Nanoseconds(), nil
+			}
+		}
+		return nil, 0, errNoNewFrame
+	}
+
+	frameAcquired := true
+	releaseFrame := func() {
+		if frameAcquired {
+			frameAcquired = false
+			_, _, _ = syscall.SyscallN(comSlot(c.dupl, 14), uintptr(c.dupl))
+		}
+	}
+	defer releaseFrame()
+
+	if desktopRes == nil {
+		return nil, 0, errNoNewFrame
+	}
+
+	var tex unsafe.Pointer
+	hr, _, _ = syscall.SyscallN(
+		comSlot(desktopRes, 0),
+		uintptr(desktopRes),
+		uintptr(unsafe.Pointer(&iidID3D11Texture2D)),
+		uintptr(unsafe.Pointer(&tex)),
+	)
+	if hrFailed(hr) || tex == nil {
+		comRelease(desktopRes)
+		return nil, 0, fmt.Errorf("QueryInterface(ID3D11Texture2D) failed: 0x%08x", uint32(hr))
+	}
+
+	var texDesc d3d11Texture2DDesc
+	_, _, _ = syscall.SyscallN(comSlot(tex, 10), uintptr(tex), uintptr(unsafe.Pointer(&texDesc)))
+	if int(texDesc.width) != c.srcW || int(texDesc.height) != c.srcH {
+		comRelease(tex)
+		comRelease(desktopRes)
+		return nil, 0, fmt.Errorf("display resolution changed (%dx%d -> %dx%d)", c.srcW, c.srcH, texDesc.width, texDesc.height)
+	}
+
+	sample, err := c.gpuProc.ConvertToSample(tex, timestampUs, durationUs)
+	comRelease(tex)
+	comRelease(desktopRes)
+	releaseFrame()
+	if err != nil {
+		return nil, 0, err
+	}
+	c.hasFrame = true
+	return sample, time.Since(t0).Nanoseconds(), nil
 }
 
 func (c *DXGICapturer) CaptureNext(timeoutMs uint32, forceFrame bool) ([]byte, int64, int64, error) {
@@ -360,6 +591,13 @@ func (c *DXGICapturer) CaptureNext(timeoutMs uint32, forceFrame bool) ([]byte, i
 			uintptr(unsafe.Pointer(&desktopRes)),
 		)
 		if uint32(hr) == dxgiErrorWaitTime {
+			if cursorDirty && c.localCursorMode {
+				c.maybeEmitCursor()
+				if forceFrame && c.hasFrame {
+					return c.composeOutputWithCursor(), time.Since(t0).Nanoseconds(), 0, nil
+				}
+				return nil, 0, 0, errNoNewFrame
+			}
 			if (cursorDirty || forceFrame) && c.hasFrame {
 				return c.composeOutputWithCursor(), time.Since(t0).Nanoseconds(), 0, nil
 			}
@@ -394,6 +632,7 @@ func (c *DXGICapturer) CaptureNext(timeoutMs uint32, forceFrame bool) ([]byte, i
 			c.lastPointerX = x
 			c.lastPointerY = y
 			c.lastPointerVis = vis
+			c.maybeEmitCursor()
 		}
 
 		desktopUpdated := frameInfo.lastPresentTime != 0 || !c.hasFrame
@@ -405,6 +644,12 @@ func (c *DXGICapturer) CaptureNext(timeoutMs uint32, forceFrame bool) ([]byte, i
 			_, _, _ = syscall.SyscallN(comSlot(c.dupl, 14), uintptr(c.dupl)) // ReleaseFrame
 			if attempt+1 < maxDrain && (cursorDirty || time.Now().Before(deadline)) {
 				continue
+			}
+			if cursorDirty && c.localCursorMode {
+				if forceFrame && c.hasFrame {
+					return c.composeOutputWithCursor(), time.Since(t0).Nanoseconds(), 0, nil
+				}
+				return nil, 0, 0, errNoNewFrame
 			}
 			if (cursorDirty || forceFrame) && c.hasFrame {
 				return c.composeOutputWithCursor(), time.Since(t0).Nanoseconds(), 0, nil
@@ -495,6 +740,10 @@ func (c *DXGICapturer) CaptureNext(timeoutMs uint32, forceFrame bool) ([]byte, i
 }
 
 func (c *DXGICapturer) Close() {
+	if c.gpuProc != nil {
+		c.gpuProc.Close()
+		c.gpuProc = nil
+	}
 	if c.stagingTex != nil {
 		comRelease(c.stagingTex)
 		c.stagingTex = nil

@@ -75,6 +75,8 @@ final class InputHarness {
     var scrollAnchor: CGPoint?
     var scrollModifiers: UInt64?
     var lastScrollTime: TimeInterval?
+    var mouseRemX = 0.0
+    var mouseRemY = 0.0
     var keys = Set<UInt16>()
     var backspaceDownOnWire = false
     var buttons: [Int] = []

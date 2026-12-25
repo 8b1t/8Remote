@@ -97,6 +97,8 @@ final class HostInput {
     private var scrollAnchor: CGPoint?
     private var scrollModifiers: UInt64?
     private var lastScrollTime: TimeInterval?
+    private var mouseRemX = 0.0
+    private var mouseRemY = 0.0
     private var keys = Set<UInt16>()
     private var backspaceDownOnWire = false
     private var buttons: [Int] = []
@@ -155,13 +157,48 @@ final class HostInput {
         if message.kind != "scroll" { resetScrollCarry() }
         switch message.kind {
         case "move":
+            mouseRemX = 0
+            mouseRemY = 0
             if let button = buttons.last {
                 mouse(button: button, phase: .drag, flags: flags)
             } else if let event = mouseEvent(.mouseMoved, button: .left) {
                 event.flags = flags
                 post(event)
             }
+        case "relativeMove":
+            mouseRemX += message.dx ?? 0
+            mouseRemY += message.dy ?? 0
+            let ix = Int64(mouseRemX.rounded(.towardZero))
+            let iy = Int64(mouseRemY.rounded(.towardZero))
+            mouseRemX -= Double(ix)
+            mouseRemY -= Double(iy)
+            guard ix != 0 || iy != 0 else { return true }
+            let maxX = bounds.minX + max(0, bounds.width - 1)
+            let maxY = bounds.minY + max(0, bounds.height - 1)
+            point = CGPoint(x: min(max(point.x + CGFloat(ix), bounds.minX), maxX),
+                            y: min(max(point.y + CGFloat(iy), bounds.minY), maxY))
+            let event: CGEvent?
+            if let button = buttons.last {
+                let (mb, mt): (CGMouseButton, CGEventType) = switch button {
+                case 1: (.right, .rightMouseDragged)
+                case 2: (.center, .otherMouseDragged)
+                default: (.left, .leftMouseDragged)
+                }
+                event = mouseEvent(mt, button: mb)
+            } else {
+                event = mouseEvent(.mouseMoved, button: .left)
+            }
+            if let event {
+                event.flags = flags
+                event.setIntegerValueField(.mouseEventDeltaX, value: ix)
+                event.setIntegerValueField(.mouseEventDeltaY, value: iy)
+                post(event)
+            }
         case "down":
+            if message.x != nil && message.y != nil {
+                mouseRemX = 0
+                mouseRemY = 0
+            }
             guard let button = message.button, !buttons.contains(button) else { return true }
             let now = ProcessInfo.processInfo.systemUptime
             let count: Int
@@ -181,6 +218,10 @@ final class HostInput {
             lastClick = Click(button: button, time: now, point: point, count: count)
             buttons.append(button)
         case "up":
+            if message.x != nil && message.y != nil {
+                mouseRemX = 0
+                mouseRemY = 0
+            }
             guard let button = message.button, buttons.contains(button) else { return true }
             // A release macOS could not create stays held, so releaseAll tries it again.
             guard mouse(button: button, phase: .up, flags: flags) != .failed else { return false }
@@ -283,6 +324,8 @@ final class HostInput {
     @discardableResult
     func releaseAll() -> Bool {
         resetScrollCarry()
+        mouseRemX = 0
+        mouseRemY = 0
         lastClick = nil
         var released = true
         for code in keys.sorted() {

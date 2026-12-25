@@ -2601,7 +2601,8 @@ final class HostSession: ObservableObject {
         var admittedLocalRouteRequest = false
         var admittedLocalCursorRequest = false
         var admittedCodecRequest = false
-        channel.onPing = { [weak self] data in
+        var admittedRelativeMouseRequest = false
+        channel.onPing = { [weak self, weak channel] data in
             if !admittedLocalRouteRequest, LocalRouteControl.matches(data),
                let request = try? LocalRouteControl.decode(data), case .request = request {
                 admittedLocalRouteRequest = true
@@ -2638,6 +2639,12 @@ final class HostSession: ObservableObject {
                         self.capture?.setCodec(.hevc)
                     }
                 }
+                return
+            }
+            if !admittedRelativeMouseRequest, RelativeMouseControl.matches(data),
+               let request = try? RelativeMouseControl.decode(data), case .request = request {
+                admittedRelativeMouseRequest = true
+                channel?.send(.status(RelativeMouseControl.accepted.encode()))
             }
         }
         channel.onHostInputReadResume = { inputDelivery.resumeReading() }

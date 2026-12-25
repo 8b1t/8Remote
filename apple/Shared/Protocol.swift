@@ -1,5 +1,6 @@
 import Foundation
 import CoreGraphics
+import CryptoKit
 import Security
 import Darwin
 
@@ -254,8 +255,476 @@ enum RelativeMouseControl: Equatable, Sendable {
     }
 }
 
+/// Request inside an authenticated ping; offer/active/keyframeRequest/disable inside encrypted status.
+/// Used only on direct non-relay sessions; legacy peers echo the ping and stay on TCP video.
+enum UDPMediaControl: Equatable, Sendable {
+    case request
+    case offer(port: UInt16, sessionID: Data)
+    case active(port: UInt16)
+    case keyframeRequest
+    case disable
+
+    private static let magic = Data([0x38, 0x52, 0x55, 0x44]) // 8RUD
+
+    static func matches(_ data: Data) -> Bool { data.starts(with: magic) }
+
+    func encode() throws -> Data {
+        var data = Self.magic
+        data.append(1) // version 1
+        switch self {
+        case .request:
+            data.append(1)
+        case .offer(let port, let sessionID):
+            guard port > 0, sessionID.count == 16 else {
+                throw RemoteError.invalid("Invalid UDP media offer.")
+            }
+            data.append(2)
+            data.appendBE(port)
+            data.append(sessionID)
+        case .active(let port):
+            guard port > 0 else {
+                throw RemoteError.invalid("Invalid UDP media port.")
+            }
+            data.append(3)
+            data.appendBE(port)
+        case .keyframeRequest:
+            data.append(4)
+        case .disable:
+            data.append(5)
+        }
+        return data
+    }
+
+    static func decode(_ data: Data) throws -> Self {
+        guard (6...24).contains(data.count), matches(data) else {
+            throw RemoteError.invalid("Invalid UDP media control message.")
+        }
+        let bytes = [UInt8](data)
+        guard bytes[4] == 1 else { throw RemoteError.invalid("Unsupported UDP media version.") }
+        switch bytes[5] {
+        case 1:
+            guard bytes.count == 6 else { throw RemoteError.invalid("Invalid UDP media request.") }
+            return .request
+        case 2:
+            guard bytes.count == 24 else { throw RemoteError.invalid("Invalid UDP media offer size.") }
+            let port = UInt16(bytes[6]) << 8 | UInt16(bytes[7])
+            guard port > 0 else { throw RemoteError.invalid("Invalid UDP media offer port.") }
+            return .offer(port: port, sessionID: Data(bytes[8..<24]))
+        case 3:
+            guard bytes.count == 8 else { throw RemoteError.invalid("Invalid UDP media active size.") }
+            let port = UInt16(bytes[6]) << 8 | UInt16(bytes[7])
+            guard port > 0 else { throw RemoteError.invalid("Invalid UDP media active port.") }
+            return .active(port: port)
+        case 4:
+            guard bytes.count == 6 else { throw RemoteError.invalid("Invalid UDP keyframe request.") }
+            return .keyframeRequest
+        case 5:
+            guard bytes.count == 6 else { throw RemoteError.invalid("Invalid UDP disable message.") }
+            return .disable
+        default:
+            throw RemoteError.invalid("Unknown UDP media command.")
+        }
+    }
+}
+
+/// Production AEAD fragment codec with single-shard XOR FEC for hybrid UDP P-frames.
+/// Key is HKDF-SHA256(secret, salt=sessionID, info="8Remote/UDPMedia/v1/<dir>").
+/// frameID 1 is reserved for the viewer-to-host probe; video P-frames use (gopID << 32) | pIndex.
+enum UDPMediaCodec {
+    static let maximumWireBytes = 1200
+    static let maximumFrameBytes = 2 * 1024 * 1024
+    static let maximumPartialFrames = 4
+    static let expiryNanoseconds: UInt64 = 35_000_000
+    static let replayWindow = 4096
+    static let payloadBytes = 1140
+    static let probeFrameID: UInt64 = 1
+    private static let headerBytes = 32
+    private static let magic = Data([0x38, 0x52, 0x44, 0x47, 1]) // 8RDG v1
+
+    enum Direction: UInt8, Sendable { case hostToViewer = 1, viewerToHost = 2 }
+    enum Failure: Error { case invalid, authentication, replay, exhausted, capacity }
+
+    struct Fragment: Sendable {
+        let frameID: UInt64
+        let index: Int
+        let count: Int
+        let totalBytes: Int
+        let payload: Data
+    }
+
+    static func makeFrameID(gopID: UInt32, pIndex: UInt32) -> UInt64 {
+        (UInt64(gopID) << 32) | UInt64(pIndex)
+    }
+
+    static func splitFrameID(_ frameID: UInt64) -> (gopID: UInt32, pIndex: UInt32) {
+        (UInt32(frameID >> 32), UInt32(frameID & 0xffffffff))
+    }
+
+    private static func deriveKey(secret: Data, sessionID: Data, direction: Direction) throws -> SymmetricKey {
+        guard secret.count == 32, sessionID.count == 16 else { throw Failure.invalid }
+        return HKDF<SHA256>.deriveKey(
+            inputKeyMaterial: SymmetricKey(data: secret),
+            salt: sessionID,
+            info: Data("8Remote/UDPMedia/v1/\(direction.rawValue)".utf8),
+            outputByteCount: 32
+        )
+    }
+
+    struct Sealer {
+        private let key: SymmetricKey
+        private let direction: Direction
+        private var sequence: UInt64
+        private var exhausted = false
+
+        init(secret: Data, sessionID: Data, direction: Direction, initialSequence: UInt64 = 0) throws {
+            key = try UDPMediaCodec.deriveKey(secret: secret, sessionID: sessionID, direction: direction)
+            self.direction = direction
+            sequence = initialSequence
+        }
+
+        mutating func seal(frameID: UInt64, payload: Data, addParity: Bool = false) throws -> [Data] {
+            guard frameID > 0, !payload.isEmpty, payload.count <= maximumFrameBytes else { throw Failure.invalid }
+            let count = (payload.count + payloadBytes - 1) / payloadBytes
+            let includesParity = addParity && count >= 2
+            let wireCount = count + (includesParity ? 1 : 0)
+            guard !exhausted, UInt64(wireCount - 1) <= UInt64.max - sequence else { throw Failure.exhausted }
+            var result: [Data] = []
+            result.reserveCapacity(wireCount)
+            var parity = Data(count: includesParity ? payloadBytes : 0)
+            for index in 0..<wireCount {
+                let start = index * payloadBytes
+                let part: Data
+                if index == count {
+                    part = parity
+                } else {
+                    part = payload.subdata(in: start..<min(start + payloadBytes, payload.count))
+                    if includesParity { UDPMediaCodec.xor(part, into: &parity) }
+                }
+                var header = magic
+                header.append(direction.rawValue)
+                append(sequence, to: &header)
+                append(frameID, to: &header)
+                append(UInt16(index), to: &header)
+                append(UInt16(count), to: &header)
+                append(UInt32(payload.count), to: &header)
+                append(UInt16(part.count), to: &header)
+                var nonce = Data(repeating: 0, count: 4)
+                append(sequence, to: &nonce)
+                let box = try ChaChaPoly.seal(part, using: key, nonce: ChaChaPoly.Nonce(data: nonce), authenticating: header)
+                result.append(header + box.ciphertext + box.tag)
+                if sequence == .max { exhausted = true } else { sequence += 1 }
+            }
+            return result
+        }
+    }
+
+    struct Opener {
+        private let key: SymmetricKey
+        private let direction: Direction
+        private let permitsParity: Bool
+        private var highest: UInt64?
+        private var seen = [UInt64?](repeating: nil, count: replayWindow)
+
+        init(secret: Data, sessionID: Data, direction: Direction, permitsParity: Bool = false) throws {
+            key = try UDPMediaCodec.deriveKey(secret: secret, sessionID: sessionID, direction: direction)
+            self.direction = direction
+            self.permitsParity = permitsParity
+        }
+
+        mutating func open(_ wire: Data) throws -> Fragment {
+            guard wire.count > headerBytes + 16, wire.count <= maximumWireBytes,
+                  wire.prefix(5) == magic, wire[wire.startIndex + 5] == direction.rawValue else {
+                throw Failure.invalid
+            }
+            let normalized = Data(wire)
+            let sequence: UInt64 = read(normalized, at: 6)
+            let frame: UInt64 = read(normalized, at: 14)
+            let index = Int(read(normalized, at: 22) as UInt16)
+            let count = Int(read(normalized, at: 24) as UInt16)
+            let total = Int(read(normalized, at: 26) as UInt32)
+            let size = Int(read(normalized, at: 30) as UInt16)
+            guard frame > 0, total > 0, total <= maximumFrameBytes,
+                  count == (total + payloadBytes - 1) / payloadBytes,
+                  index < count || (permitsParity && count >= 2 && index == count),
+                  size == (index == count ? payloadBytes : min(payloadBytes, total - index * payloadBytes)),
+                  normalized.count == headerBytes + size + 16 else { throw Failure.invalid }
+            if let highest, sequence <= highest && highest - sequence >= UInt64(replayWindow) { throw Failure.replay }
+            let slot = Int(sequence % UInt64(replayWindow))
+            guard seen[slot] != sequence else { throw Failure.replay }
+            var nonce = Data(repeating: 0, count: 4)
+            append(sequence, to: &nonce)
+            let payload: Data
+            do {
+                let box = try ChaChaPoly.SealedBox(
+                    nonce: ChaChaPoly.Nonce(data: nonce),
+                    ciphertext: normalized.subdata(in: headerBytes..<(normalized.count - 16)),
+                    tag: normalized.suffix(16)
+                )
+                payload = try ChaChaPoly.open(box, using: key, authenticating: normalized.prefix(headerBytes))
+            } catch { throw Failure.authentication }
+            highest = max(highest ?? sequence, sequence)
+            seen[slot] = sequence
+            return Fragment(frameID: frame, index: index, count: count, totalBytes: total, payload: payload)
+        }
+    }
+
+    struct Reassembler {
+        private struct Partial {
+            let started: UInt64
+            let count: Int
+            let total: Int
+            var fragments: [Int: Data] = [:]
+            var parity: Data?
+        }
+        private var partials: [UInt64: Partial] = [:]
+        private var highestFrame: UInt64?
+        private var retired = [UInt64?](repeating: nil, count: replayWindow)
+        private var lastNow: UInt64?
+        private(set) var expiredFrameCount = 0
+        private(set) var parityRecoveredCount = 0
+        private(set) var lastParityRecoveryFrameID: UInt64?
+        var partialFrameCount: Int { partials.count }
+
+        mutating func expire(at now: UInt64) throws {
+            guard lastNow.map({ now >= $0 }) ?? true else { throw Failure.invalid }
+            lastNow = now
+            for (id, partial) in partials where now - partial.started >= expiryNanoseconds {
+                partials.removeValue(forKey: id)
+                if highestFrame.map({ $0 >= id && $0 - id < UInt64(replayWindow) }) ?? true {
+                    retired[Int(id % UInt64(replayWindow))] = id
+                }
+                if expiredFrameCount < Int.max { expiredFrameCount += 1 }
+            }
+        }
+
+        mutating func reset() {
+            partials.removeAll()
+        }
+
+        mutating func assemble(_ fragment: Fragment, at now: UInt64) throws -> Data? {
+            lastParityRecoveryFrameID = nil
+            try expire(at: now)
+            let id = fragment.frameID
+            guard id > 0, fragment.totalBytes > 0, fragment.totalBytes <= maximumFrameBytes,
+                  fragment.count == (fragment.totalBytes + payloadBytes - 1) / payloadBytes,
+                  fragment.index >= 0, fragment.index <= fragment.count,
+                  fragment.index != fragment.count || fragment.count >= 2,
+                  fragment.payload.count == (fragment.index == fragment.count ? payloadBytes : min(payloadBytes, fragment.totalBytes - fragment.index * payloadBytes))
+            else { throw Failure.invalid }
+            if let highestFrame, id <= highestFrame && highestFrame - id >= UInt64(replayWindow) { throw Failure.replay }
+            let retiredSlot = Int(id % UInt64(replayWindow))
+            guard retired[retiredSlot] != id else { throw Failure.replay }
+            highestFrame = max(highestFrame ?? id, id)
+            if partials[id] == nil {
+                if partials.count >= maximumPartialFrames {
+                    if let oldest = partials.min(by: { $0.value.started < $1.value.started })?.key {
+                        partials.removeValue(forKey: oldest)
+                        if highestFrame.map({ $0 >= oldest && $0 - oldest < UInt64(replayWindow) }) ?? true {
+                            retired[Int(oldest % UInt64(replayWindow))] = oldest
+                        }
+                        if expiredFrameCount < Int.max { expiredFrameCount += 1 }
+                    } else {
+                        throw Failure.capacity
+                    }
+                }
+                partials[id] = Partial(started: now, count: fragment.count, total: fragment.totalBytes)
+            }
+            guard partials[id]?.count == fragment.count, partials[id]?.total == fragment.totalBytes,
+                  partials[id]?.fragments[fragment.index] == nil,
+                  fragment.index != fragment.count || partials[id]?.parity == nil else { throw Failure.invalid }
+            var partial = partials.removeValue(forKey: id)!
+            if fragment.index == fragment.count { partial.parity = fragment.payload }
+            else { partial.fragments[fragment.index] = fragment.payload }
+            if partial.fragments.count == partial.count - 1, var recovered = partial.parity {
+                let missing = (0..<partial.count).first { partial.fragments[$0] == nil }!
+                for shard in partial.fragments.values {
+                    UDPMediaCodec.xor(shard, into: &recovered)
+                }
+                let size = min(payloadBytes, partial.total - missing * payloadBytes)
+                partial.fragments[missing] = Data(recovered.prefix(size))
+                lastParityRecoveryFrameID = id
+                if parityRecoveredCount < Int.max { parityRecoveredCount += 1 }
+            }
+            if partial.fragments.count == partial.count {
+                var output = Data()
+                output.reserveCapacity(partial.total)
+                for index in 0..<partial.count { output.append(partial.fragments[index]!) }
+                partials.removeValue(forKey: id)
+                retired[retiredSlot] = id
+                return output
+            }
+            partials[id] = partial
+            return nil
+        }
+    }
+
+    private static func xor(_ source: Data, into target: inout Data) {
+        precondition(source.count <= target.count && target.count <= payloadBytes)
+        target.withUnsafeMutableBytes { dstBytes in
+            source.withUnsafeBytes { srcBytes in
+                let dst = dstBytes.bindMemory(to: UInt8.self)
+                let src = srcBytes.bindMemory(to: UInt8.self)
+                for offset in 0..<src.count { dst[offset] ^= src[offset] }
+            }
+        }
+    }
+
+    private static func append<T: FixedWidthInteger>(_ value: T, to data: inout Data) {
+        var v = value.bigEndian
+        withUnsafeBytes(of: &v) { data.append(contentsOf: $0) }
+    }
+
+    private static func read<T: FixedWidthInteger>(_ data: Data, at offset: Int) -> T {
+        data.dropFirst(offset).prefix(MemoryLayout<T>.size).reduce(T.zero) { ($0 << 8) | T($1) }
+    }
+}
+
+/// Low-latency PCM16 loopback audio carried inside encrypted status payloads (8RAU v1).
+enum AudioControl: Equatable, Sendable {
+    case request
+    case accepted(sampleRate: UInt32, channels: UInt8, bitsPerSample: UInt8)
+    case pcm(seq: UInt32, data: Data)
+    case mute(Bool)
+
+    static let maximumPCMBytes = 8192
+    private static let magic = Data([0x38, 0x52, 0x41, 0x55]) // 8RAU
+
+    static func matches(_ data: Data) -> Bool { data.starts(with: magic) }
+
+    func encode() throws -> Data {
+        var data = Self.magic
+        data.append(1) // version 1
+        switch self {
+        case .request:
+            data.append(1)
+        case .accepted(let sampleRate, let channels, let bitsPerSample):
+            guard sampleRate == 48_000, channels == 2, bitsPerSample == 16 else {
+                throw RemoteError.invalid("Unsupported audio format.")
+            }
+            data.append(2)
+            data.appendBE(sampleRate)
+            data.append(channels)
+            data.append(bitsPerSample)
+        case .pcm(let seq, let pcm):
+            guard !pcm.isEmpty, pcm.count <= Self.maximumPCMBytes, pcm.count % 4 == 0 else {
+                throw RemoteError.invalid("Invalid PCM audio payload.")
+            }
+            data.append(3)
+            data.appendBE(seq)
+            data.append(pcm)
+        case .mute(let muted):
+            data.append(4)
+            data.append(muted ? 1 : 0)
+        }
+        return data
+    }
+
+    static func decode(_ data: Data) throws -> Self {
+        guard (6...(10 + maximumPCMBytes)).contains(data.count), matches(data) else {
+            throw RemoteError.invalid("Invalid audio control message.")
+        }
+        let bytes = [UInt8](data)
+        guard bytes[4] == 1 else { throw RemoteError.invalid("Unsupported audio control version.") }
+        switch bytes[5] {
+        case 1:
+            guard bytes.count == 6 else { throw RemoteError.invalid("Invalid audio request.") }
+            return .request
+        case 2:
+            guard bytes.count == 12 else { throw RemoteError.invalid("Invalid audio accepted size.") }
+            let rate = UInt32(bytes[6]) << 24 | UInt32(bytes[7]) << 16 | UInt32(bytes[8]) << 8 | UInt32(bytes[9])
+            let channels = bytes[10]
+            let bits = bytes[11]
+            guard rate == 48_000, channels == 2, bits == 16 else {
+                throw RemoteError.invalid("Unsupported audio format.")
+            }
+            return .accepted(sampleRate: rate, channels: channels, bitsPerSample: bits)
+        case 3:
+            guard bytes.count > 10 else { throw RemoteError.invalid("Empty PCM audio packet.") }
+            let pcmLen = bytes.count - 10
+            guard pcmLen <= maximumPCMBytes, pcmLen % 4 == 0 else {
+                throw RemoteError.invalid("Invalid PCM audio length.")
+            }
+            let seq = UInt32(bytes[6]) << 24 | UInt32(bytes[7]) << 16 | UInt32(bytes[8]) << 8 | UInt32(bytes[9])
+            return .pcm(seq: seq, data: Data(bytes[10...]))
+        case 4:
+            guard bytes.count == 7, bytes[6] <= 1 else { throw RemoteError.invalid("Invalid audio mute flag.") }
+            return .mute(bytes[6] == 1)
+        default:
+            throw RemoteError.invalid("Unknown audio control command.")
+        }
+    }
+}
+
+/// Virtual Xbox 360 gamepad forwarding carried inside encrypted ping/status payloads (8RGP v1).
+enum GamepadControl: Equatable, Sendable {
+    case request
+    case accepted(backendReady: Bool)
+    case state(slot: UInt8, buttons: UInt16, leftTrigger: UInt8, rightTrigger: UInt8,
+               lx: Int16, ly: Int16, rx: Int16, ry: Int16)
+    case releaseAll
+
+    private static let magic = Data([0x38, 0x52, 0x47, 0x50]) // 8RGP
+
+    static func matches(_ data: Data) -> Bool { data.starts(with: magic) }
+
+    func encode() throws -> Data {
+        var data = Self.magic
+        data.append(1) // version 1
+        switch self {
+        case .request:
+            data.append(1)
+        case .accepted(let ready):
+            data.append(2)
+            data.append(ready ? 1 : 0)
+        case .state(let slot, let buttons, let lt, let rt, let lx, let ly, let rx, let ry):
+            guard slot < 4 else { throw RemoteError.invalid("Invalid gamepad slot.") }
+            data.append(3)
+            data.append(slot)
+            data.appendBE(buttons)
+            data.append(lt)
+            data.append(rt)
+            data.appendBE(lx)
+            data.appendBE(ly)
+            data.appendBE(rx)
+            data.appendBE(ry)
+        case .releaseAll:
+            data.append(4)
+        }
+        return data
+    }
+
+    static func decode(_ data: Data) throws -> Self {
+        guard (6...19).contains(data.count), matches(data) else {
+            throw RemoteError.invalid("Invalid gamepad control message.")
+        }
+        let bytes = [UInt8](data)
+        guard bytes[4] == 1 else { throw RemoteError.invalid("Unsupported gamepad control version.") }
+        switch bytes[5] {
+        case 1:
+            guard bytes.count == 6 else { throw RemoteError.invalid("Invalid gamepad request.") }
+            return .request
+        case 2:
+            guard bytes.count == 7, bytes[6] <= 1 else { throw RemoteError.invalid("Invalid gamepad accepted.") }
+            return .accepted(backendReady: bytes[6] == 1)
+        case 3:
+            guard bytes.count == 19, bytes[6] < 4 else { throw RemoteError.invalid("Invalid gamepad state.") }
+            let buttons = UInt16(bytes[7]) << 8 | UInt16(bytes[8])
+            let lx = Int16(bitPattern: UInt16(bytes[11]) << 8 | UInt16(bytes[12]))
+            let ly = Int16(bitPattern: UInt16(bytes[13]) << 8 | UInt16(bytes[14]))
+            let rx = Int16(bitPattern: UInt16(bytes[15]) << 8 | UInt16(bytes[16]))
+            let ry = Int16(bitPattern: UInt16(bytes[17]) << 8 | UInt16(bytes[18]))
+            return .state(slot: bytes[6], buttons: buttons, leftTrigger: bytes[9], rightTrigger: bytes[10],
+                          lx: lx, ly: ly, rx: rx, ry: ry)
+        case 4:
+            guard bytes.count == 6 else { throw RemoteError.invalid("Invalid gamepad releaseAll.") }
+            return .releaseAll
+        default:
+            throw RemoteError.invalid("Unknown gamepad control command.")
+        }
+    }
+}
+
 #if DEBUG
-import CryptoKit
 
 // BEGIN DirectLANTestAddress
 /// An explicit private literal for a diagnostic transport override, never a saved credential.

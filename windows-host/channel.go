@@ -13,13 +13,23 @@ import (
 )
 
 type SessionCallbacks struct {
-	OnReady            func()
-	OnRelayWait        func()
-	OnInput            func(InputMessage)
-	OnFeedbackReq      func()
-	OnRelativeMouseReq func()
-	OnDecodedACK       func(timestampUs uint64)
-	OnDisconnect       func(reason string)
+	OnReady             func()
+	OnRelayWait         func()
+	OnInput             func(InputMessage)
+	OnFeedbackReq       func()
+	OnRelativeMouseReq  func()
+	OnVideoCodecHEVCReq func()
+	OnLocalCursorReq    func()
+	OnUDPMediaReq       func()
+	OnUDPKeyframeReq    func()
+	OnUDPDisable        func()
+	OnAudioReq          func()
+	OnAudioMute         func(muted bool)
+	OnGamepadReq        func()
+	OnGamepadState      func(GamepadState)
+	OnGamepadReleaseAll func()
+	OnDecodedACK        func(timestampUs uint64)
+	OnDisconnect        func(reason string)
 }
 
 type HostChannel struct {
@@ -47,6 +57,19 @@ func NewHostChannel(conn net.Conn, secret []byte, cb SessionCallbacks) *HostChan
 		pongCh:   make(chan []byte, 4),
 		pongStop: make(chan struct{}),
 	}
+}
+
+func (c *HostChannel) RemoteIP() net.IP {
+	if c.conn == nil || c.conn.RemoteAddr() == nil {
+		return nil
+	}
+	if tcp, ok := c.conn.RemoteAddr().(*net.TCPAddr); ok && tcp.IP != nil {
+		if v4 := tcp.IP.To4(); v4 != nil {
+			return append(net.IP(nil), v4...)
+		}
+		return append(net.IP(nil), tcp.IP...)
+	}
+	return nil
 }
 
 func (c *HostChannel) Close(reason string) {
@@ -190,6 +213,11 @@ func (c *HostChannel) Run(relayPrelude string) {
 
 	readyReceived := false
 	admittedRelativeMouseReq := false
+	admittedHEVCReq := false
+	admittedLocalCursorReq := false
+	admittedUDPMediaReq := false
+	admittedAudioReq := false
+	admittedGamepadReq := false
 	for {
 		if !readyReceived {
 			_ = c.conn.SetReadDeadline(time.Now().Add(8 * time.Second))
@@ -236,6 +264,21 @@ func (c *HostChannel) Run(relayPrelude string) {
 			if !admittedRelativeMouseReq && IsRelativeMouseRequest(body) && c.cb.OnRelativeMouseReq != nil {
 				admittedRelativeMouseReq = true
 				c.cb.OnRelativeMouseReq()
+			} else if !admittedHEVCReq && IsVideoCodecHEVCRequest(body) && c.cb.OnVideoCodecHEVCReq != nil {
+				admittedHEVCReq = true
+				c.cb.OnVideoCodecHEVCReq()
+			} else if !admittedLocalCursorReq && IsLocalCursorRequest(body) && c.cb.OnLocalCursorReq != nil {
+				admittedLocalCursorReq = true
+				c.cb.OnLocalCursorReq()
+			} else if !admittedUDPMediaReq && IsUDPMediaRequest(body) && c.cb.OnUDPMediaReq != nil {
+				admittedUDPMediaReq = true
+				c.cb.OnUDPMediaReq()
+			} else if !admittedAudioReq && IsAudioRequest(body) && c.cb.OnAudioReq != nil {
+				admittedAudioReq = true
+				c.cb.OnAudioReq()
+			} else if !admittedGamepadReq && IsGamepadRequest(body) && c.cb.OnGamepadReq != nil {
+				admittedGamepadReq = true
+				c.cb.OnGamepadReq()
 			}
 			// Enqueue pong non-blockingly so TCP writes never stall decoded-ACK reads.
 			cp := append([]byte(nil), body...)
@@ -279,6 +322,26 @@ func (c *HostChannel) Run(relayPrelude string) {
 				default:
 					c.Close("unexpected video feedback from viewer")
 					return
+				}
+			} else if IsUDPMediaKeyframeRequest(body) {
+				if c.cb.OnUDPKeyframeReq != nil {
+					c.cb.OnUDPKeyframeReq()
+				}
+			} else if IsUDPMediaDisable(body) {
+				if c.cb.OnUDPDisable != nil {
+					c.cb.OnUDPDisable()
+				}
+			} else if muted, ok := DecodeAudioMute(body); ok {
+				if c.cb.OnAudioMute != nil {
+					c.cb.OnAudioMute(muted)
+				}
+			} else if st, ok := DecodeGamepadState(body); ok {
+				if c.cb.OnGamepadState != nil {
+					c.cb.OnGamepadState(st)
+				}
+			} else if IsGamepadReleaseAll(body) {
+				if c.cb.OnGamepadReleaseAll != nil {
+					c.cb.OnGamepadReleaseAll()
 				}
 			}
 		case MsgTypeInput:

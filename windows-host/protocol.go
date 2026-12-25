@@ -247,6 +247,27 @@ func (w *CreditWindow) Acknowledge(ts uint64, now time.Time) (time.Duration, err
 	return elapsed, nil
 }
 
+// AcknowledgeUpTo releases all outstanding credits through ts (inclusive) when loss-tolerant
+// UDP P-frame delivery skips an unrecoverable frame and recovers via an IDR keyframe.
+func (w *CreditWindow) AcknowledgeUpTo(ts uint64, now time.Time) (int, time.Duration, error) {
+	idx := -1
+	for i, entry := range w.outstanding {
+		if entry.timestamp == ts {
+			idx = i
+			break
+		}
+		if entry.timestamp > ts {
+			return 0, 0, errors.New("unexpected video acknowledgment")
+		}
+	}
+	if idx < 0 || now.Before(w.outstanding[idx].sentAt) {
+		return 0, 0, errors.New("unexpected video acknowledgment")
+	}
+	elapsed := now.Sub(w.outstanding[idx].sentAt)
+	w.outstanding = w.outstanding[idx+1:]
+	return idx + 1, elapsed, nil
+}
+
 func (w *CreditWindow) OldestAge(now time.Time) (time.Duration, bool) {
 	if len(w.outstanding) == 0 {
 		return 0, false
@@ -282,6 +303,182 @@ func IsRelativeMouseRequest(data []byte) bool {
 // EncodeRelativeMouseAccepted returns the authenticated status payload confirming 8RRM v1 support.
 func EncodeRelativeMouseAccepted() []byte {
 	return []byte{'8', 'R', 'R', 'M', 1, 2}
+}
+
+const (
+	videoCodecHeader = "8RVC\x01"
+	localCursorHeader = "8RCU\x01"
+	udpMediaHeader    = "8RUD\x01"
+	audioControlHeader   = "8RAU\x01"
+	gamepadControlHeader = "8RGP\x01"
+	MaxAudioPCMBytes     = 8192
+)
+
+type LocalCursorKind uint8
+
+const (
+	CursorArrow        LocalCursorKind = 0
+	CursorIBeam        LocalCursorKind = 1
+	CursorPointingHand LocalCursorKind = 2
+	CursorOpenHand     LocalCursorKind = 3
+	CursorClosedHand   LocalCursorKind = 4
+	CursorCrosshair    LocalCursorKind = 5
+	CursorResizeEW     LocalCursorKind = 6
+	CursorResizeNS     LocalCursorKind = 7
+)
+
+func IsVideoCodecHEVCRequest(data []byte) bool {
+	return len(data) == 6 && string(data[:5]) == videoCodecHeader && data[5] == 1
+}
+
+func EncodeVideoCodecHEVCAccepted() []byte {
+	return []byte{'8', 'R', 'V', 'C', 1, 2}
+}
+
+func IsLocalCursorRequest(data []byte) bool {
+	return len(data) == 6 && string(data[:5]) == localCursorHeader && data[5] == 1
+}
+
+func EncodeLocalCursorAccepted() []byte {
+	return []byte{'8', 'R', 'C', 'U', 1, 2}
+}
+
+func EncodeLocalCursorState(x, y float32, kind LocalCursorKind, visible bool) ([]byte, error) {
+	if math.IsNaN(float64(x)) || math.IsInf(float64(x), 0) || x < 0 || x > 1 ||
+		math.IsNaN(float64(y)) || math.IsInf(float64(y), 0) || y < 0 || y > 1 {
+		return nil, errors.New("invalid local cursor coordinates")
+	}
+	if kind > CursorResizeNS {
+		return nil, errors.New("invalid local cursor kind")
+	}
+	out := make([]byte, 16)
+	copy(out[:5], localCursorHeader)
+	out[5] = 3
+	binary.BigEndian.PutUint32(out[6:10], math.Float32bits(x))
+	binary.BigEndian.PutUint32(out[10:14], math.Float32bits(y))
+	out[14] = byte(kind)
+	if visible {
+		out[15] = 1
+	}
+	return out, nil
+}
+
+func IsUDPMediaRequest(data []byte) bool {
+	return len(data) == 6 && string(data[:5]) == udpMediaHeader && data[5] == 1
+}
+
+func EncodeUDPMediaOffer(port uint16, sessionID []byte) ([]byte, error) {
+	if port == 0 || len(sessionID) != 16 {
+		return nil, errors.New("invalid UDP media offer")
+	}
+	out := make([]byte, 24)
+	copy(out[:5], udpMediaHeader)
+	out[5] = 2
+	binary.BigEndian.PutUint16(out[6:8], port)
+	copy(out[8:24], sessionID)
+	return out, nil
+}
+
+func EncodeUDPMediaActive(port uint16) ([]byte, error) {
+	if port == 0 {
+		return nil, errors.New("invalid UDP media port")
+	}
+	out := make([]byte, 8)
+	copy(out[:5], udpMediaHeader)
+	out[5] = 3
+	binary.BigEndian.PutUint16(out[6:8], port)
+	return out, nil
+}
+
+func IsUDPMediaKeyframeRequest(data []byte) bool {
+	return len(data) == 6 && string(data[:5]) == udpMediaHeader && data[5] == 4
+}
+
+func IsUDPMediaDisable(data []byte) bool {
+	return len(data) == 6 && string(data[:5]) == udpMediaHeader && data[5] == 5
+}
+
+func EncodeUDPMediaDisable() []byte {
+	return []byte{'8', 'R', 'U', 'D', 1, 5}
+}
+
+func IsAudioRequest(data []byte) bool {
+	return len(data) == 6 && string(data[:5]) == audioControlHeader && data[5] == 1
+}
+
+func EncodeAudioAccepted(sampleRate uint32, channels, bitsPerSample uint8) ([]byte, error) {
+	if sampleRate != 48000 || channels != 2 || bitsPerSample != 16 {
+		return nil, errors.New("unsupported audio format")
+	}
+	out := make([]byte, 12)
+	copy(out[:5], audioControlHeader)
+	out[5] = 2
+	binary.BigEndian.PutUint32(out[6:10], sampleRate)
+	out[10] = channels
+	out[11] = bitsPerSample
+	return out, nil
+}
+
+func EncodeAudioPCM(seq uint32, pcm []byte) ([]byte, error) {
+	if len(pcm) == 0 || len(pcm) > MaxAudioPCMBytes || len(pcm)%4 != 0 {
+		return nil, errors.New("invalid PCM audio payload")
+	}
+	out := make([]byte, 10+len(pcm))
+	copy(out[:5], audioControlHeader)
+	out[5] = 3
+	binary.BigEndian.PutUint32(out[6:10], seq)
+	copy(out[10:], pcm)
+	return out, nil
+}
+
+func DecodeAudioMute(data []byte) (muted bool, ok bool) {
+	if len(data) == 7 && string(data[:5]) == audioControlHeader && data[5] == 4 && data[6] <= 1 {
+		return data[6] == 1, true
+	}
+	return false, false
+}
+
+type GamepadState struct {
+	Slot         uint8
+	Buttons      uint16
+	LeftTrigger  uint8
+	RightTrigger uint8
+	LX           int16
+	LY           int16
+	RX           int16
+	RY           int16
+}
+
+func IsGamepadRequest(data []byte) bool {
+	return len(data) == 6 && string(data[:5]) == gamepadControlHeader && data[5] == 1
+}
+
+func EncodeGamepadAccepted(backendReady bool) []byte {
+	var b byte
+	if backendReady {
+		b = 1
+	}
+	return []byte{'8', 'R', 'G', 'P', 1, 2, b}
+}
+
+func DecodeGamepadState(data []byte) (GamepadState, bool) {
+	if len(data) != 19 || string(data[:5]) != gamepadControlHeader || data[5] != 3 || data[6] >= 4 {
+		return GamepadState{}, false
+	}
+	return GamepadState{
+		Slot:         data[6],
+		Buttons:      binary.BigEndian.Uint16(data[7:9]),
+		LeftTrigger:  data[9],
+		RightTrigger: data[10],
+		LX:           int16(binary.BigEndian.Uint16(data[11:13])),
+		LY:           int16(binary.BigEndian.Uint16(data[13:15])),
+		RX:           int16(binary.BigEndian.Uint16(data[15:17])),
+		RY:           int16(binary.BigEndian.Uint16(data[17:19])),
+	}, true
+}
+
+func IsGamepadReleaseAll(data []byte) bool {
+	return len(data) == 6 && string(data[:5]) == gamepadControlHeader && data[5] == 4
 }
 
 func (m InputMessage) Validate() error {

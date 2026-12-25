@@ -16,6 +16,7 @@ type VideoFeedbackGate struct {
 	sendMu         sync.Mutex
 	mu             sync.Mutex
 	feedbackActive bool
+	lossTolerant   bool
 	credits        *CreditWindow
 	lastSentTs     uint64
 	ackedCount     uint64
@@ -58,6 +59,30 @@ func (g *VideoFeedbackGate) AcceptFeedback(send func() error) error {
 	return nil
 }
 
+// SetLossTolerant switches credit ACK matching between strict FIFO (TCP) and cumulative
+// AcknowledgeUpTo (hybrid UDP P-frame delivery with keyframe recovery).
+func (g *VideoFeedbackGate) SetLossTolerant(enabled bool) {
+	g.mu.Lock()
+	g.lossTolerant = enabled
+	g.mu.Unlock()
+}
+
+// ResetForKeyframe clears outstanding credits in loss-tolerant UDP mode so a burst of
+// dropped P-frames can never deadlock recovery IDR emission behind a full credit window.
+func (g *VideoFeedbackGate) ResetForKeyframe() {
+	g.mu.Lock()
+	if !g.lossTolerant {
+		g.mu.Unlock()
+		return
+	}
+	g.credits.outstanding = g.credits.outstanding[:0]
+	g.mu.Unlock()
+	select {
+	case g.wakeCh <- struct{}{}:
+	default:
+	}
+}
+
 // Acknowledge records a viewer decoded-frame ACK. Invalid or out-of-order ACKs fail closed.
 func (g *VideoFeedbackGate) Acknowledge(ts uint64, now time.Time) error {
 	g.mu.Lock()
@@ -65,9 +90,18 @@ func (g *VideoFeedbackGate) Acknowledge(ts uint64, now time.Time) error {
 		g.mu.Unlock()
 		return nil
 	}
-	_, err := g.credits.Acknowledge(ts, now)
-	if err == nil {
-		g.ackedCount++
+	var err error
+	if g.lossTolerant {
+		var popped int
+		popped, _, err = g.credits.AcknowledgeUpTo(ts, now)
+		if err == nil {
+			g.ackedCount += uint64(popped)
+		}
+	} else {
+		_, err = g.credits.Acknowledge(ts, now)
+		if err == nil {
+			g.ackedCount++
+		}
 	}
 	g.mu.Unlock()
 	if err == nil {
@@ -104,6 +138,14 @@ func (g *VideoFeedbackGate) Stats() (feedbackActive bool, outstanding int, acked
 // WaitAndSend waits for credit availability (up to ackTimeout), enforces strictly increasing
 // timestamps across multi-packet encoder bursts, tracks credit under mu, and writes outside mu.
 func (g *VideoFeedbackGate) WaitAndSend(pkt *VideoPacket, stopCh <-chan struct{}, send func([]byte) error) error {
+	return g.WaitAndSendPacket(pkt, stopCh, func(raw []byte, _ bool) error {
+		return send(raw)
+	})
+}
+
+// WaitAndSendPacket is identical to WaitAndSend but passes pkt.IsKeyframe to send so hybrid
+// transports can route keyframes over reliable TCP and P-frames over UDP + XOR FEC.
+func (g *VideoFeedbackGate) WaitAndSendPacket(pkt *VideoPacket, stopCh <-chan struct{}, send func(raw []byte, isKeyframe bool) error) error {
 	for {
 		g.sendMu.Lock()
 		g.mu.Lock()
@@ -147,9 +189,10 @@ func (g *VideoFeedbackGate) WaitAndSend(pkt *VideoPacket, stopCh <-chan struct{}
 				return err
 			}
 		}
+		isKeyframe := pkt.IsKeyframe
 		g.mu.Unlock()
 
-		err = send(raw)
+		err = send(raw, isKeyframe)
 		g.sendMu.Unlock()
 		return err
 	}

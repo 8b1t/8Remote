@@ -132,3 +132,94 @@ func (p *H264Packer) Pack(annexB []byte, width, height uint16, timestampUs uint6
 	}
 	return pkt, true, nil
 }
+
+// HEVCPacker converts Media Foundation Annex-B HEVC bytestreams into 8Remote HVCC VideoPackets.
+type HEVCPacker struct {
+	vps     []byte
+	sps     []byte
+	pps     []byte
+	needIDR bool
+}
+
+func (p *HEVCPacker) Pack(annexB []byte, width, height uint16, timestampUs uint64, _ bool) (VideoPacket, bool, error) {
+	nals := splitAnnexBNALs(annexB)
+	if len(nals) == 0 {
+		return VideoPacket{}, false, nil
+	}
+
+	var frameNALs [][]byte
+	totalHVCC := 0
+	hasIDR := false
+
+	for _, nal := range nals {
+		if len(nal) < 2 {
+			continue
+		}
+		nalType := (nal[0] >> 1) & 0x3f
+		switch nalType {
+		case 32: // VPS
+			if !bytes.Equal(p.vps, nal) {
+				p.vps = append([]byte(nil), nal...)
+				p.needIDR = true
+			}
+		case 33: // SPS
+			if !bytes.Equal(p.sps, nal) {
+				p.sps = append([]byte(nil), nal...)
+				p.needIDR = true
+			}
+		case 34: // PPS
+			if !bytes.Equal(p.pps, nal) {
+				p.pps = append([]byte(nil), nal...)
+				p.needIDR = true
+			}
+		case 19, 20: // IDR_W_RADL, IDR_N_LP
+			hasIDR = true
+			frameNALs = append(frameNALs, nal)
+			totalHVCC += 4 + len(nal)
+		case 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 17, 18, 21: // Coded slices (Trail/TSA/STSA/RADL/RASL/BLA/CRA)
+			frameNALs = append(frameNALs, nal)
+			totalHVCC += 4 + len(nal)
+		default:
+			continue
+		}
+	}
+
+	if len(frameNALs) == 0 {
+		return VideoPacket{}, false, nil
+	}
+	if len(p.vps) == 0 || len(p.sps) == 0 || len(p.pps) == 0 {
+		return VideoPacket{}, false, errors.New("waiting for HEVC parameter sets (VPS/SPS/PPS)")
+	}
+	if p.needIDR && !hasIDR {
+		return VideoPacket{}, false, errors.New("HEVC parameter sets updated; waiting for IDR keyframe")
+	}
+	if totalHVCC > MaxVideoPayloadBytes {
+		return VideoPacket{}, false, errors.New("encoded HEVC frame exceeds max packet size")
+	}
+
+	hvcc := make([]byte, 0, totalHVCC)
+	for _, nal := range frameNALs {
+		hvcc = binary.BigEndian.AppendUint32(hvcc, uint32(len(nal)))
+		hvcc = append(hvcc, nal...)
+	}
+
+	var paramSets [][]byte
+	if hasIDR {
+		p.needIDR = false
+		paramSets = [][]byte{
+			append([]byte(nil), p.vps...),
+			append([]byte(nil), p.sps...),
+			append([]byte(nil), p.pps...),
+		}
+	}
+
+	return VideoPacket{
+		TimestampUs:   timestampUs,
+		Width:         width,
+		Height:        height,
+		IsKeyframe:    hasIDR,
+		ParameterSets: paramSets,
+		AVCC:          hvcc,
+		Codec:         CodecHEVC,
+	}, true, nil
+}

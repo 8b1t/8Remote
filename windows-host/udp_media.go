@@ -1,0 +1,376 @@
+package main
+
+import (
+	"bytes"
+	"crypto/hkdf"
+	"crypto/sha256"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"math"
+	"net"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+const (
+	UDPMediaMaxWireBytes   = 1200
+	UDPMediaMaxFrameBytes  = 2 * 1024 * 1024
+	UDPMediaPayloadBytes   = 1140
+	UDPMediaHeaderBytes    = 32
+	UDPMediaReplayWindow   = 4096
+	UDPMediaProbeFrameID   = uint64(1)
+	UDPMediaDirHostToView  = uint8(1)
+	UDPMediaDirViewToHost  = uint8(2)
+)
+
+var udpMediaMagic = [5]byte{0x38, 0x52, 0x44, 0x47, 1} // "8RDG", v1
+
+func MakeUDPMediaFrameID(gopID, pIndex uint32) uint64 {
+	return (uint64(gopID) << 32) | uint64(pIndex)
+}
+
+func deriveUDPMediaKey(secret, sessionID []byte, dir uint8) ([]byte, error) {
+	if len(secret) != 32 || len(sessionID) != 16 {
+		return nil, errors.New("invalid UDP media key material")
+	}
+	info := fmt.Sprintf("8Remote/UDPMedia/v1/%d", dir)
+	return hkdf.Key(sha256.New, secret, sessionID, info, 32)
+}
+
+func xorInto(dst, src []byte) {
+	for i := 0; i < len(src); i++ {
+		dst[i] ^= src[i]
+	}
+}
+
+type UDPMediaSealer struct {
+	mu        sync.Mutex
+	aead      *chacha20Poly1305
+	dir       uint8
+	sequence  uint64
+	exhausted bool
+}
+
+func NewUDPMediaSealer(secret, sessionID []byte, dir uint8) (*UDPMediaSealer, error) {
+	key, err := deriveUDPMediaKey(secret, sessionID, dir)
+	if err != nil {
+		return nil, err
+	}
+	aead, err := newChaCha20Poly1305(key)
+	if err != nil {
+		return nil, err
+	}
+	return &UDPMediaSealer{aead: aead, dir: dir}, nil
+}
+
+func (s *UDPMediaSealer) Seal(frameID uint64, payload []byte, addParity bool) ([][]byte, error) {
+	if frameID == 0 || len(payload) == 0 || len(payload) > UDPMediaMaxFrameBytes {
+		return nil, errors.New("invalid UDP media frame")
+	}
+	count := (len(payload) + UDPMediaPayloadBytes - 1) / UDPMediaPayloadBytes
+	includeParity := addParity && count >= 2
+	wireCount := count
+	if includeParity {
+		wireCount++
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.exhausted || uint64(wireCount-1) > math.MaxUint64-s.sequence {
+		return nil, errors.New("UDP media sequence exhausted")
+	}
+
+	out := make([][]byte, 0, wireCount)
+	var parity []byte
+	if includeParity {
+		parity = make([]byte, UDPMediaPayloadBytes)
+	}
+	var nonce [12]byte
+	for idx := 0; idx < wireCount; idx++ {
+		var part []byte
+		if idx == count {
+			part = parity
+		} else {
+			start := idx * UDPMediaPayloadBytes
+			end := start + UDPMediaPayloadBytes
+			if end > len(payload) {
+				end = len(payload)
+			}
+			part = payload[start:end]
+			if includeParity {
+				xorInto(parity, part)
+			}
+		}
+		header := make([]byte, UDPMediaHeaderBytes)
+		copy(header[0:5], udpMediaMagic[:])
+		header[5] = s.dir
+		binary.BigEndian.PutUint64(header[6:14], s.sequence)
+		binary.BigEndian.PutUint64(header[14:22], frameID)
+		binary.BigEndian.PutUint16(header[22:24], uint16(idx))
+		binary.BigEndian.PutUint16(header[24:26], uint16(count))
+		binary.BigEndian.PutUint32(header[26:30], uint32(len(payload)))
+		binary.BigEndian.PutUint16(header[30:32], uint16(len(part)))
+
+		binary.BigEndian.PutUint64(nonce[4:12], s.sequence)
+		wire := make([]byte, UDPMediaHeaderBytes, UDPMediaHeaderBytes+len(part)+aeadTagSize)
+		copy(wire, header)
+		wire = s.aead.seal(wire, nonce[:], part, header)
+		out = append(out, wire)
+		if s.sequence == math.MaxUint64 {
+			s.exhausted = true
+		} else {
+			s.sequence++
+		}
+	}
+	return out, nil
+}
+
+type UDPMediaFragment struct {
+	FrameID    uint64
+	Index      int
+	Count      int
+	TotalBytes int
+	Payload    []byte
+}
+
+type UDPMediaOpener struct {
+	mu            sync.Mutex
+	aead          *chacha20Poly1305
+	dir           uint8
+	permitsParity bool
+	hasHighest    bool
+	highest       uint64
+	seen          [UDPMediaReplayWindow]uint64
+	seenValid     [UDPMediaReplayWindow]bool
+}
+
+func NewUDPMediaOpener(secret, sessionID []byte, dir uint8, permitsParity bool) (*UDPMediaOpener, error) {
+	key, err := deriveUDPMediaKey(secret, sessionID, dir)
+	if err != nil {
+		return nil, err
+	}
+	aead, err := newChaCha20Poly1305(key)
+	if err != nil {
+		return nil, err
+	}
+	return &UDPMediaOpener{aead: aead, dir: dir, permitsParity: permitsParity}, nil
+}
+
+func (o *UDPMediaOpener) Open(wire []byte) (UDPMediaFragment, error) {
+	if len(wire) <= UDPMediaHeaderBytes+aeadTagSize || len(wire) > UDPMediaMaxWireBytes ||
+		!bytes.Equal(wire[0:5], udpMediaMagic[:]) || wire[5] != o.dir {
+		return UDPMediaFragment{}, errors.New("invalid UDP media datagram")
+	}
+	seq := binary.BigEndian.Uint64(wire[6:14])
+	frameID := binary.BigEndian.Uint64(wire[14:22])
+	index := int(binary.BigEndian.Uint16(wire[22:24]))
+	count := int(binary.BigEndian.Uint16(wire[24:26]))
+	total := int(binary.BigEndian.Uint32(wire[26:30]))
+	size := int(binary.BigEndian.Uint16(wire[30:32]))
+
+	expectedCount := (total + UDPMediaPayloadBytes - 1) / UDPMediaPayloadBytes
+	expectedSize := UDPMediaPayloadBytes
+	if index < count {
+		rem := total - index*UDPMediaPayloadBytes
+		if rem < expectedSize {
+			expectedSize = rem
+		}
+	}
+	if frameID == 0 || total <= 0 || total > UDPMediaMaxFrameBytes || count != expectedCount ||
+		!(index < count || (o.permitsParity && count >= 2 && index == count)) ||
+		size != expectedSize || len(wire) != UDPMediaHeaderBytes+size+aeadTagSize {
+		return UDPMediaFragment{}, errors.New("invalid UDP media fragment header")
+	}
+
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.hasHighest && seq <= o.highest && o.highest-seq >= UDPMediaReplayWindow {
+		return UDPMediaFragment{}, errors.New("replayed UDP media datagram")
+	}
+	slot := seq % UDPMediaReplayWindow
+	if o.seenValid[slot] && o.seen[slot] == seq {
+		return UDPMediaFragment{}, errors.New("duplicate UDP media datagram")
+	}
+
+	var nonce [12]byte
+	binary.BigEndian.PutUint64(nonce[4:12], seq)
+	payload, err := o.aead.open(nil, nonce[:], wire[UDPMediaHeaderBytes:], wire[:UDPMediaHeaderBytes])
+	if err != nil {
+		return UDPMediaFragment{}, errors.New("UDP media authentication failed")
+	}
+	if !o.hasHighest || seq > o.highest {
+		o.highest = seq
+		o.hasHighest = true
+	}
+	o.seen[slot] = seq
+	o.seenValid[slot] = true
+	return UDPMediaFragment{
+		FrameID:    frameID,
+		Index:      index,
+		Count:      count,
+		TotalBytes: total,
+		Payload:    payload,
+	}, nil
+}
+
+// UDPMediaSender binds an ephemeral UDP port for a direct authenticated session, verifies
+// the viewer's authenticated probe originates from expectedPeerIP, and sends encrypted
+// P-frames with optional single-shard XOR FEC parity.
+type UDPMediaSender struct {
+	conn           *net.UDPConn
+	expectedPeerIP net.IP
+	sessionID      []byte
+	sealer         *UDPMediaSealer
+	opener         *UDPMediaOpener
+	onConfirmed    func(peerPort uint16)
+
+	mu        sync.Mutex
+	peerAddr  *net.UDPAddr
+	confirmed bool
+	closed    bool
+
+	framesSent     atomic.Uint64
+	datagramsSent  atomic.Uint64
+	bytesSent      atomic.Uint64
+	rejectedProbes atomic.Uint64
+}
+
+func NewUDPMediaSender(secret, sessionID []byte, expectedPeerIP net.IP, onConfirmed func(peerPort uint16)) (*UDPMediaSender, uint16, error) {
+	if expectedPeerIP == nil || len(sessionID) != 16 {
+		return nil, 0, errors.New("invalid UDP sender parameters")
+	}
+	sealer, err := NewUDPMediaSealer(secret, sessionID, UDPMediaDirHostToView)
+	if err != nil {
+		return nil, 0, err
+	}
+	opener, err := NewUDPMediaOpener(secret, sessionID, UDPMediaDirViewToHost, false)
+	if err != nil {
+		return nil, 0, err
+	}
+	network := "udp"
+	var bindIP net.IP
+	if v4 := expectedPeerIP.To4(); v4 != nil {
+		network = "udp4"
+		bindIP = net.IPv4zero
+		expectedPeerIP = v4
+	} else {
+		network = "udp6"
+		bindIP = net.IPv6zero
+	}
+	conn, err := net.ListenUDP(network, &net.UDPAddr{IP: bindIP, Port: 0})
+	if err != nil {
+		return nil, 0, err
+	}
+	_ = conn.SetWriteBuffer(1024 * 1024)
+	_ = conn.SetReadBuffer(64 * 1024)
+
+	port := uint16(conn.LocalAddr().(*net.UDPAddr).Port)
+	s := &UDPMediaSender{
+		conn:           conn,
+		expectedPeerIP: append(net.IP(nil), expectedPeerIP...),
+		sessionID:      append([]byte(nil), sessionID...),
+		sealer:         sealer,
+		opener:         opener,
+		onConfirmed:    onConfirmed,
+	}
+	go s.readLoop()
+	return s, port, nil
+}
+
+func (s *UDPMediaSender) readLoop() {
+	buf := make([]byte, UDPMediaMaxWireBytes+64)
+	for {
+		_ = s.conn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+		n, addr, err := s.conn.ReadFromUDP(buf)
+		if err != nil {
+			s.mu.Lock()
+			closed := s.closed
+			s.mu.Unlock()
+			if closed {
+				return
+			}
+			if ne, ok := err.(net.Error); ok && ne.Timeout() {
+				continue
+			}
+			return
+		}
+		if addr == nil || !addr.IP.Equal(s.expectedPeerIP) {
+			s.rejectedProbes.Add(1)
+			continue
+		}
+		frag, err := s.opener.Open(buf[:n])
+		if err != nil || frag.FrameID != UDPMediaProbeFrameID || frag.Count != 1 || !bytes.Equal(frag.Payload, s.sessionID) {
+			s.rejectedProbes.Add(1)
+			continue
+		}
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			return
+		}
+		firstConfirm := !s.confirmed
+		s.confirmed = true
+		addrCopy := *addr
+		addrCopy.IP = append(net.IP(nil), addr.IP...)
+		s.peerAddr = &addrCopy
+		cb := s.onConfirmed
+		s.mu.Unlock()
+		if firstConfirm && cb != nil {
+			cb(uint16(addr.Port))
+		}
+	}
+}
+
+func (s *UDPMediaSender) IsConfirmed() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.confirmed && !s.closed
+}
+
+func (s *UDPMediaSender) SendPFrame(gopID, pIndex uint32, rawPacket []byte) (int, error) {
+	s.mu.Lock()
+	if s.closed || !s.confirmed || s.peerAddr == nil {
+		s.mu.Unlock()
+		return 0, errors.New("UDP media path not confirmed")
+	}
+	target := s.peerAddr
+	s.mu.Unlock()
+
+	if gopID == 0 || pIndex == 0 {
+		return 0, errors.New("invalid UDP P-frame coordinates")
+	}
+	wires, err := s.sealer.Seal(MakeUDPMediaFrameID(gopID, pIndex), rawPacket, true)
+	if err != nil {
+		return 0, err
+	}
+	sentBytes := uint64(0)
+	for _, w := range wires {
+		n, err := s.conn.WriteToUDP(w, target)
+		if err != nil {
+			return 0, err
+		}
+		sentBytes += uint64(n)
+	}
+	s.framesSent.Add(1)
+	s.datagramsSent.Add(uint64(len(wires)))
+	s.bytesSent.Add(sentBytes)
+	return len(wires), nil
+}
+
+func (s *UDPMediaSender) Stats() (frames, datagrams, bytesOut, rejected uint64) {
+	return s.framesSent.Load(), s.datagramsSent.Load(), s.bytesSent.Load(), s.rejectedProbes.Load()
+}
+
+func (s *UDPMediaSender) Close() {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	s.closed = true
+	s.confirmed = false
+	s.mu.Unlock()
+	_ = s.conn.Close()
+}

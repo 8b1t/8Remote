@@ -469,3 +469,115 @@ func TestH264PackerEdgeCases(t *testing.T) {
 		t.Fatalf("expected normal non-IDR after IDR recovery, got ok=%v err=%v", ok, err)
 	}
 }
+
+func TestHEVCPackerAndV18Protocols(t *testing.T) {
+	vps := []byte{0x40, 0x01, 0x0c, 0x01}
+	sps := []byte{0x42, 0x01, 0x01, 0x01}
+	pps := []byte{0x44, 0x01, 0xc0, 0xf3}
+	idr := []byte{0x26, 0x01, 0xaf, 0x01}   // type 19
+	trail := []byte{0x02, 0x01, 0xd0, 0x02} // type 1
+
+	var stream1 []byte
+	for _, nal := range [][]byte{vps, sps, pps, idr} {
+		stream1 = append(stream1, 0, 0, 0, 1)
+		stream1 = append(stream1, nal...)
+	}
+	var packer HEVCPacker
+	pkt1, ok, err := packer.Pack(stream1, 2360, 1532, 1000, false)
+	if err != nil || !ok || !pkt1.IsKeyframe || pkt1.Codec != CodecHEVC || len(pkt1.ParameterSets) != 3 {
+		t.Fatalf("unexpected HEVC IDR result: ok=%v err=%v pkt=%+v", ok, err, pkt1)
+	}
+	wire, err := pkt1.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dec, err := DecodeVideoPacket(wire)
+	if err != nil || dec.Codec != CodecHEVC || !dec.IsKeyframe || len(dec.ParameterSets) != 3 {
+		t.Fatalf("HEVC decode mismatch: %v %+v", err, dec)
+	}
+	pkt2, ok, err := packer.Pack(append([]byte{0, 0, 0, 1}, trail...), 2360, 1532, 17000, false)
+	if err != nil || !ok || pkt2.IsKeyframe || pkt2.Codec != CodecHEVC || len(pkt2.ParameterSets) != 0 {
+		t.Fatalf("unexpected HEVC P-frame result: ok=%v err=%v", ok, err)
+	}
+
+	// CreditWindow AcknowledgeUpTo
+	w := NewCreditWindow(4)
+	t0 := time.Now()
+	for i := uint64(1); i <= 3; i++ {
+		if err := w.Sent(i*100, t0.Add(time.Duration(i)*time.Millisecond)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	popped, _, err := w.AcknowledgeUpTo(200, t0.Add(10*time.Millisecond))
+	if err != nil || popped != 2 || w.Count() != 1 {
+		t.Fatalf("AcknowledgeUpTo mismatch: popped=%d count=%d err=%v", popped, w.Count(), err)
+	}
+
+	// 8RVC / 8RCU / 8RUD / 8RAU / 8RGP
+	if !IsVideoCodecHEVCRequest([]byte{'8', 'R', 'V', 'C', 1, 1}) || IsVideoCodecHEVCRequest(EncodeVideoCodecHEVCAccepted()) {
+		t.Fatal("8RVC mismatch")
+	}
+	cursorBytes, err := EncodeLocalCursorState(0.25, 0.75, CursorIBeam, true)
+	if err != nil || len(cursorBytes) != 16 || !IsLocalCursorRequest([]byte{'8', 'R', 'C', 'U', 1, 1}) {
+		t.Fatalf("8RCU mismatch: err=%v len=%d", err, len(cursorBytes))
+	}
+	offer, err := EncodeUDPMediaOffer(51234, bytes.Repeat([]byte{0x44}, 16))
+	if err != nil || len(offer) != 24 || !IsUDPMediaRequest([]byte{'8', 'R', 'U', 'D', 1, 1}) {
+		t.Fatalf("8RUD offer mismatch: err=%v len=%d", err, len(offer))
+	}
+	audioAck, err := EncodeAudioAccepted(48000, 2, 16)
+	if err != nil || len(audioAck) != 12 || !IsAudioRequest([]byte{'8', 'R', 'A', 'U', 1, 1}) {
+		t.Fatalf("8RAU mismatch: err=%v len=%d", err, len(audioAck))
+	}
+	if _, err := EncodeAudioPCM(1, make([]byte, 1920)); err != nil {
+		t.Fatalf("8RAU PCM encode failed: %v", err)
+	}
+	if muted, ok := DecodeAudioMute([]byte{'8', 'R', 'A', 'U', 1, 4, 1}); !ok || !muted {
+		t.Fatal("8RAU mute decode mismatch")
+	}
+	gpMsg := []byte{'8', 'R', 'G', 'P', 1, 3, 0, 0x10, 0x00, 255, 128, 0x40, 0x00, 0xc0, 0x00, 0x00, 0x01, 0xff, 0xff}
+	st, ok := DecodeGamepadState(gpMsg)
+	if !ok || st.Slot != 0 || st.Buttons != 0x1000 || st.LeftTrigger != 255 || st.RightTrigger != 128 || st.LX != 16384 || st.LY != -16384 || st.RX != 1 || st.RY != -1 {
+		t.Fatalf("8RGP decode mismatch: ok=%v st=%+v", ok, st)
+	}
+	if !IsGamepadReleaseAll([]byte{'8', 'R', 'G', 'P', 1, 4}) || !IsGamepadRequest([]byte{'8', 'R', 'G', 'P', 1, 1}) {
+		t.Fatal("8RGP request/release mismatch")
+	}
+
+	// VideoFeedbackGate loss-tolerant AcknowledgeUpTo + ResetForKeyframe
+	gate := NewVideoFeedbackGate(2)
+	gate.SetLossTolerant(true)
+	if err := gate.AcceptFeedback(func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	stopCh := make(chan struct{})
+	defer close(stopCh)
+	for i := uint64(1); i <= 2; i++ {
+		p := VideoPacket{TimestampUs: i * 1000, Width: 320, Height: 180, IsKeyframe: i == 1, AVCC: []byte{0, 0, 0, 2, 0x65, 0x88}}
+		if err := gate.WaitAndSendPacket(&p, stopCh, func([]byte, bool) error { return nil }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !gate.IsFull() {
+		t.Fatal("expected gate full after 2 frames")
+	}
+	if err := gate.Acknowledge(2000, time.Now()); err != nil {
+		t.Fatalf("loss-tolerant AcknowledgeUpTo failed: %v", err)
+	}
+	if _, out, acked := gate.Stats(); out != 0 || acked != 2 {
+		t.Fatalf("unexpected stats after AcknowledgeUpTo: out=%d acked=%d", out, acked)
+	}
+	for i := uint64(3); i <= 4; i++ {
+		p := VideoPacket{TimestampUs: i * 1000, Width: 320, Height: 180, IsKeyframe: false, AVCC: []byte{0, 0, 0, 2, 0x41, 0x9a}}
+		if err := gate.WaitAndSendPacket(&p, stopCh, func([]byte, bool) error { return nil }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !gate.IsFull() {
+		t.Fatal("expected gate full before ResetForKeyframe")
+	}
+	gate.ResetForKeyframe()
+	if gate.IsFull() {
+		t.Fatal("expected gate unlocked after ResetForKeyframe")
+	}
+}

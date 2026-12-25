@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"runtime/debug"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -126,33 +127,277 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 
 	srcW, srcH := capturer.SourceSize()
 	w, h := capturer.Size()
-	hostLogf("Screen capture ready (%s): %dx%d -> %dx%d", capturer.BackendName(), srcW, srcH, w, h)
+	dxgiCap, isDXGI := capturer.(*DXGICapturer)
 
-	enc, err := NewMFH264EncoderWithOptions(w, h, cfg.FPS, cfg.Bitrate, cfg.Profile, cfg.ForceSW)
-	if err != nil {
-		hostLogf("Media Foundation H.264 encoder init failed: %v", err)
-		ch.Close("H.264 encoder failed: " + err.Error())
-		return
+	// Bounded drop-oldest side-channel for 8RCU cursor updates and 8RAU PCM audio frames.
+	sideCh := make(chan []byte, 32)
+	enqueueSide := func(payload []byte) {
+		select {
+		case sideCh <- payload:
+		default:
+			select {
+			case <-sideCh:
+			default:
+			}
+			select {
+			case sideCh <- payload:
+			default:
+			}
+		}
 	}
-	defer func() {
-		if enc != nil {
-			enc.Close()
+	var sideWG sync.WaitGroup
+	sideWG.Add(1)
+	go func() {
+		defer sideWG.Done()
+		for {
+			select {
+			case <-stopCh:
+				return
+			case payload := <-sideCh:
+				if err := ch.SendMessage(MsgTypeStatus, payload); err != nil {
+					return
+				}
+			}
 		}
 	}()
+	defer func() {
+		sideWG.Wait()
+	}()
 
-	streamInfo := capturer.BackendName() + " · " + enc.ShortSummary()
-	hostLogf("Media Foundation H.264 encoder ready: %s | capture=%s | streaming %dx%d @ %d fps (%d Mbps)",
-		enc.Summary(), capturer.BackendName(), w, h, cfg.FPS, cfg.Bitrate/1_000_000)
-	if cfg.OnStreamInfo != nil {
-		cfg.OnStreamInfo(w, h, streamInfo)
+	var wantHEVC, wantCursor, wantUDP, wantAudio atomic.Bool
+	var audioMuted atomic.Bool
+	var forceKeyPending atomic.Bool
+	var encMu sync.Mutex
+	var enc *MFH264Encoder
+	var udpSenderMu sync.Mutex
+	var udpSender *UDPMediaSender
+	var udpEnabled atomic.Bool
+	var audioStarted atomic.Bool
+	var audioWG *sync.WaitGroup
+	var startAudioOnce sync.Once
+	var audioMu sync.Mutex
+
+	startAudioIfWanted := func() {
+		if cfg.DisableAudio {
+			return
+		}
+		startAudioOnce.Do(func() {
+			wg, aerr := StartWASAPILoopback(stopCh, audioMuted.Load, func(seq uint32, pcm []byte) {
+				if pkt, perr := EncodeAudioPCM(seq, pcm); perr == nil {
+					enqueueSide(pkt)
+				}
+			})
+			if aerr != nil {
+				hostLogf("WASAPI loopback audio unavailable: %v", aerr)
+				return
+			}
+			audioMu.Lock()
+			audioWG = wg
+			audioMu.Unlock()
+			audioStarted.Store(true)
+			if acc, err := EncodeAudioAccepted(48000, 2, 16); err == nil {
+				enqueueSide(acc)
+			}
+			hostLogf("8RAU WASAPI loopback audio active (48 kHz Stereo PCM16)")
+		})
 	}
-	enc.ForceKeyframe()
+	defer func() {
+		audioMu.Lock()
+		wg := audioWG
+		audioMu.Unlock()
+		if wg != nil {
+			wg.Wait()
+		}
+	}()
 
 	creditWindow := 3
 	if cfg.FPS > 60 {
 		creditWindow = 4
 	}
 	gate := NewVideoFeedbackGate(creditWindow)
+
+	setupUDPOffer := func() {
+		if cfg.DisableUDP || cfg.IsRelay || len(cfg.SessionSecret) != 32 {
+			return
+		}
+		peerIP := ch.RemoteIP()
+		if peerIP == nil {
+			return
+		}
+		udpSenderMu.Lock()
+		if udpSender != nil {
+			udpSenderMu.Unlock()
+			return
+		}
+		sessID, err := randomBytes(16)
+		if err != nil {
+			udpSenderMu.Unlock()
+			return
+		}
+		sender, port, err := NewUDPMediaSender(cfg.SessionSecret, sessID, peerIP, func(peerPort uint16) {
+			udpEnabled.Store(true)
+			gate.SetLossTolerant(true)
+			if activeMsg, aerr := EncodeUDPMediaActive(peerPort); aerr == nil {
+				enqueueSide(activeMsg)
+			}
+			hostLogf("8RUD hybrid UDP + XOR FEC path active (TCP keyframes, UDP P-frames)")
+		})
+		if err != nil {
+			udpSenderMu.Unlock()
+			hostLogf("UDP media listener unavailable (%v); keeping TCP video", err)
+			return
+		}
+		udpSender = sender
+		udpSenderMu.Unlock()
+		if offer, oerr := EncodeUDPMediaOffer(port, sessID); oerr == nil {
+			enqueueSide(offer)
+		}
+	}
+	defer func() {
+		udpSenderMu.Lock()
+		s := udpSender
+		udpSender = nil
+		udpSenderMu.Unlock()
+		if s != nil {
+			s.Close()
+		}
+	}()
+
+	if cfg.HookV18Controls != nil {
+		cfg.HookV18Controls(StreamV18Hooks{
+			OnHEVCReq: func() {
+				wantHEVC.Store(true)
+			},
+			OnLocalCursorReq: func() {
+				wantCursor.Store(true)
+				if isDXGI {
+					dxgiCap.SetLocalCursorMode(true)
+					dxgiCap.SetOnCursorUpdate(func(x, y float32, kind LocalCursorKind, visible bool) {
+						if msg, err := EncodeLocalCursorState(x, y, kind, visible); err == nil {
+							enqueueSide(msg)
+						}
+					})
+					enqueueSide(EncodeLocalCursorAccepted())
+				}
+			},
+			OnUDPMediaReq: func() {
+				wantUDP.Store(true)
+				setupUDPOffer()
+			},
+			OnUDPKeyframeReq: func() {
+				forceKeyPending.Store(true)
+				gate.ResetForKeyframe()
+			},
+			OnUDPDisable: func() {
+				udpEnabled.Store(false)
+				gate.SetLossTolerant(false)
+				udpSenderMu.Lock()
+				s := udpSender
+				udpSender = nil
+				udpSenderMu.Unlock()
+				if s != nil {
+					s.Close()
+				}
+				enqueueSide(EncodeUDPMediaDisable())
+				hostLogf("8RUD switched back to reliable TCP video")
+			},
+			OnAudioReq: func() {
+				wantAudio.Store(true)
+				startAudioIfWanted()
+			},
+			OnAudioMute: func(muted bool) {
+				audioMuted.Store(muted)
+			},
+		})
+	}
+
+	// Brief 50 ms wait so initial viewer capability pings (8RVC/8RCU/8RUD/8RAU) arrive before encoder init.
+	if !waitCapPing(stopCh, 50*time.Millisecond) {
+		return
+	}
+
+	var dxgiMgr unsafe.Pointer
+	useGPUZeroCopy := false
+	if isDXGI && !cfg.ForceCPUNV12 && !cfg.ForceSW {
+		if mgr, gerr := dxgiCap.EnableGPUZeroCopy(cfg.FPS); gerr == nil && mgr != nil {
+			dxgiMgr = mgr
+			useGPUZeroCopy = true
+		} else if gerr != nil {
+			hostLogf("D3D11 GPU zero-copy NV12 unavailable (%v); using CPU NV12", gerr)
+		}
+	}
+
+	tryHEVC := wantHEVC.Load() && !cfg.ForceH264 && !cfg.ForceSW
+	type encAttempt struct {
+		codec VideoCodec
+		mgr   unsafe.Pointer
+		sw    bool
+		label string
+	}
+	var attempts []encAttempt
+	if tryHEVC {
+		if useGPUZeroCopy {
+			attempts = append(attempts, encAttempt{CodecHEVC, dxgiMgr, false, "GPU zero-copy HW HEVC"})
+		}
+		attempts = append(attempts, encAttempt{CodecHEVC, nil, false, "CPU NV12 HW HEVC"})
+	}
+	if useGPUZeroCopy {
+		attempts = append(attempts, encAttempt{CodecH264, dxgiMgr, false, "GPU zero-copy HW H.264"})
+	}
+	attempts = append(attempts, encAttempt{CodecH264, nil, cfg.ForceSW, "CPU NV12 H.264"})
+
+	var initErr error
+	for _, att := range attempts {
+		candidate, cerr := NewMFEncoder(w, h, cfg.FPS, cfg.Bitrate, att.codec, cfg.Profile, att.mgr, att.sw)
+		if cerr == nil {
+			enc = candidate
+			if att.mgr == nil && isDXGI {
+				dxgiCap.DisableGPUZeroCopy()
+				useGPUZeroCopy = false
+			}
+			hostLogf("Selected encoder path: %s", att.label)
+			break
+		}
+		hostLogf("Encoder attempt %q failed: %v", att.label, cerr)
+		initErr = cerr
+	}
+	if enc == nil {
+		hostLogf("Media Foundation encoder init failed: %v", initErr)
+		ch.Close("video encoder failed: " + initErr.Error())
+		return
+	}
+	defer func() {
+		encMu.Lock()
+		e := enc
+		enc = nil
+		encMu.Unlock()
+		if e != nil {
+			e.Close()
+		}
+	}()
+
+	if enc.Codec() == CodecHEVC {
+		enqueueSide(EncodeVideoCodecHEVCAccepted())
+	}
+
+	if wantCursor.Load() && isDXGI {
+		dxgiCap.SetLocalCursorMode(true)
+	}
+	if wantUDP.Load() {
+		setupUDPOffer()
+	}
+	if wantAudio.Load() {
+		startAudioIfWanted()
+	}
+
+	hostLogf("Screen capture ready (%s): %dx%d -> %dx%d", capturer.BackendName(), srcW, srcH, w, h)
+	streamInfo := capturer.BackendName() + " · " + enc.ShortSummary()
+	hostLogf("Media Foundation encoder ready: %s | capture=%s | streaming %dx%d @ %d fps (%d Mbps)",
+		enc.Summary(), capturer.BackendName(), w, h, cfg.FPS, cfg.Bitrate/1_000_000)
+	if cfg.OnStreamInfo != nil {
+		cfg.OnStreamInfo(w, h, streamInfo)
+	}
+	enc.ForceKeyframe()
 
 	if cfg.HookStreamControls != nil {
 		cfg.HookStreamControls(
@@ -182,6 +427,8 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 	go func() {
 		defer senderWG.Done()
 		var framesSent uint64
+		var gopID uint32
+		var pIndex uint32
 		var loggedFirstFrame bool
 		var lastGUIUpdate time.Time
 		defer func() {
@@ -197,7 +444,33 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 				}
 				for i := range pkts {
 					pkt := pkts[i]
-					if err := gate.WaitAndSend(&pkt, stopCh, func(raw []byte) error {
+					if err := gate.WaitAndSendPacket(&pkt, stopCh, func(raw []byte, isKeyframe bool) error {
+						if isKeyframe {
+							gopID++
+							if gopID == 0 {
+								gopID = 1
+							}
+							pIndex = 0
+							return ch.SendMessage(MsgTypeVideo, raw)
+						}
+						if udpEnabled.Load() && gopID > 0 {
+							udpSenderMu.Lock()
+							s := udpSender
+							udpSenderMu.Unlock()
+							if s != nil && s.IsConfirmed() {
+								pIndex++
+								if pIndex == 0 {
+									pIndex = 1
+								}
+								if _, uerr := s.SendPFrame(gopID, pIndex, raw); uerr == nil {
+									return nil
+								}
+								// Fall back seamlessly to TCP on UDP send failure.
+								udpEnabled.Store(false)
+								gate.SetLossTolerant(false)
+								enqueueSide(EncodeUDPMediaDisable())
+							}
+						}
 						return ch.SendMessage(MsgTypeVideo, raw)
 					}); err != nil {
 						select {
@@ -215,8 +488,8 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 					now := time.Now()
 					if !loggedFirstFrame {
 						loggedFirstFrame = true
-						hostLogf("First H.264 frame sent: %dx%d key=%v avcc=%d B paramSets=%d ts=%d",
-							pkt.Width, pkt.Height, pkt.IsKeyframe, len(pkt.AVCC), len(pkt.ParameterSets), pkt.TimestampUs)
+						hostLogf("First video frame sent: codec=%d %dx%d key=%v bytes=%d paramSets=%d ts=%d",
+							pkt.Codec, pkt.Width, pkt.Height, pkt.IsKeyframe, len(pkt.AVCC), len(pkt.ParameterSets), pkt.TimestampUs)
 						if cfg.OnFramesSent != nil {
 							lastGUIUpdate = now
 							cfg.OnFramesSent(framesSent)
@@ -312,8 +585,8 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 				avgNV12Ms = float64(statNV12Ns) * inv
 				avgEncMs = float64(statEncNs) * inv
 			}
-			hostLogf("Stream status: fps=%.1f framesEncoded=%d cap=%.2fms nv12=%.2fms enc=%.2fms acked=%d outstanding=%d feedbackActive=%v backend=%s",
-				fps, framesEncoded, avgCapMs, avgNV12Ms, avgEncMs, acked, out, fb, capturer.BackendName())
+			hostLogf("Stream status: fps=%.1f framesEncoded=%d cap=%.2fms nv12=%.2fms enc=%.2fms acked=%d outstanding=%d feedbackActive=%v udp=%v audio=%v backend=%s",
+				fps, framesEncoded, avgCapMs, avgNV12Ms, avgEncMs, acked, out, fb, udpEnabled.Load(), audioStarted.Load(), capturer.BackendName())
 			statFrames, statCapNs, statNV12Ns, statEncNs = 0, 0, 0, 0
 			lastHealthLog = now
 		}
@@ -341,49 +614,111 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 		}
 
 		iterStart := time.Now()
-		nv12, capNs, nv12Ns, err := capturer.CaptureNext(16, !gotFirstPacket)
-		if err != nil {
-			if err == errNoNewFrame {
-				if time.Since(iterStart) < 2*time.Millisecond {
-					if !waitBriefly(4 * time.Millisecond) {
-						return
-					}
-				}
-				continue
-			}
-			hostLogf("Capture error: %v", err)
-			ch.Close("capture error: " + err.Error())
-			return
-		}
-		lastFrameStart = iterStart
-
 		tsUs := uint64(iterStart.Sub(started).Microseconds())
 		if tsUs <= lastTs {
 			tsUs = lastTs + 1
 		}
 		lastTs = tsUs
 
-		tEnc := time.Now()
-		pkts, err := enc.Encode(nv12, tsUs, durationUs)
-		if err != nil && framesEncoded == 0 && enc.isHardware {
-			hostLogf("Hardware encoder failed on first frame (%v); falling back to software CMSH264EncoderMFT", err)
-			enc.Close()
-			enc = nil
-			enc, err = NewMFH264EncoderWithOptions(w, h, cfg.FPS, cfg.Bitrate, cfg.Profile, true)
-			if err != nil {
-				hostLogf("Software fallback encoder init failed: %v", err)
-				ch.Close("H.264 encoder failed: " + err.Error())
+		var pkts []VideoPacket
+		var capNs, nv12Ns, encNs int64
+		forceFrame := !gotFirstPacket || forceKeyPending.Load()
+		if useGPUZeroCopy && isDXGI && enc.IsZeroCopyGPU() {
+			sample, cns, cerr := dxgiCap.CaptureNextGPU(16, forceFrame, tsUs, durationUs)
+			if cerr != nil {
+				if cerr == errNoNewFrame {
+					if time.Since(iterStart) < 2*time.Millisecond {
+						if !waitBriefly(4 * time.Millisecond) {
+							return
+						}
+					}
+					continue
+				}
+				hostLogf("Capture error (GPU): %v", cerr)
+				ch.Close("capture error: " + cerr.Error())
 				return
 			}
-			streamInfo = capturer.BackendName() + " · " + enc.ShortSummary()
-			if cfg.OnStreamInfo != nil {
-				cfg.OnStreamInfo(w, h, streamInfo)
+			capNs = cns
+			lastFrameStart = iterStart
+			if forceKeyPending.Swap(false) {
+				enc.ForceKeyframe()
 			}
-			enc.ForceKeyframe()
-			tEnc = time.Now()
+			tEnc := time.Now()
+			pkts, err = enc.EncodeSample(sample, tsUs, durationUs)
+			comRelease(sample)
+			encNs = time.Since(tEnc).Nanoseconds()
+			if err != nil && framesEncoded == 0 {
+				hostLogf("GPU zero-copy encoder failed on first frame (%v); falling back to CPU NV12 H.264", err)
+				encMu.Lock()
+				enc.Close()
+				enc = nil
+				encMu.Unlock()
+				dxgiCap.DisableGPUZeroCopy()
+				useGPUZeroCopy = false
+				newEnc, nerr := NewMFH264EncoderWithOptions(w, h, cfg.FPS, cfg.Bitrate, cfg.Profile, false)
+				if nerr != nil {
+					hostLogf("CPU NV12 fallback encoder init failed: %v", nerr)
+					ch.Close("video encoder failed: " + nerr.Error())
+					return
+				}
+				encMu.Lock()
+				enc = newEnc
+				encMu.Unlock()
+				streamInfo = capturer.BackendName() + " · " + enc.ShortSummary()
+				if cfg.OnStreamInfo != nil {
+					cfg.OnStreamInfo(w, h, streamInfo)
+				}
+				enc.ForceKeyframe()
+				continue
+			}
+		} else {
+			var nv12 []byte
+			nv12, capNs, nv12Ns, err = capturer.CaptureNext(16, forceFrame)
+			if err != nil {
+				if err == errNoNewFrame {
+					if time.Since(iterStart) < 2*time.Millisecond {
+						if !waitBriefly(4 * time.Millisecond) {
+							return
+						}
+					}
+					continue
+				}
+				hostLogf("Capture error: %v", err)
+				ch.Close("capture error: " + err.Error())
+				return
+			}
+			lastFrameStart = iterStart
+			if forceKeyPending.Swap(false) {
+				enc.ForceKeyframe()
+			}
+
+			tEnc := time.Now()
 			pkts, err = enc.Encode(nv12, tsUs, durationUs)
+			if err != nil && framesEncoded == 0 && enc.isHardware {
+				hostLogf("Hardware encoder failed on first frame (%v); falling back to software CMSH264EncoderMFT", err)
+				encMu.Lock()
+				enc.Close()
+				enc = nil
+				encMu.Unlock()
+				newEnc, nerr := NewMFH264EncoderWithOptions(w, h, cfg.FPS, cfg.Bitrate, cfg.Profile, true)
+				if nerr != nil {
+					hostLogf("Software fallback encoder init failed: %v", nerr)
+					ch.Close("H.264 encoder failed: " + nerr.Error())
+					return
+				}
+				encMu.Lock()
+				enc = newEnc
+				encMu.Unlock()
+				streamInfo = capturer.BackendName() + " · " + enc.ShortSummary()
+				if cfg.OnStreamInfo != nil {
+					cfg.OnStreamInfo(w, h, streamInfo)
+				}
+				enc.ForceKeyframe()
+				tEnc = time.Now()
+				pkts, err = enc.Encode(nv12, tsUs, durationUs)
+			}
+			encNs = time.Since(tEnc).Nanoseconds()
 		}
-		encNs := time.Since(tEnc).Nanoseconds()
 		if err != nil {
 			hostLogf("Encode error: %v", err)
 			ch.Close("encode error: " + err.Error())
@@ -411,5 +746,16 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 			ch.Close(err.Error())
 			return
 		}
+	}
+}
+
+func waitCapPing(stopCh <-chan struct{}, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-stopCh:
+		return false
+	case <-t.C:
+		return true
 	}
 }

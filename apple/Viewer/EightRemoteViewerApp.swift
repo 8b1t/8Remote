@@ -1753,6 +1753,23 @@ private struct ViewerSessionToolButtons: View {
             #endif
             ViewerHUDToggleButton(title: "Keyboard", systemImage: "keyboard",
                                   showLabel: showCoreLabels, trailingChevron: showCoreLabels, isOn: $keyboardPanelShown)
+            if session.hostAudioActive {
+                ViewerHUDActionButton(
+                    title: session.audioMuted ? "Unmute" : "Audio",
+                    systemImage: session.audioMuted ? "speaker.slash" : "speaker.wave.2",
+                    showLabel: false
+                ) {
+                    session.toggleAudioMute()
+                }
+            }
+            if session.hostSupportsUDP {
+                ViewerHUDToggleButton(
+                    title: "UDP",
+                    systemImage: "bolt.horizontal",
+                    showLabel: false,
+                    isOn: Binding(get: { session.udpVideoRequested }, set: { _ in session.toggleUDPVideo() })
+                )
+            }
         }
     }
 }
@@ -1796,6 +1813,17 @@ private struct ViewerSessionToolMenu: View {
         }
         #endif
         Toggle(isOn: $keyboardPanelShown) { Label("Keyboard", systemImage: "keyboard") }
+        if session.hostAudioActive {
+            Button(session.audioMuted ? "Unmute Audio" : "Mute Audio",
+                   systemImage: session.audioMuted ? "speaker.wave.2" : "speaker.slash") {
+                session.toggleAudioMute()
+            }
+        }
+        if session.hostSupportsUDP {
+            Toggle(isOn: Binding(get: { session.udpVideoRequested }, set: { _ in session.toggleUDPVideo() })) {
+                Label("UDP Video (Low-Loss)", systemImage: "bolt.horizontal")
+            }
+        }
         Toggle(isOn: $detailsExpanded) { Label("Video Diagnostics", systemImage: "info.circle") }
         Button("Hide Controls", systemImage: "eye.slash", action: onHideControls)
     }
@@ -2285,13 +2313,17 @@ private struct ViewerTelemetryFooter: View {
         let presentGaps = session.rates.presentationGaps.formatted()
         let diagScreen = session.maximumDisplayFPS.map { " · screen \($0) Hz" } ?? ""
         let route = session.routeBadge.map { " · route \($0)" } ?? ""
+        let udpBadge = session.udpVideoActive ? " · UDP" : ""
+        let audioBadge = session.hostAudioActive ? (session.audioMuted ? " · Muted" : " · Audio") : ""
+        let padBadge = (session.gamepadBackendReady && session.connectedGamepadCount > 0) ? " · Pad ×\(session.connectedGamepadCount)" : ""
+        let extraBadges = isCompactWidth ? "" : "\(udpBadge)\(audioBadge)\(padBadge)"
 
         VStack(alignment: .leading, spacing: 0) {
             Button {
                 detailsExpanded.toggle()
             } label: {
                 HStack(spacing: 8) {
-                    Text(summaryText)
+                    Text(summaryText + extraBadges)
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -2313,12 +2345,15 @@ private struct ViewerTelemetryFooter: View {
                 Divider().opacity(0.45)
                 VStack(alignment: .leading, spacing: 3) {
                     if usesAV {
-                        Text("\(codec)Decode \(decodeTime) ms\(diagScreen)\(route)")
+                        Text("\(codec)Decode \(decodeTime) ms\(diagScreen)\(route)\(udpBadge)\(audioBadge)\(padBadge)")
                         Text("Display timing unavailable.")
                     } else {
-                        Text("\(codec)\(decoded) decoded fps · decode \(decodeTime) ms\(diagScreen)\(route)")
+                        Text("\(codec)\(decoded) decoded fps · decode \(decodeTime) ms\(diagScreen)\(route)\(udpBadge)\(audioBadge)\(padBadge)")
                         Text("Present \(presentMean) ms avg / \(presentMax) ms max · \(presentGaps) gaps >25 ms")
                             .accessibilityLabel("Texture ready to presentation, \(presentMean) milliseconds average, \(presentMax) maximum, \(presentGaps) gaps over 25 milliseconds")
+                    }
+                    if session.udpVideoActive || session.udpFECRecoveredCount > 0 || session.udpDroppedFrames > 0 {
+                        Text("UDP FEC recovered \(session.udpFECRecoveredCount) · dropped \(session.udpDroppedFrames)")
                     }
                 }
                 .font(.caption.monospacedDigit())

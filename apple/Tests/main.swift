@@ -1146,6 +1146,51 @@ func testLiveQuicServiceClass() throws {
     #endif
 }
 
+func testV18ProtocolsAndUDPMediaCodec() throws {
+    let sessionID = Data(repeating: 0xab, count: 16)
+    for control: UDPMediaControl in [.request, .offer(port: 51234, sessionID: sessionID), .active(port: 51235), .keyframeRequest, .disable] {
+        let encoded = try control.encode()
+        try expect(UDPMediaControl.matches(encoded) && (try UDPMediaControl.decode(encoded)) == control, "8RUD round trip differs")
+    }
+    try rejects("accepts zero UDP offer port") { _ = try UDPMediaControl.offer(port: 0, sessionID: sessionID).encode() }
+
+    var sealer = try UDPMediaCodec.Sealer(secret: secret, sessionID: sessionID, direction: .hostToViewer)
+    var opener = try UDPMediaCodec.Opener(secret: secret, sessionID: sessionID, direction: .hostToViewer, permitsParity: true)
+    var reassembler = UDPMediaCodec.Reassembler()
+    let payload = Data(repeating: 0x5c, count: 3000)
+    let frameID = UDPMediaCodec.makeFrameID(gopID: 3, pIndex: 7)
+    try expect(UDPMediaCodec.splitFrameID(frameID) == (3, 7), "frameID packing differs")
+    let wires = try sealer.seal(frameID: frameID, payload: payload, addParity: true)
+    try expect(wires.count == 4, "expected 3 data shards + 1 XOR parity shard")
+    var rebuilt: Data?
+    for index in [0, 2, 3] {
+        let frag = try opener.open(wires[index])
+        rebuilt = try reassembler.assemble(frag, at: 1_000_000)
+    }
+    try expect(rebuilt == payload && reassembler.parityRecoveredCount == 1, "XOR parity recovery failed")
+    try rejects("accepts replayed UDP fragment") { _ = try opener.open(wires[0]) }
+    let wrongDir = try? UDPMediaCodec.Opener(secret: secret, sessionID: sessionID, direction: .viewerToHost, permitsParity: true)
+    var openerWrong = wrongDir!
+    try rejects("accepts wrong-direction UDP fragment") { _ = try openerWrong.open(wires[1]) }
+
+    for audio: AudioControl in [.request, .accepted(sampleRate: 48_000, channels: 2, bitsPerSample: 16),
+                                .pcm(seq: 42, data: Data(repeating: 0x11, count: 1920)), .mute(true), .mute(false)] {
+        let encoded = try audio.encode()
+        try expect(AudioControl.matches(encoded) && (try AudioControl.decode(encoded)) == audio, "8RAU round trip differs")
+    }
+    try rejects("accepts unaligned PCM length") { _ = try AudioControl.pcm(seq: 1, data: Data([1, 2, 3])).encode() }
+
+    for pad: GamepadControl in [.request, .accepted(backendReady: true), .accepted(backendReady: false),
+                                .state(slot: 2, buttons: 0x1055, leftTrigger: 200, rightTrigger: 55, lx: -16384, ly: 16384, rx: 1, ry: -1),
+                                .releaseAll] {
+        let encoded = try pad.encode()
+        try expect(GamepadControl.matches(encoded) && (try GamepadControl.decode(encoded)) == pad, "8RGP round trip differs")
+    }
+    try rejects("accepts out-of-range gamepad slot") {
+        _ = try GamepadControl.state(slot: 4, buttons: 0, leftTrigger: 0, rightTrigger: 0, lx: 0, ly: 0, rx: 0, ry: 0).encode()
+    }
+}
+
 var tests: [(String, () throws -> Void)] = [
     ("Handshake authentication", testHandshake),
     ("AEAD direction and sequence", testCipher),
@@ -1164,6 +1209,7 @@ var tests: [(String, () throws -> Void)] = [
     ("Video feedback parsing and bounded credits", testVideoFeedback),
     ("Local cursor control encoding and bounds", testLocalCursorControl),
     ("Relative mouse control and coalescing", testRelativeMouseControlAndCoalescing),
+    ("v1.8 UDP FEC, audio, and gamepad protocols", testV18ProtocolsAndUDPMediaCodec),
 ]
 
 guard CommandLine.arguments.dropFirst().allSatisfy({ $0 == "--network" }) else {
