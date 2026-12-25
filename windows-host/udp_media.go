@@ -513,11 +513,12 @@ func (s *UDPMediaSender) IsConfirmed() bool {
 	return s.confirmed && !s.closed
 }
 
-// udpPaceBatch spreads large UDP P-frames evenly across at most 6 1ms gaps
-// (at least 6 datagrams/batch) to avoid tail-dropping MikroTik Wi-Fi queues.
+// udpPaceBatch spreads large UDP P-frames across at most 3 1ms gaps
+// (at least 10 datagrams/batch, ~4.5 ms max span) so trailing FEC shards
+// arrive well inside the viewer's reassembly window.
 func udpPaceBatch(totalDatagrams int) (batchSize int, maxSleeps int) {
-	const minBatch = 6
-	const capSleeps = 6
+	const minBatch = 10
+	const capSleeps = 3
 	if totalDatagrams <= minBatch {
 		return totalDatagrams, 0
 	}

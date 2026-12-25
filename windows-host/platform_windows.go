@@ -325,6 +325,7 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 	var udpSender *UDPMediaSender
 	var udpReady atomic.Bool
 	var udpEnabled atomic.Bool
+	var udpAckedCount atomic.Uint64
 	var udpPeerPort atomic.Uint32
 	var needRecoveryIDR atomic.Bool
 	keyframeWakeCh := make(chan struct{}, 1)
@@ -484,6 +485,7 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 			}
 			now := time.Now()
 			if elapsed, ok := gate.AcknowledgeUDPWithRTT(ts, now); ok {
+				udpAckedCount.Add(1)
 				abr.ObserveAckRTT(elapsed, now)
 			}
 		})
@@ -842,9 +844,9 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 						}
 						return
 					}
-					if pkt.IsKeyframe && udpEnabled.Load() && len(pkt.AVCC) > 20_000 {
-						// Let a large TCP IDR clear the Wi-Fi AP queue before the next GOP's UDP P-frames enter it.
-						gate.WaitForEmpty(35*time.Millisecond, stopCh)
+					if pkt.IsKeyframe && udpEnabled.Load() && len(pkt.AVCC) > 80_000 {
+						// Brief drain only after large TCP IDRs so the next GOP's UDP P-frames do not pile behind them.
+						gate.WaitForEmpty(10*time.Millisecond, stopCh)
 					}
 					select {
 					case <-stopCh:
@@ -908,7 +910,7 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 	var creditWaitStarted time.Time
 	var prevEncodedTsUs uint64
 	var lastUDPStallRecovery time.Time
-	var lastObservedAcked uint64
+	var lastObservedUDPAcked uint64
 	var consecutiveUDPStalls int
 
 	loopTimer := time.NewTimer(time.Hour)
@@ -1067,17 +1069,17 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 		}
 
 		now := time.Now()
-		_, _, currentAcked := gate.Stats()
-		if currentAcked > lastObservedAcked {
-			lastObservedAcked = currentAcked
+		currentUDPAcked := udpAckedCount.Load()
+		if currentUDPAcked > lastObservedUDPAcked {
+			lastObservedUDPAcked = currentUDPAcked
 			consecutiveUDPStalls = 0
 		}
 		if udpEnabled.Load() {
-			if oldest, ok := gate.OldestAge(now); ok && oldest >= 250*time.Millisecond &&
-				(lastUDPStallRecovery.IsZero() || now.Sub(lastUDPStallRecovery) >= 250*time.Millisecond) {
+			if oldest, ok := gate.OldestAge(now); ok && oldest >= 400*time.Millisecond &&
+				(lastUDPStallRecovery.IsZero() || now.Sub(lastUDPStallRecovery) >= 400*time.Millisecond) {
 				lastUDPStallRecovery = now
 				consecutiveUDPStalls++
-				if consecutiveUDPStalls >= 6 {
+				if consecutiveUDPStalls >= 4 {
 					hostLogf("8RUD stalled repeatedly (%d recoveries); falling back to reliable TCP video", consecutiveUDPStalls)
 					consecutiveUDPStalls = 0
 					disableUDP(true)

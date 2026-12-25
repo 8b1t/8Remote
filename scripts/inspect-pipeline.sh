@@ -179,11 +179,13 @@ def classify(e):
         tags.append("WIFI_UDP_LOSS")
     if float(e.get("decMaxMs", 0) or 0) >= 25:
         tags.append("IPAD_DECODE_STALL")
+    if pc and int(e.get("dropD", 0) or 0) == 0 and float(e.get("transitMaxMs", 0) or 0) >= 60 and float(pc.get("creditWaitMaxMs", 0) or 0) >= 60:
+        tags.append("WIFI_RADIO_FREEZE")
     if float(e.get("transitMaxMs", 0) or 0) >= 25 or float(e.get("pingMs", 0) or 0) >= 40:
         tags.append("WIFI_TRANSIT_SPIKE")
     fps = float(e.get("fps", 0) or 0)
     disp = float(e.get("dispFps", 0) or 0)
-    if fps >= 20 and disp < fps * 0.7:
+    if disp > 0 and fps >= 20 and disp < fps * 0.7:
         tags.append("IPAD_RENDER_STALL")
     if not tags and pc and float(pc.get("hostGapMaxMs", 0) or 0) >= 40:
         tags.append("PC_SOURCE_GAP")

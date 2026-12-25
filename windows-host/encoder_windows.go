@@ -591,7 +591,7 @@ func (e *MFH264Encoder) applyCodecAPISettings() {
 	if e.setCodecU32(&codecAPIDefaultBPics, 0) == nil {
 		e.zeroBFramesOK = true
 	}
-	_ = e.setCodecU32(&codecAPIMPVGOPSize, uint32(e.fps*10))
+	_ = e.setCodecU32(&codecAPIMPVGOPSize, uint32(e.fps*300))
 
 	rcErr := e.setCodecU32(&codecAPIRateControlMode, eAVEncCommonRateControlModeLowDelayVBR)
 	if rcErr != nil {

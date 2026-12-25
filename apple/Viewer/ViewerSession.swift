@@ -797,15 +797,13 @@ final class ViewerSession: ObservableObject {
                     hybridUDP.consecutiveUDPFailures = 0
                     hybridUDP.decodedUDPFrames = 0
                     hybridUDP.pendingOrderedPackets.removeAll()
-                    hybridUDP.pendingNextGopID = nil
-                    hybridUDP.pendingNextGopPackets.removeAll()
+                    hybridUDP.pendingFutureGops.removeAll()
                     hybridUDP.reassembler.reset()
                 } else {
                     hybridUDP.downgradedToTCP = true
                     hybridUDP.awaitingKeyframe = true
                     hybridUDP.pendingOrderedPackets.removeAll()
-                    hybridUDP.pendingNextGopID = nil
-                    hybridUDP.pendingNextGopPackets.removeAll()
+                    hybridUDP.pendingFutureGops.removeAll()
                     hybridUDP.reassembler.reset()
                 }
             }
@@ -820,8 +818,7 @@ final class ViewerSession: ObservableObject {
             hybridUDP.downgradedToTCP = true
             hybridUDP.awaitingKeyframe = true
             hybridUDP.pendingOrderedPackets.removeAll()
-            hybridUDP.pendingNextGopID = nil
-            hybridUDP.pendingNextGopPackets.removeAll()
+            hybridUDP.pendingFutureGops.removeAll()
             hybridUDP.reassembler.reset()
             if let dis = try? UDPMediaControl.disable.encode() {
                 channel?.send(.status(dis))
@@ -902,7 +899,7 @@ final class ViewerSession: ObservableObject {
             let missingFrameID = UDPMediaCodec.makeFrameID(gopID: gopID, pIndex: missingPIndex)
             let unrecoverable = hybridUDP.reassembler.isParityUnrecoverable(frameID: missingFrameID)
             let hasPartial = hybridUDP.reassembler.hasPartial(frameID: missingFrameID)
-            let delayMs = unrecoverable ? 6 : (hasPartial ? 20 : 12)
+            let delayMs = unrecoverable ? 6 : (hasPartial ? 30 : 16)
             let work = DispatchWorkItem { [weak self, weak channel] in
                 hybridUDP.reorderTimerWork = nil
                 guard channel != nil, !hybridUDP.downgradedToTCP, !hybridUDP.awaitingKeyframe,
@@ -942,7 +939,7 @@ final class ViewerSession: ObservableObject {
                 }
             }
             hybridUDP.partialExpiryWork = work
-            decoderQueue.asyncAfter(deadline: .now() + .milliseconds(28), execute: work)
+            decoderQueue.asyncAfter(deadline: .now() + .milliseconds(48), execute: work)
         }
         let decodeOrderedUDPChain: (VideoPacket, Int) -> Void = { [weak self, weak renderer] firstPacket, firstByteCount in
             guard let renderer else { return }
@@ -1069,17 +1066,19 @@ final class ViewerSession: ObservableObject {
             if hybridUDP.tcpKeyframeOrdinal == 0 || fragGopID > hybridUDP.tcpKeyframeOrdinal || hybridUDP.awaitingKeyframe {
                 if hybridUDP.awaitingKeyframe && fragGopID <= hybridUDP.retiredGopID { return }
                 guard fragPIndex <= 6 else { return }
-                if let existing = hybridUDP.pendingNextGopID {
-                    if fragGopID < existing { return }
-                    if fragGopID > existing {
-                        hybridUDP.pendingNextGopID = fragGopID
-                        hybridUDP.pendingNextGopPackets.removeAll()
-                    }
-                } else {
-                    hybridUDP.pendingNextGopID = fragGopID
+                for key in hybridUDP.pendingFutureGops.keys where key <= hybridUDP.retiredGopID || (hybridUDP.tcpKeyframeOrdinal > 0 && key < hybridUDP.tcpKeyframeOrdinal) {
+                    hybridUDP.pendingFutureGops.removeValue(forKey: key)
                 }
-                if hybridUDP.pendingNextGopPackets.count < 6 || hybridUDP.pendingNextGopPackets[fragPIndex] != nil {
-                    hybridUDP.pendingNextGopPackets[fragPIndex] = (packet, payload.count)
+                if hybridUDP.pendingFutureGops[fragGopID] == nil && hybridUDP.pendingFutureGops.count >= 2 {
+                    if let smallest = hybridUDP.pendingFutureGops.keys.min() {
+                        if fragGopID < smallest { return }
+                        hybridUDP.pendingFutureGops.removeValue(forKey: smallest)
+                    }
+                }
+                var bucket = hybridUDP.pendingFutureGops[fragGopID] ?? [:]
+                if bucket.count < 6 || bucket[fragPIndex] != nil {
+                    bucket[fragPIndex] = (packet, payload.count)
+                    hybridUDP.pendingFutureGops[fragGopID] = bucket
                 }
                 return
             }
@@ -1311,8 +1310,7 @@ final class ViewerSession: ObservableObject {
                         hybridUDP.downgradedToTCP = true
                         hybridUDP.awaitingKeyframe = true
                         hybridUDP.pendingOrderedPackets.removeAll()
-                        hybridUDP.pendingNextGopID = nil
-                        hybridUDP.pendingNextGopPackets.removeAll()
+                        hybridUDP.pendingFutureGops.removeAll()
                         hybridUDP.reassembler.reset()
                     }
                     DispatchQueue.main.async { [weak self, weak channel] in
@@ -1525,17 +1523,16 @@ final class ViewerSession: ObservableObject {
                         sendFeedback(.decoded(timestampUs: packet.timestampUs))
                     }
                     complete(true)
-                    if packet.isKeyframe, !hybridUDP.downgradedToTCP, let nextGop = hybridUDP.pendingNextGopID {
-                        if nextGop <= hybridUDP.retiredGopID || nextGop < hybridUDP.tcpKeyframeOrdinal {
-                            hybridUDP.pendingNextGopID = nil
-                            hybridUDP.pendingNextGopPackets.removeAll()
-                        } else if nextGop == hybridUDP.tcpKeyframeOrdinal {
-                            var valid = hybridUDP.pendingNextGopPackets.filter {
+                    if packet.isKeyframe, !hybridUDP.downgradedToTCP {
+                        for key in hybridUDP.pendingFutureGops.keys where key <= hybridUDP.retiredGopID || key < hybridUDP.tcpKeyframeOrdinal {
+                            hybridUDP.pendingFutureGops.removeValue(forKey: key)
+                        }
+                        if let queued = hybridUDP.pendingFutureGops.removeValue(forKey: hybridUDP.tcpKeyframeOrdinal) {
+                            let nextGop = hybridUDP.tcpKeyframeOrdinal
+                            var valid = queued.filter {
                                 $0.value.packet.timestampUs > hybridUDP.lastTCPKeyframeTs
                                     && $0.value.packet.timestampUs > hybridUDP.lastDecodedTs
                             }
-                            hybridUDP.pendingNextGopID = nil
-                            hybridUDP.pendingNextGopPackets.removeAll()
                             if let first = valid.removeValue(forKey: 1) {
                                 hybridUDP.activeGopID = nextGop
                                 hybridUDP.expectedPIndex = 1
@@ -4425,8 +4422,7 @@ private struct HybridUDPDecodeState {
     var consecutiveUDPFailures = 0
     var consecutiveTCPDecodeErrors = 0
     var pendingOrderedPackets: [UInt32: (packet: VideoPacket, byteCount: Int)] = [:]
-    var pendingNextGopID: UInt32?
-    var pendingNextGopPackets: [UInt32: (packet: VideoPacket, byteCount: Int)] = [:]
+    var pendingFutureGops: [UInt32: [UInt32: (packet: VideoPacket, byteCount: Int)]] = [:]
     var decodedUDPFrames = 0
     var downgradedToTCP = false
     var tcpKeyframeOrdinal: UInt32 = 0
