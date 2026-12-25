@@ -52,6 +52,11 @@ final class ViewerSession: ObservableObject {
     @Published private(set) var connectedGamepadCount = 0
     @Published private(set) var udpFECRecoveredCount = 0
     @Published private(set) var udpDroppedFrames = 0
+    @Published private(set) var udpDropExpired = 0
+    @Published private(set) var udpDropReorder = 0
+    @Published private(set) var udpDropUnrec = 0
+    @Published private(set) var udpDropOOO = 0
+    @Published private(set) var udpDropDecode = 0
     @Published private(set) var udpKeyframeReqCount = 0
     @Published private(set) var tcpKeyframeCount = 0
     @Published private(set) var scrollDiag: String = ""
@@ -123,6 +128,7 @@ final class ViewerSession: ObservableObject {
     private var lastMoveDispatchedAt: TimeInterval = 0
     private var moveFlushWorkItem: DispatchWorkItem?
     private let minimumMoveInterval: TimeInterval = 0.008
+    private var effectiveMoveInterval: TimeInterval { (maximumDisplayFPS ?? 60) > 60 ? minimumMoveInterval : 0.012 }
     private var sequence: UInt64 = 1
     private var udpInputSeq: UInt64 = 1
     private var generation = UUID()
@@ -891,6 +897,7 @@ final class ViewerSession: ObservableObject {
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.generation == generation, !self.terminating else { return }
                     self.udpDroppedFrames += 1
+                    self.udpDropReorder += 1
                 }
             }
             hybridUDP.reorderTimerWork = work
@@ -913,6 +920,7 @@ final class ViewerSession: ObservableObject {
                     DispatchQueue.main.async { [weak self] in
                         guard let self, self.generation == generation, !self.terminating else { return }
                         self.udpDroppedFrames += delta
+                        self.udpDropExpired += delta
                     }
                 }
                 if hybridUDP.reassembler.partialFrameCount > 0 {
@@ -956,7 +964,9 @@ final class ViewerSession: ObservableObject {
                     }
                     if acknowledgesVideo.value {
                         self?.udpReceiverBox.sendAck(current.packet.timestampUs)
-                        sendFeedback(.decoded(timestampUs: current.packet.timestampUs))
+                        if hybridUDP.decodedUDPFrames % 10 == 0 {
+                            sendFeedback(.decoded(timestampUs: current.packet.timestampUs))
+                        }
                     }
                     nextToDecode = hybridUDP.pendingOrderedPackets.removeValue(forKey: hybridUDP.expectedPIndex)
                     if hybridUDP.pendingOrderedPackets.isEmpty {
@@ -972,6 +982,7 @@ final class ViewerSession: ObservableObject {
                     DispatchQueue.main.async { [weak self] in
                         guard let self, self.generation == generation, !self.terminating else { return }
                         self.udpDroppedFrames += 1
+                        self.udpDropDecode += 1
                     }
                     break
                 }
@@ -1007,6 +1018,7 @@ final class ViewerSession: ObservableObject {
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.generation == generation, !self.terminating else { return }
                     self.udpDroppedFrames += delta
+                    self.udpDropExpired += delta
                 }
             }
             if hybridUDP.reassembler.partialFrameCount == 0 {
@@ -1031,6 +1043,7 @@ final class ViewerSession: ObservableObject {
                         DispatchQueue.main.async { [weak self] in
                             guard let self, self.generation == generation, !self.terminating else { return }
                             self.udpDroppedFrames += 1
+                            self.udpDropUnrec += 1
                         }
                     }
                     hybridUDP.reorderTimerWork = work
@@ -1079,6 +1092,7 @@ final class ViewerSession: ObservableObject {
                     DispatchQueue.main.async { [weak self] in
                         guard let self, self.generation == generation, !self.terminating else { return }
                         self.udpDroppedFrames += 1
+                        self.udpDropOOO += 1
                     }
                     return
                 }
@@ -1098,6 +1112,7 @@ final class ViewerSession: ObservableObject {
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.generation == generation, !self.terminating else { return }
                     self.udpDroppedFrames += 1
+                    self.udpDropOOO += 1
                 }
                 return
             }
@@ -2013,6 +2028,11 @@ final class ViewerSession: ObservableObject {
         connectedGamepadCount = 0
         udpFECRecoveredCount = 0
         udpDroppedFrames = 0
+        udpDropExpired = 0
+        udpDropReorder = 0
+        udpDropUnrec = 0
+        udpDropOOO = 0
+        udpDropDecode = 0
         udpKeyframeReqCount = 0
         tcpKeyframeCount = 0
         scrollDiag = ""
@@ -2574,7 +2594,7 @@ final class ViewerSession: ObservableObject {
             let now = ProcessInfo.processInfo.systemUptime
             let usesUDP = hostSupportsUDPInput && udpVideoActive && udpReceiver != nil
             if deferredMove == nil && (usesUDP || (!inputInFlight && pendingInput.isEmpty)) &&
-                now - lastMoveDispatchedAt >= minimumMoveInterval {
+                now - lastMoveDispatchedAt >= effectiveMoveInterval {
                 lastMoveDispatchedAt = now
                 return dispatchMoveOrRelativeMove(input)
             }
@@ -2589,7 +2609,7 @@ final class ViewerSession: ObservableObject {
             } else {
                 deferredMove = input
             }
-            scheduleDeferredMoveFlush(after: (lastMoveDispatchedAt + minimumMoveInterval) - now)
+            scheduleDeferredMoveFlush(after: (lastMoveDispatchedAt + effectiveMoveInterval) - now)
             return true
         } else {
             guard flushDeferredMove() else { return false }
@@ -2685,6 +2705,11 @@ final class ViewerSession: ObservableObject {
         connectedGamepadCount = 0
         udpFECRecoveredCount = 0
         udpDroppedFrames = 0
+        udpDropExpired = 0
+        udpDropReorder = 0
+        udpDropUnrec = 0
+        udpDropOOO = 0
+        udpDropDecode = 0
         udpKeyframeReqCount = 0
         tcpKeyframeCount = 0
         scrollDiag = ""
@@ -2762,6 +2787,11 @@ final class ViewerSession: ObservableObject {
         connectedGamepadCount = 0
         udpFECRecoveredCount = 0
         udpDroppedFrames = 0
+        udpDropExpired = 0
+        udpDropReorder = 0
+        udpDropUnrec = 0
+        udpDropOOO = 0
+        udpDropDecode = 0
         udpKeyframeReqCount = 0
         tcpKeyframeCount = 0
         scrollDiag = ""

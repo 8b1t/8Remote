@@ -795,6 +795,10 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 						}
 						return
 					}
+					if pkt.IsKeyframe && udpEnabled.Load() && len(pkt.AVCC) > 20_000 {
+						// Let a large TCP IDR clear the Wi-Fi AP queue before the next GOP's UDP P-frames enter it.
+						gate.WaitForEmpty(35*time.Millisecond, stopCh)
+					}
 					select {
 					case <-stopCh:
 						return

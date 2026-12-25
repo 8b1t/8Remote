@@ -2428,7 +2428,11 @@ private struct ViewerTelemetryFooter: View {
                             .accessibilityLabel("Texture ready to presentation, \(presentMean) milliseconds average, \(presentMax) maximum, \(presentGaps) gaps over 25 milliseconds")
                     }
                     if session.udpVideoActive || session.udpFECRecoveredCount > 0 || session.udpDroppedFrames > 0 {
-                        Text("UDP FEC recovered \(session.udpFECRecoveredCount) · dropped \(session.udpDroppedFrames)")
+                        if session.udpDroppedFrames > 0 {
+                            Text("UDP FEC recovered \(session.udpFECRecoveredCount) · dropped \(session.udpDroppedFrames) (exp \(session.udpDropExpired) reo \(session.udpDropReorder) unr \(session.udpDropUnrec) ooo \(session.udpDropOOO) dec \(session.udpDropDecode))")
+                        } else {
+                            Text("UDP FEC recovered \(session.udpFECRecoveredCount) · dropped 0")
+                        }
                     }
                     let maxDecodeGap = session.rates.maximumDecodeGapMs.formatted(.number.precision(.fractionLength(0)))
                     let maxSrcGap = session.rates.maximumSourceGapMs.formatted(.number.precision(.fractionLength(0)))

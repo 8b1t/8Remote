@@ -199,6 +199,39 @@ func (g *VideoFeedbackGate) IsFull() bool {
 	return g.feedbackActive && g.credits.IsFull()
 }
 
+// WaitForEmpty waits up to maxWait for outstanding credits to clear so large TCP
+// IDRs can drain from the Wi-Fi AP queue before subsequent UDP P-frames enter it.
+func (g *VideoFeedbackGate) WaitForEmpty(maxWait time.Duration, stopCh <-chan struct{}) bool {
+	if maxWait <= 0 {
+		return false
+	}
+	deadline := time.Now().Add(maxWait)
+	for {
+		g.mu.Lock()
+		if !g.feedbackActive || g.credits.Count() == 0 {
+			g.mu.Unlock()
+			return true
+		}
+		wakeCh := g.wakeCh
+		g.mu.Unlock()
+
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			return false
+		}
+		timer := time.NewTimer(rem)
+		select {
+		case <-stopCh:
+			timer.Stop()
+			return false
+		case <-wakeCh:
+			timer.Stop()
+		case <-timer.C:
+			return false
+		}
+	}
+}
+
 func (g *VideoFeedbackGate) OldestAge(now time.Time) (time.Duration, bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()

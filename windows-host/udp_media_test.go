@@ -630,22 +630,22 @@ func TestUDPMediaAudioInputGamepadAndOptions(t *testing.T) {
 }
 
 func TestUDPPaceBatch(t *testing.T) {
-	for _, n := range []int{0, 1, 5, 10} {
+	for _, n := range []int{0, 1, 5, 6} {
 		batch, sleeps := udpPaceBatch(n)
 		if sleeps != 0 || batch != n {
 			t.Fatalf("udpPaceBatch(%d) = (%d, %d), want (%d, 0)", n, batch, sleeps, n)
 		}
 	}
-	for _, n := range []int{11, 25, 45, 50} {
+	for _, n := range []int{7, 15, 30, 42} {
 		batch, sleeps := udpPaceBatch(n)
-		if batch != 10 || sleeps != 4 {
-			t.Fatalf("udpPaceBatch(%d) = (%d, %d), want (10, 4)", n, batch, sleeps)
+		if batch != 6 || sleeps != 6 {
+			t.Fatalf("udpPaceBatch(%d) = (%d, %d), want (6, 6)", n, batch, sleeps)
 		}
 	}
 	for _, n := range []int{60, 80, 120} {
 		batch, sleeps := udpPaceBatch(n)
-		if sleeps > 4 || sleeps <= 0 {
-			t.Fatalf("udpPaceBatch(%d) sleeps = %d, want 1..4", n, sleeps)
+		if sleeps > 6 || sleeps <= 0 {
+			t.Fatalf("udpPaceBatch(%d) sleeps = %d, want 1..6", n, sleeps)
 		}
 		actualSleeps := 0
 		for i := 0; i < n; i++ {

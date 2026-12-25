@@ -302,3 +302,41 @@ func TestVideoFeedbackGatePostUDPDuplicateTCPAckIgnored(t *testing.T) {
 		t.Fatalf("expected duplicate post-UDP TCP ACK(200) ignored, got hasSample=%v err=%v", hasSample, err)
 	}
 }
+
+func TestVideoFeedbackGateWaitForEmpty(t *testing.T) {
+	gate := NewVideoFeedbackGate(3)
+	_ = gate.AcceptFeedback(func() error { return nil })
+	gate.SetLossTolerant(true)
+	stopCh := make(chan struct{})
+
+	// Immediate return when already empty.
+	if !gate.WaitForEmpty(50*time.Millisecond, stopCh) {
+		t.Fatal("expected immediate true when already empty")
+	}
+
+	// Send one frame and verify WaitForEmpty wakes promptly on UDP ACK.
+	p1 := VideoPacket{TimestampUs: 100, Width: 64, Height: 64, IsKeyframe: true, AVCC: []byte{0, 0, 0, 1, 0x65}}
+	_ = gate.WaitAndSendPacket(&p1, stopCh, func([]byte, bool) error { return nil })
+	go func() {
+		time.Sleep(10 * time.Millisecond)
+		gate.AcknowledgeUDPWithRTT(100, time.Now())
+	}()
+	t0 := time.Now()
+	if !gate.WaitForEmpty(500*time.Millisecond, stopCh) {
+		t.Fatal("expected WaitForEmpty to return true when ACK cleared credits")
+	}
+	if elapsed := time.Since(t0); elapsed >= 150*time.Millisecond {
+		t.Fatalf("WaitForEmpty did not wake promptly: %v", elapsed)
+	}
+
+	// Unacknowledged frame returns false promptly after maxWait.
+	p2 := VideoPacket{TimestampUs: 200, Width: 64, Height: 64, IsKeyframe: true, AVCC: []byte{0, 0, 0, 1, 0x65}}
+	_ = gate.WaitAndSendPacket(&p2, stopCh, func([]byte, bool) error { return nil })
+	t1 := time.Now()
+	if gate.WaitForEmpty(25*time.Millisecond, stopCh) {
+		t.Fatal("expected WaitForEmpty to return false on timeout")
+	}
+	if elapsed := time.Since(t1); elapsed < 20*time.Millisecond {
+		t.Fatalf("WaitForEmpty returned too early: %v", elapsed)
+	}
+}
