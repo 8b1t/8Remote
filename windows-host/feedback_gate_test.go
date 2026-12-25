@@ -35,8 +35,8 @@ func TestVideoFeedbackGateDisableLossTolerantTransition(t *testing.T) {
 	now := time.Now()
 	// Stale in-flight ACKs from cleared UDP frames must be ignored safely in TCP mode.
 	for _, staleTs := range []uint64{10, 20, 30} {
-		if err := gate.Acknowledge(staleTs, now); err != nil {
-			t.Fatalf("expected stale ACK ts=%d ignored after DisableLossTolerant, got %v", staleTs, err)
+		if _, hasSample, err := gate.AcknowledgeWithRTT(staleTs, now); err != nil || hasSample {
+			t.Fatalf("expected stale ACK ts=%d ignored with hasSample=false after DisableLossTolerant, got hasSample=%v err=%v", staleTs, hasSample, err)
 		}
 	}
 	// Future timestamps must still be rejected.
@@ -54,10 +54,25 @@ func TestVideoFeedbackGateDisableLossTolerantTransition(t *testing.T) {
 	if err := gate.Acknowledge(50, time.Now()); err == nil {
 		t.Fatalf("expected out-of-order TCP ACK ts=50 before ts=40 to fail")
 	}
-	if err := gate.Acknowledge(40, time.Now()); err != nil {
-		t.Fatalf("expected in-order TCP ACK ts=40 to succeed: %v", err)
+	if elapsed, hasSample, err := gate.AcknowledgeWithRTT(40, time.Now().Add(20*time.Millisecond)); err != nil || !hasSample || elapsed <= 0 {
+		t.Fatalf("expected in-order TCP ACK ts=40 with positive RTT, got elapsed=%v hasSample=%v err=%v", elapsed, hasSample, err)
 	}
-	if err := gate.Acknowledge(50, time.Now()); err != nil {
-		t.Fatalf("expected in-order TCP ACK ts=50 to succeed: %v", err)
+	if elapsed, hasSample, err := gate.AcknowledgeWithRTT(50, time.Now().Add(25*time.Millisecond)); err != nil || !hasSample || elapsed <= 0 {
+		t.Fatalf("expected in-order TCP ACK ts=50 with positive RTT, got elapsed=%v hasSample=%v err=%v", elapsed, hasSample, err)
+	}
+
+	// Loss-tolerant cumulative ACK should report RTT sample and ignore covered earlier ts.
+	gate.SetLossTolerant(true)
+	for _, ts := range []uint64{60, 70} {
+		pkt := VideoPacket{TimestampUs: ts, Width: 64, Height: 64, IsKeyframe: ts == 60, AVCC: []byte{0, 0, 0, 1, 0x65}}
+		if err := gate.WaitAndSendPacket(&pkt, stopCh, func([]byte, bool) error { return nil }); err != nil {
+			t.Fatalf("send UDP ts=%d: %v", ts, err)
+		}
+	}
+	if elapsed, hasSample, err := gate.AcknowledgeWithRTT(70, time.Now().Add(15*time.Millisecond)); err != nil || !hasSample || elapsed <= 0 {
+		t.Fatalf("expected cumulative ACK ts=70 with positive RTT, got elapsed=%v hasSample=%v err=%v", elapsed, hasSample, err)
+	}
+	if _, hasSample, err := gate.AcknowledgeWithRTT(60, time.Now().Add(20*time.Millisecond)); err != nil || hasSample {
+		t.Fatalf("expected covered stale ACK ts=60 ignored with hasSample=false, got hasSample=%v err=%v", hasSample, err)
 	}
 }

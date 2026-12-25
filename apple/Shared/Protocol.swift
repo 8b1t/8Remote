@@ -329,7 +329,8 @@ enum UDPMediaControl: Equatable, Sendable {
 
 /// Production AEAD fragment codec with single-shard XOR FEC for hybrid UDP P-frames.
 /// Key is HKDF-SHA256(secret, salt=sessionID, info="8Remote/UDPMedia/v1/<dir>").
-/// frameID 1 is reserved for the viewer-to-host probe; video P-frames use (gopID << 32) | pIndex.
+/// frameID 1 is reserved for the viewer-to-host probe and frameID 2 for UDP RTT ping/echo;
+/// video P-frames use (gopID << 32) | pIndex.
 enum UDPMediaCodec {
     static let maximumWireBytes = 1200
     static let maximumFrameBytes = 2 * 1024 * 1024
@@ -338,6 +339,7 @@ enum UDPMediaCodec {
     static let replayWindow = 4096
     static let payloadBytes = 1140
     static let probeFrameID: UInt64 = 1
+    static let pingFrameID: UInt64 = 2
     private static let headerBytes = 32
     private static let magic = Data([0x38, 0x52, 0x44, 0x47, 1]) // 8RDG v1
 

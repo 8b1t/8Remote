@@ -75,6 +75,7 @@ var (
 	codecAPIMPVGOPSize      = guid{0x95f31b26, 0x95a4, 0x41aa, [8]byte{0x93, 0x03, 0x24, 0x6a, 0x7f, 0xc6, 0xee, 0xf1}}
 	codecAPIDefaultBPics    = guid{0x8d390aac, 0xdc5c, 0x4200, [8]byte{0xb5, 0x7f, 0x81, 0x4d, 0x04, 0xba, 0xba, 0xb2}}
 	codecAPIRateControlMode = guid{0x1c0608e9, 0x370c, 0x4710, [8]byte{0x8a, 0x58, 0xcb, 0x61, 0x81, 0xc4, 0x24, 0x23}}
+	codecAPIMeanBitRate     = guid{0xf7222374, 0x2144, 0x4815, [8]byte{0xb5, 0x50, 0xa3, 0x7f, 0x8e, 0x12, 0xee, 0x52}}
 	codecAPIMaxBitRate      = guid{0x9651eae4, 0x39b9, 0x4ebf, [8]byte{0x85, 0xef, 0xd7, 0xf4, 0x44, 0xec, 0x74, 0x65}}
 	codecAPIQualityVsSpeed  = guid{0x98332df8, 0x03cd, 0x476b, [8]byte{0x89, 0xfa, 0x3f, 0x9e, 0x44, 0x2d, 0xec, 0x9f}}
 )
@@ -592,8 +593,26 @@ func (e *MFH264Encoder) applyCodecAPISettings() {
 	if rcErr != nil {
 		rcErr = e.setCodecU32(&codecAPIRateControlMode, eAVEncCommonRateControlModeCBR)
 	}
+	meanBrErr := e.setCodecU32(&codecAPIMeanBitRate, uint32(e.bitrate))
 	maxBrErr := e.setCodecU32(&codecAPIMaxBitRate, uint32(e.bitrate))
-	e.rateCtrlOK = rcErr == nil && maxBrErr == nil
+	e.rateCtrlOK = rcErr == nil && (meanBrErr == nil || maxBrErr == nil)
+}
+
+func (e *MFH264Encoder) Bitrate() int { return e.bitrate }
+
+// SetBitrate dynamically adjusts mean and max encoder bitrate via ICodecAPI.
+// Must only be called on the stream loop goroutine that owns e.
+func (e *MFH264Encoder) SetBitrate(bps int) bool {
+	if e == nil || e.codecAPI == nil || bps <= 0 {
+		return false
+	}
+	meanErr := e.setCodecU32(&codecAPIMeanBitRate, uint32(bps))
+	maxErr := e.setCodecU32(&codecAPIMaxBitRate, uint32(bps))
+	if meanErr == nil || maxErr == nil {
+		e.bitrate = bps
+		return true
+	}
+	return false
 }
 
 func (e *MFH264Encoder) Codec() VideoCodec { return e.codec }

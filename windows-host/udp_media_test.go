@@ -159,6 +159,113 @@ func TestUDPMediaSenderProbeAndSend(t *testing.T) {
 	}
 }
 
+func TestUDPMediaSenderPingEcho(t *testing.T) {
+	secret := bytes.Repeat([]byte{0x44}, 32)
+	sessionID := bytes.Repeat([]byte{0xcd}, 16)
+	confirmedCh := make(chan uint16, 1)
+
+	sender, port, err := NewUDPMediaSender(secret, sessionID, net.ParseIP("127.0.0.1"), func(peerPort uint16) {
+		select {
+		case confirmedCh <- peerPort:
+		default:
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sender.Close()
+
+	client, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	target := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(port)}
+
+	sealer, _ := NewUDPMediaSealer(secret, sessionID, UDPMediaDirViewToHost)
+	opener, _ := NewUDPMediaOpener(secret, sessionID, UDPMediaDirHostToView, false)
+
+	tsPayload := make([]byte, 8)
+	binary.BigEndian.PutUint64(tsPayload, 0x0123456789abcdef)
+
+	// Ping before probe confirmation must be rejected with no echo.
+	earlyPing, err := sealer.Seal(UDPMediaPingFrameID, tsPayload, false)
+	if err != nil || len(earlyPing) != 1 {
+		t.Fatalf("seal early ping: %v", err)
+	}
+	if _, err := client.WriteToUDP(earlyPing[0], target); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(1500 * time.Millisecond)
+	for {
+		_, _, _, rejected := sender.Stats()
+		if rejected >= 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("expected pre-confirmation ping to be rejected")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Confirm peer with authenticated probe.
+	probes, err := sealer.Seal(UDPMediaProbeFrameID, sessionID, false)
+	if err != nil || len(probes) != 1 {
+		t.Fatalf("seal probe: %v", err)
+	}
+	if _, err := client.WriteToUDP(probes[0], target); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-confirmedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("UDP sender did not confirm probe")
+	}
+
+	// Invalid ping length (4 bytes) after confirmation must be rejected.
+	_, _, _, rejectedBefore := sender.Stats()
+	badPing, err := sealer.Seal(UDPMediaPingFrameID, []byte{1, 2, 3, 4}, false)
+	if err != nil || len(badPing) != 1 {
+		t.Fatalf("seal bad ping: %v", err)
+	}
+	if _, err := client.WriteToUDP(badPing[0], target); err != nil {
+		t.Fatal(err)
+	}
+	deadline = time.Now().Add(1500 * time.Millisecond)
+	for {
+		_, _, _, rejected := sender.Stats()
+		if rejected > rejectedBefore {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("expected invalid-length ping to be rejected")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Valid 8-byte ping after confirmation must be echoed identically.
+	ping, err := sealer.Seal(UDPMediaPingFrameID, tsPayload, false)
+	if err != nil || len(ping) != 1 {
+		t.Fatalf("seal ping: %v", err)
+	}
+	if _, err := client.WriteToUDP(ping[0], target); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, UDPMediaMaxWireBytes)
+	_ = client.SetReadDeadline(time.Now().Add(2 * time.Second))
+	readN, _, err := client.ReadFromUDP(buf)
+	if err != nil {
+		t.Fatalf("read ping echo: %v", err)
+	}
+	frag, err := opener.Open(buf[:readN])
+	if err != nil {
+		t.Fatalf("open ping echo: %v", err)
+	}
+	if frag.FrameID != UDPMediaPingFrameID || frag.Count != 1 || !bytes.Equal(frag.Payload, tsPayload) {
+		t.Fatalf("unexpected echo fragment: %+v", frag)
+	}
+}
+
 type recordingWriter struct {
 	writes [][]byte
 }

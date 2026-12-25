@@ -97,6 +97,7 @@ final class ViewerSession: ObservableObject {
 
     private var channel: SecureChannel?
     private var udpReceiver: UDPMediaReceiver?
+    private var lastUDPRTTAt: TimeInterval = 0
     private var audioPlayer: ViewerAudioPlayer?
     private nonisolated let audioBox = AudioPlayerBox()
     private var gamepadBridge: ViewerGamepadBridge?
@@ -663,6 +664,9 @@ final class ViewerSession: ObservableObject {
         channel.onRTT = { [weak self] rtt in
             DispatchQueue.main.async {
                 guard let self, self.generation == generation, self.connected else { return }
+                if self.udpVideoActive && ProcessInfo.processInfo.systemUptime - self.lastUDPRTTAt < 5.0 {
+                    return
+                }
                 self.pingMs = rtt
             }
         }
@@ -770,6 +774,7 @@ final class ViewerSession: ObservableObject {
                 self.udpReceiver?.stop()
                 self.udpReceiver = nil
                 self.udpVideoActive = false
+                self.lastUDPRTTAt = 0
             }
         }
         let requestUDPKeyframe: () -> Void = { [weak channel] in
@@ -1009,6 +1014,13 @@ final class ViewerSession: ObservableObject {
                                 decoderQueue.async {
                                     handleUDPFragment(frag)
                                 }
+                            },
+                            onRTT: { [weak self] rtt in
+                                DispatchQueue.main.async {
+                                    guard let self, self.generation == generation, self.connected, !self.terminating else { return }
+                                    self.lastUDPRTTAt = ProcessInfo.processInfo.systemUptime
+                                    self.pingMs = rtt
+                                }
                             }
                         ) else { return }
                         self.udpReceiver = receiver
@@ -1032,6 +1044,7 @@ final class ViewerSession: ObservableObject {
                         self.udpReceiver?.stop()
                         self.udpReceiver = nil
                         self.udpVideoActive = false
+                        self.lastUDPRTTAt = 0
                     }
                 case .request, .keyframeRequest:
                     break
@@ -1540,6 +1553,7 @@ final class ViewerSession: ObservableObject {
             udpReceiver?.stop()
             udpReceiver = nil
             udpVideoActive = false
+            lastUDPRTTAt = 0
             if let dis = try? UDPMediaControl.disable.encode() {
                 channel.send(.status(dis))
             }
@@ -1590,6 +1604,7 @@ final class ViewerSession: ObservableObject {
         authenticatedInvite = nil
         connected = false
         pingMs = nil
+        lastUDPRTTAt = 0
         routeBadge = nil
         activeCodec = nil
         hostSupportsRelativeMouse = false
@@ -2219,6 +2234,7 @@ final class ViewerSession: ObservableObject {
         authenticatedInvite = nil
         connected = false
         pingMs = nil
+        lastUDPRTTAt = 0
         routeBadge = nil
         activeCodec = nil
         hostSupportsRelativeMouse = false
@@ -2287,6 +2303,7 @@ final class ViewerSession: ObservableObject {
         connected = false
         hasSession = false
         pingMs = nil
+        lastUDPRTTAt = 0
         routeBadge = nil
         activeCodec = nil
         hostSupportsRelativeMouse = false
@@ -3978,15 +3995,19 @@ private final class UDPMediaReceiver {
     private var sealer: UDPMediaCodec.Sealer
     private var opener: UDPMediaCodec.Opener
     private let onFragment: (UDPMediaCodec.Fragment) -> Void
+    private let onRTT: ((Double) -> Void)?
+    private var pingTimer: DispatchSourceTimer?
     private var stopped = false
 
     init(host: String, port: UInt16, secret: Data, sessionID: Data,
-         onFragment: @escaping (UDPMediaCodec.Fragment) -> Void) throws {
+         onFragment: @escaping (UDPMediaCodec.Fragment) -> Void,
+         onRTT: ((Double) -> Void)? = nil) throws {
         guard let nwPort = NWEndpoint.Port(rawValue: port) else {
             throw RemoteError.invalid("Invalid UDP port.")
         }
         self.sessionID = sessionID
         self.onFragment = onFragment
+        self.onRTT = onRTT
         sealer = try UDPMediaCodec.Sealer(secret: secret, sessionID: sessionID, direction: .viewerToHost)
         opener = try UDPMediaCodec.Opener(secret: secret, sessionID: sessionID, direction: .hostToViewer, permitsParity: true)
         let params = NWParameters.udp
@@ -4002,6 +4023,7 @@ private final class UDPMediaReceiver {
                 if case .ready = state {
                     self.sendProbes(remaining: 3)
                     self.receiveLoop()
+                    self.startPingLoop()
                 }
             }
             self.connection.start(queue: self.queue)
@@ -4021,12 +4043,52 @@ private final class UDPMediaReceiver {
         }
     }
 
+    private func startPingLoop() {
+        guard pingTimer == nil, onRTT != nil else { return }
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + .milliseconds(400), repeating: .seconds(2))
+        timer.setEventHandler { [weak self] in
+            self?.sendPing()
+        }
+        pingTimer = timer
+        timer.resume()
+    }
+
+    private func sendPing() {
+        guard !stopped else { return }
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        var payload = Data(count: 8)
+        for i in 0..<8 {
+            payload[i] = UInt8((nowNs >> UInt64((7 - i) * 8)) & 0xff)
+        }
+        if let datagrams = try? sealer.seal(frameID: UDPMediaCodec.pingFrameID, payload: payload, addParity: false),
+           let ping = datagrams.first {
+            connection.send(content: ping, completion: .contentProcessed { _ in })
+        }
+    }
+
     private func receiveLoop() {
         guard !stopped else { return }
         connection.receiveMessage { [weak self] data, _, _, error in
             guard let self, !self.stopped else { return }
             if let data, !data.isEmpty, let fragment = try? self.opener.open(data) {
-                self.onFragment(fragment)
+                if fragment.frameID == UDPMediaCodec.pingFrameID {
+                    if fragment.count == 1 && fragment.payload.count == 8 {
+                        var sentNs: UInt64 = 0
+                        for byte in fragment.payload {
+                            sentNs = (sentNs << 8) | UInt64(byte)
+                        }
+                        let nowNs = DispatchTime.now().uptimeNanoseconds
+                        if nowNs >= sentNs {
+                            let rttMs = Double(nowNs - sentNs) / 1_000_000.0
+                            if rttMs < 10_000 {
+                                self.onRTT?(rttMs)
+                            }
+                        }
+                    }
+                } else {
+                    self.onFragment(fragment)
+                }
             }
             if error == nil && !self.stopped {
                 self.receiveLoop()
@@ -4038,6 +4100,8 @@ private final class UDPMediaReceiver {
         queue.async { [weak self] in
             guard let self, !self.stopped else { return }
             self.stopped = true
+            self.pingTimer?.cancel()
+            self.pingTimer = nil
             self.connection.cancel()
         }
     }

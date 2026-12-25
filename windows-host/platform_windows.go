@@ -246,6 +246,7 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 		creditWindow = 4
 	}
 	gate := NewVideoFeedbackGate(creditWindow)
+	abr := NewAdaptiveBitrateController(cfg.Bitrate)
 
 	disableUDP := func(closeSender bool) {
 		udpSenderMu.Lock()
@@ -345,6 +346,7 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 				}
 			},
 			OnUDPKeyframeReq: func() {
+				abr.ObserveUDPKeyframeRequest(time.Now())
 				forceKeyPending.Store(true)
 				gate.ResetForKeyframe()
 			},
@@ -467,9 +469,15 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 				hostLogf("8RVF video feedback accepted (%d-frame credit window active)", creditWindow)
 			},
 			func(ts uint64) {
-				if err := gate.Acknowledge(ts, time.Now()); err != nil {
+				now := time.Now()
+				elapsed, hasSample, err := gate.AcknowledgeWithRTT(ts, now)
+				if err != nil {
 					hostLogf("Invalid decoded video ACK (ts=%d): %v", ts, err)
 					ch.Close("invalid decoded video acknowledgement")
+					return
+				}
+				if hasSample {
+					abr.ObserveAckRTT(elapsed, now)
 				}
 			},
 		)
@@ -609,6 +617,8 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 	var statCapNs int64
 	var statNV12Ns int64
 	var statEncNs int64
+	appliedBitrate := cfg.Bitrate
+	abrSupported := true
 	lastHealthLog := time.Now()
 
 	waitBriefly := func(d time.Duration) bool {
@@ -676,8 +686,9 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 				avgNV12Ms = float64(statNV12Ns) * inv
 				avgEncMs = float64(statEncNs) * inv
 			}
-			hostLogf("Stream status: fps=%.1f framesEncoded=%d cap=%.2fms nv12=%.2fms enc=%.2fms acked=%d outstanding=%d feedbackActive=%v udp=%v audio=%v backend=%s",
-				fps, framesEncoded, avgCapMs, avgNV12Ms, avgEncMs, acked, out, fb, udpEnabled.Load(), audioStarted.Load(), capturer.BackendName())
+			_, _, _, lastAckRttMs, _, _ := abr.Snapshot()
+			hostLogf("Stream status: fps=%.1f framesEncoded=%d cap=%.2fms nv12=%.2fms enc=%.2fms acked=%d outstanding=%d feedbackActive=%v udp=%v audio=%v backend=%s ackRtt=%.1fms bitrate=%.1fMbps",
+				fps, framesEncoded, avgCapMs, avgNV12Ms, avgEncMs, acked, out, fb, udpEnabled.Load(), audioStarted.Load(), capturer.BackendName(), lastAckRttMs, float64(appliedBitrate)/1_000_000.0)
 			statFrames, statCapNs, statNV12Ns, statEncNs = 0, 0, 0, 0
 			lastHealthLog = now
 		}
@@ -710,6 +721,20 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 			tsUs = lastTs + 1
 		}
 		lastTs = tsUs
+
+		if abrSupported {
+			if desired := abr.CurrentBitrate(); desired != appliedBitrate {
+				if enc.SetBitrate(desired) {
+					_, tier, maxTier, lastRtt, ema, _ := abr.Snapshot()
+					hostLogf("Adaptive bitrate: %.1f Mbps -> %.1f Mbps (tier %d/%d, ackRtt=%.1fms ema=%.1fms)",
+						float64(appliedBitrate)/1_000_000.0, float64(desired)/1_000_000.0, tier, maxTier, lastRtt, ema)
+					appliedBitrate = desired
+				} else {
+					abrSupported = false
+					hostLogf("Adaptive bitrate disabled: encoder rejected dynamic bitrate update")
+				}
+			}
+		}
 
 		var pkts []VideoPacket
 		var capNs, nv12Ns, encNs int64
@@ -767,6 +792,8 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 				encMu.Lock()
 				enc = newEnc
 				encMu.Unlock()
+				appliedBitrate = cfg.Bitrate
+				abrSupported = true
 				streamInfo = enc.ShortSummary() + " · " + capturer.BackendName()
 				if cfg.OnStreamInfo != nil {
 					cfg.OnStreamInfo(w, h, streamInfo)
@@ -812,6 +839,8 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 				encMu.Lock()
 				enc = newEnc
 				encMu.Unlock()
+				appliedBitrate = cfg.Bitrate
+				abrSupported = true
 				streamInfo = enc.ShortSummary() + " · " + capturer.BackendName()
 				if cfg.OnStreamInfo != nil {
 					cfg.OnStreamInfo(w, h, streamInfo)

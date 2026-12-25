@@ -110,12 +110,19 @@ func (g *VideoFeedbackGate) ResetForKeyframe() {
 // on strict TCP mode; loss-tolerant UDP mode safely ignores stale ACKs from frames cleared
 // by ResetForKeyframe() or an earlier cumulative AcknowledgeUpTo while rejecting future ts.
 func (g *VideoFeedbackGate) Acknowledge(ts uint64, now time.Time) error {
+	_, _, err := g.AcknowledgeWithRTT(ts, now)
+	return err
+}
+
+// AcknowledgeWithRTT matches Acknowledge and also returns the send-to-ACK elapsed duration
+// (hasSample=true) when an active credit entry is acknowledged. Ignored stale pre-reset
+// ACKs return hasSample=false with nil error.
+func (g *VideoFeedbackGate) AcknowledgeWithRTT(ts uint64, now time.Time) (elapsed time.Duration, hasSample bool, err error) {
 	g.mu.Lock()
 	if !g.feedbackActive {
 		g.mu.Unlock()
-		return nil
+		return 0, false, nil
 	}
-	var err error
 	if g.lossTolerant {
 		if ts > g.lastSentTs {
 			err = errors.New("unexpected video acknowledgment")
@@ -124,9 +131,10 @@ func (g *VideoFeedbackGate) Acknowledge(ts uint64, now time.Time) error {
 			err = nil
 		} else {
 			var popped int
-			popped, _, err = g.credits.AcknowledgeUpTo(ts, now)
+			popped, elapsed, err = g.credits.AcknowledgeUpTo(ts, now)
 			if err == nil {
 				g.ackedCount += uint64(popped)
+				hasSample = true
 			}
 		}
 	} else {
@@ -136,9 +144,10 @@ func (g *VideoFeedbackGate) Acknowledge(ts uint64, now time.Time) error {
 			// Stale in-flight ACK from before a UDP->TCP recovery reset.
 			err = nil
 		} else {
-			_, err = g.credits.Acknowledge(ts, now)
+			elapsed, err = g.credits.Acknowledge(ts, now)
 			if err == nil {
 				g.ackedCount++
+				hasSample = true
 			}
 		}
 	}
@@ -149,7 +158,7 @@ func (g *VideoFeedbackGate) Acknowledge(ts uint64, now time.Time) error {
 		default:
 		}
 	}
-	return err
+	return elapsed, hasSample, err
 }
 
 func (g *VideoFeedbackGate) IsFull() bool {

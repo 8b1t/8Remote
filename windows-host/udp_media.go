@@ -21,6 +21,7 @@ const (
 	UDPMediaHeaderBytes    = 32
 	UDPMediaReplayWindow   = 4096
 	UDPMediaProbeFrameID   = uint64(1)
+	UDPMediaPingFrameID    = uint64(2)
 	UDPMediaDirHostToView  = uint8(1)
 	UDPMediaDirViewToHost  = uint8(2)
 )
@@ -301,25 +302,42 @@ func (s *UDPMediaSender) readLoop() {
 			continue
 		}
 		frag, err := s.opener.Open(buf[:n])
-		if err != nil || frag.FrameID != UDPMediaProbeFrameID || frag.Count != 1 || !bytes.Equal(frag.Payload, s.sessionID) {
+		if err != nil {
 			s.rejectedProbes.Add(1)
 			continue
 		}
-		s.mu.Lock()
-		if s.closed {
+		if frag.FrameID == UDPMediaProbeFrameID && frag.Count == 1 && bytes.Equal(frag.Payload, s.sessionID) {
+			s.mu.Lock()
+			if s.closed {
+				s.mu.Unlock()
+				return
+			}
+			firstConfirm := !s.confirmed
+			s.confirmed = true
+			addrCopy := *addr
+			addrCopy.IP = append(net.IP(nil), addr.IP...)
+			s.peerAddr = &addrCopy
+			cb := s.onConfirmed
 			s.mu.Unlock()
-			return
+			if firstConfirm && cb != nil {
+				cb(uint16(addr.Port))
+			}
+			continue
 		}
-		firstConfirm := !s.confirmed
-		s.confirmed = true
-		addrCopy := *addr
-		addrCopy.IP = append(net.IP(nil), addr.IP...)
-		s.peerAddr = &addrCopy
-		cb := s.onConfirmed
-		s.mu.Unlock()
-		if firstConfirm && cb != nil {
-			cb(uint16(addr.Port))
+		if frag.FrameID == UDPMediaPingFrameID && frag.Count == 1 && len(frag.Payload) == 8 {
+			s.mu.Lock()
+			ok := s.confirmed && !s.closed
+			s.mu.Unlock()
+			if !ok {
+				s.rejectedProbes.Add(1)
+				continue
+			}
+			if wires, serr := s.sealer.Seal(UDPMediaPingFrameID, frag.Payload, false); serr == nil && len(wires) == 1 {
+				_, _ = s.conn.WriteToUDP(wires[0], addr)
+			}
+			continue
 		}
+		s.rejectedProbes.Add(1)
 	}
 }
 

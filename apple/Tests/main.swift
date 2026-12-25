@@ -1177,6 +1177,23 @@ func testV18ProtocolsAndUDPMediaCodec() throws {
     var openerWrong = wrongDir!
     try rejects("accepts wrong-direction UDP fragment") { _ = try openerWrong.open(wires[1]) }
 
+    try expect(UDPMediaCodec.pingFrameID == 2 && UDPMediaCodec.pingFrameID != UDPMediaCodec.probeFrameID,
+               "pingFrameID must be reserved as 2 and distinct from probeFrameID")
+    let pingPayload = Data([0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef])
+    var v2hSealer = try UDPMediaCodec.Sealer(secret: secret, sessionID: sessionID, direction: .viewerToHost)
+    var v2hOpener = try UDPMediaCodec.Opener(secret: secret, sessionID: sessionID, direction: .viewerToHost, permitsParity: false)
+    let pingWires = try v2hSealer.seal(frameID: UDPMediaCodec.pingFrameID, payload: pingPayload, addParity: false)
+    try expect(pingWires.count == 1, "expected single UDP ping datagram")
+    let openedPing = try v2hOpener.open(pingWires[0])
+    try expect(openedPing.frameID == UDPMediaCodec.pingFrameID && openedPing.count == 1 && openedPing.payload == pingPayload,
+               "UDP ping viewerToHost round trip differs")
+    var h2vEchoSealer = try UDPMediaCodec.Sealer(secret: secret, sessionID: sessionID, direction: .hostToViewer)
+    var h2vEchoOpener = try UDPMediaCodec.Opener(secret: secret, sessionID: sessionID, direction: .hostToViewer, permitsParity: true)
+    let echoWires = try h2vEchoSealer.seal(frameID: UDPMediaCodec.pingFrameID, payload: openedPing.payload, addParity: false)
+    let openedEcho = try h2vEchoOpener.open(echoWires[0])
+    try expect(openedEcho.frameID == UDPMediaCodec.pingFrameID && openedEcho.count == 1 && openedEcho.payload == pingPayload,
+               "UDP ping echo hostToViewer round trip differs")
+
     for audio: AudioControl in [.request, .accepted(sampleRate: 48_000, channels: 2, bitsPerSample: 16),
                                 .pcm(seq: 42, data: Data(repeating: 0x11, count: 1920)), .mute(true), .mute(false)] {
         let encoded = try audio.encode()
