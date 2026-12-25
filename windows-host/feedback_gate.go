@@ -170,6 +170,26 @@ func (g *VideoFeedbackGate) AcknowledgeWithRTT(ts uint64, now time.Time) (elapse
 	return elapsed, hasSample, err
 }
 
+// AcknowledgeUDPWithRTT handles cumulative loss-tolerant ACKs arriving over UDP.
+// Stale, reordered, future, or non-UDP ACKs are ignored cleanly without closing the session.
+func (g *VideoFeedbackGate) AcknowledgeUDPWithRTT(ts uint64, now time.Time) (elapsed time.Duration, hasSample bool) {
+	g.mu.Lock()
+	if !g.feedbackActive || !g.lossTolerant || ts == 0 || ts > g.lastSentTs ||
+		ts <= g.clearedUpTo || len(g.credits.outstanding) == 0 || ts < g.credits.outstanding[0].timestamp {
+		g.mu.Unlock()
+		return 0, false
+	}
+	popped, e, err := g.credits.AcknowledgeUpTo(ts, now)
+	if err != nil {
+		g.mu.Unlock()
+		return 0, false
+	}
+	g.ackedCount += uint64(popped)
+	g.broadcastWakeLocked()
+	g.mu.Unlock()
+	return e, true
+}
+
 func (g *VideoFeedbackGate) IsFull() bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()

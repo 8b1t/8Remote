@@ -343,6 +343,7 @@ enum UDPMediaCodec {
     static let audioFrameID: UInt64 = 3
     static let inputFrameID: UInt64 = 4
     static let gamepadFrameID: UInt64 = 5
+    static let ackFrameID: UInt64 = 6
     private static let headerBytes = 32
     private static let magic = Data([0x38, 0x52, 0x44, 0x47, 1]) // 8RDG v1
 
@@ -490,6 +491,11 @@ enum UDPMediaCodec {
         private(set) var lastParityRecoveryFrameID: UInt64?
         var partialFrameCount: Int { partials.count }
         func hasPartial(frameID: UInt64) -> Bool { partials[frameID] != nil }
+
+        func isParityUnrecoverable(frameID: UInt64) -> Bool {
+            guard let p = partials[frameID] else { return false }
+            return p.parity != nil && p.fragments.count < p.count - 1
+        }
 
         mutating func expire(at now: UInt64) throws {
             guard lastNow.map({ now >= $0 }) ?? true else { throw Failure.invalid }

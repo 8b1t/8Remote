@@ -176,3 +176,56 @@ func TestVideoFeedbackGateOldestAgeAndReset(t *testing.T) {
 		t.Fatalf("expected OldestAge (0, false) after ResetForKeyframe, got age=%v ok=%v", age, ok)
 	}
 }
+
+func TestVideoFeedbackGateUDPAckAndRedundantTCPAck(t *testing.T) {
+	gate := NewVideoFeedbackGate(3)
+	if err := gate.AcceptFeedback(func() error { return nil }); err != nil {
+		t.Fatalf("AcceptFeedback: %v", err)
+	}
+	stopCh := make(chan struct{})
+	pkt0 := VideoPacket{TimestampUs: 10, Width: 64, Height: 64, IsKeyframe: true, AVCC: []byte{0, 0, 0, 1, 0x65}}
+	if err := gate.WaitAndSendPacket(&pkt0, stopCh, func([]byte, bool) error { return nil }); err != nil {
+		t.Fatalf("WaitAndSendPacket(10): %v", err)
+	}
+	// Outside loss-tolerant mode, UDP ACK must be a safe no-op.
+	if elapsed, ok := gate.AcknowledgeUDPWithRTT(10, time.Now()); ok || elapsed != 0 {
+		t.Fatalf("expected UDP ACK ignored when lossTolerant=false, got elapsed=%v ok=%v", elapsed, ok)
+	}
+	gate.SetLossTolerant(true)
+	for _, ts := range []uint64{20, 30} {
+		pkt := VideoPacket{TimestampUs: ts, Width: 64, Height: 64, AVCC: []byte{0, 0, 0, 1, 0x41}}
+		if err := gate.WaitAndSendPacket(&pkt, stopCh, func([]byte, bool) error { return nil }); err != nil {
+			t.Fatalf("WaitAndSendPacket(%d): %v", ts, err)
+		}
+	}
+	if !gate.IsFull() {
+		t.Fatalf("expected gate full with 3 un-ACKed frames")
+	}
+	wakeCh := gate.WakeCh()
+	now := time.Now().Add(10 * time.Millisecond)
+	if elapsed, ok := gate.AcknowledgeUDPWithRTT(20, now); !ok || elapsed <= 0 {
+		t.Fatalf("expected cumulative UDP ACK(20) to succeed, got elapsed=%v ok=%v", elapsed, ok)
+	}
+	select {
+	case <-wakeCh:
+	default:
+		t.Fatalf("expected AcknowledgeUDPWithRTT to broadcast wake")
+	}
+	if gate.IsFull() {
+		t.Fatalf("expected gate not full after cumulative UDP ACK(20)")
+	}
+	// Redundant TCP ACK for covered ts must be ignored safely.
+	if _, hasSample, err := gate.AcknowledgeWithRTT(20, now.Add(time.Millisecond)); err != nil || hasSample {
+		t.Fatalf("expected redundant TCP ACK(20) ignored, got hasSample=%v err=%v", hasSample, err)
+	}
+	if _, hasSample, err := gate.AcknowledgeWithRTT(10, now.Add(time.Millisecond)); err != nil || hasSample {
+		t.Fatalf("expected redundant TCP ACK(10) ignored, got hasSample=%v err=%v", hasSample, err)
+	}
+	// Future and zero ts over UDP must be safe no-ops.
+	if _, ok := gate.AcknowledgeUDPWithRTT(999, now); ok {
+		t.Fatalf("expected future UDP ACK ignored")
+	}
+	if _, ok := gate.AcknowledgeUDPWithRTT(0, now); ok {
+		t.Fatalf("expected zero UDP ACK ignored")
+	}
+}

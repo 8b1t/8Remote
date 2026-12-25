@@ -26,6 +26,7 @@ const (
 	UDPMediaAudioFrameID   = uint64(3)
 	UDPMediaInputFrameID   = uint64(4)
 	UDPMediaGamepadFrameID = uint64(5)
+	UDPMediaAckFrameID     = uint64(6)
 	UDPMediaDirHostToView  = uint8(1)
 	UDPMediaDirViewToHost  = uint8(2)
 )
@@ -239,8 +240,9 @@ type UDPMediaSender struct {
 	closed      bool
 	addParity   bool
 	paceBatches bool
-	onInput     func(InputMessage)
-	onGamepad   func(GamepadState)
+	onInput      func(InputMessage)
+	onGamepad    func(GamepadState)
+	onDecodedAck func(uint64)
 
 	// Confined to readLoop goroutine.
 	lastMoveSeq    uint64
@@ -310,6 +312,12 @@ func (s *UDPMediaSender) SetInputHandlers(onInput func(InputMessage), onGamepad 
 	s.mu.Lock()
 	s.onInput = onInput
 	s.onGamepad = onGamepad
+	s.mu.Unlock()
+}
+
+func (s *UDPMediaSender) SetAckHandler(onAck func(uint64)) {
+	s.mu.Lock()
+	s.onDecodedAck = onAck
 	s.mu.Unlock()
 }
 
@@ -458,6 +466,21 @@ func (s *UDPMediaSender) readLoop() {
 			}
 			continue
 		}
+		if frag.FrameID == UDPMediaAckFrameID && frag.Count == 1 && len(frag.Payload) == 8 {
+			s.mu.Lock()
+			ok := s.confirmed && !s.closed
+			cb := s.onDecodedAck
+			s.mu.Unlock()
+			if !ok {
+				s.rejectedProbes.Add(1)
+				continue
+			}
+			ts := binary.BigEndian.Uint64(frag.Payload)
+			if cb != nil {
+				cb(ts)
+			}
+			continue
+		}
 		s.rejectedProbes.Add(1)
 	}
 }
@@ -489,7 +512,7 @@ func (s *UDPMediaSender) SendPFrame(gopID, pIndex uint32, rawPacket []byte) (int
 	sentBytes := uint64(0)
 	sleeps := 0
 	for i, w := range wires {
-		if paceBatches && len(wires) > 16 && i > 0 && i%16 == 0 && sleeps < 3 {
+		if paceBatches && len(wires) > 12 && i > 0 && i%12 == 0 && sleeps < 3 {
 			sleeps++
 			time.Sleep(time.Millisecond)
 		}

@@ -23,6 +23,7 @@ final class VideoRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
         var videoMbps = 0.0
         var meanDecodeMs = 0.0
         var maximumDecodeGapMs = 0.0
+        var maximumSourceGapMs = 0.0
         var decodeGapsOver40Ms: UInt64 = 0
         var meanPresentationMs = 0.0
         var maximumPresentationMs = 0.0
@@ -141,6 +142,7 @@ final class VideoRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
         var totalDecodeNanoseconds: UInt64 = 0
         var decodeGapsOver40Ms: UInt64 = 0
         var maximumDecodeGapNanoseconds: UInt64 = 0
+        var maximumSourceGapUs: UInt64 = 0
         #if DEBUG
         var timingMaxima = NetworkTimingMaxima()
         var peakGPUCommandsInFlight = 0
@@ -216,6 +218,7 @@ final class VideoRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
                 videoMbps: Double(encodedBytes - previous.encodedBytes) * 8 / (elapsed * 1_000_000),
                 meanDecodeMs: timingCount == 0 ? 0 : Double(decodeNanoseconds) / Double(timingCount) / 1_000_000,
                 maximumDecodeGapMs: Double(maximumDecodeGapNanoseconds) / 1_000_000,
+                maximumSourceGapMs: Double(maximumSourceGapUs) / 1_000,
                 decodeGapsOver40Ms: decodeGapsOver40Ms - previous.decodeGapsOver40Ms,
                 meanPresentationMs: presentationCount == 0 ? 0 : presentationSeconds * 1000 / Double(presentationCount),
                 maximumPresentationMs: presentationCount == 0 ? 0 : maximumPresentationSeconds * 1000,
@@ -537,6 +540,7 @@ final class VideoRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
     private var lastPresentedFrameID: UInt64 = 0
     private var lastTextureReadyTime: CFTimeInterval?
     private var lastDecodeCompletedUptime: UInt64?
+    private var lastDecodedPacketTimestampUs: UInt64?
     #if DEBUG
     private var lastSuccessfulDecodeUptime: UInt64?
     #endif
@@ -719,6 +723,7 @@ final class VideoRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
             lastUniquePresentationTime = nil
             lastTextureReadyTime = nil
             lastDecodeCompletedUptime = nil
+            lastDecodedPacketTimestampUs = nil
             #if DEBUG
             lastSuccessfulDecodeUptime = nil
             #endif
@@ -745,7 +750,7 @@ final class VideoRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
     }
 
     @discardableResult
-    func recordDecodeDuration(startedAt: UInt64, completedAt: UInt64, generation: UUID) -> Bool {
+    func recordDecodeDuration(startedAt: UInt64, completedAt: UInt64, packetTimestampUs: UInt64? = nil, generation: UUID) -> Bool {
         let nanoseconds = completedAt - startedAt
         lock.lock()
         defer { lock.unlock() }
@@ -758,6 +763,12 @@ final class VideoRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
             statistics.maximumDecodeGapNanoseconds = max(statistics.maximumDecodeGapNanoseconds, gap)
         }
         lastDecodeCompletedUptime = completedAt
+        if let ts = packetTimestampUs {
+            if let prev = lastDecodedPacketTimestampUs, ts >= prev {
+                statistics.maximumSourceGapUs = max(statistics.maximumSourceGapUs, ts - prev)
+            }
+            lastDecodedPacketTimestampUs = ts
+        }
         #if DEBUG
         if Self.collectsDiagnostics {
             if let previous = lastSuccessfulDecodeUptime, completedAt >= previous {
@@ -1010,6 +1021,7 @@ final class VideoRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
                 statistics.maximumDrawableAcquisitionSeconds = 0
                 statistics.maximumPresentRequestToDisplaySeconds = 0
                 statistics.maximumDecodeGapNanoseconds = 0
+                statistics.maximumSourceGapUs = 0
                 #if DEBUG
                 statistics.timingMaxima = NetworkTimingMaxima()
                 statistics.maximumDecodedCompletionGapNanoseconds = 0

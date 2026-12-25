@@ -376,7 +376,7 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 		}
 	}()
 
-	creditWindow := 3
+	creditWindow := 4
 	if cfg.CreditWindow >= 1 && cfg.CreditWindow <= 6 {
 		creditWindow = cfg.CreditWindow
 	} else if cfg.LowPing {
@@ -458,6 +458,15 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 		}
 		sender.SetOptions(useFEC, paceBatches)
 		sender.SetInputHandlers(cfg.OnUDPInput, cfg.OnUDPGamepad)
+		sender.SetAckHandler(func(ts uint64) {
+			if !udpEnabled.Load() {
+				return
+			}
+			now := time.Now()
+			if elapsed, ok := gate.AcknowledgeUDPWithRTT(ts, now); ok {
+				abr.ObserveAckRTT(elapsed, now)
+			}
+		})
 		hostLogf("8RUD UDP media listener bound on port %d (fec=%v pace=%v)", port, useFEC, paceBatches)
 		udpSender = sender
 		udpSenderMu.Unlock()
