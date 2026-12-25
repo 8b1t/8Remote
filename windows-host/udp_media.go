@@ -343,8 +343,13 @@ func (s *UDPMediaSender) SendAudio(adpcmBlock []byte) error {
 
 func (s *UDPMediaSender) readLoop() {
 	buf := make([]byte, UDPMediaMaxWireBytes+64)
+	var lastDeadline time.Time
 	for {
-		_ = s.conn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+		now := time.Now()
+		if lastDeadline.IsZero() || now.Sub(lastDeadline) >= 200*time.Millisecond {
+			_ = s.conn.SetReadDeadline(now.Add(500 * time.Millisecond))
+			lastDeadline = now
+		}
 		n, addr, err := s.conn.ReadFromUDP(buf)
 		if err != nil {
 			s.mu.Lock()
@@ -354,6 +359,7 @@ func (s *UDPMediaSender) readLoop() {
 				return
 			}
 			if ne, ok := err.(net.Error); ok && ne.Timeout() {
+				lastDeadline = time.Time{}
 				continue
 			}
 			return
@@ -480,13 +486,11 @@ func (s *UDPMediaSender) SendPFrame(gopID, pIndex uint32, rawPacket []byte) (int
 	if err != nil {
 		return 0, err
 	}
-	split1 := -1
-	if paceBatches && len(wires) >= 24 {
-		split1 = len(wires) / 2
-	}
 	sentBytes := uint64(0)
+	sleeps := 0
 	for i, w := range wires {
-		if i > 0 && i == split1 {
+		if paceBatches && len(wires) > 16 && i > 0 && i%16 == 0 && sleeps < 3 {
+			sleeps++
 			time.Sleep(time.Millisecond)
 		}
 		n, err := s.conn.WriteToUDP(w, target)

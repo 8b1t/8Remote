@@ -334,8 +334,8 @@ enum UDPMediaControl: Equatable, Sendable {
 enum UDPMediaCodec {
     static let maximumWireBytes = 1200
     static let maximumFrameBytes = 2 * 1024 * 1024
-    static let maximumPartialFrames = 4
-    static let expiryNanoseconds: UInt64 = 35_000_000
+    static let maximumPartialFrames = 8
+    static let expiryNanoseconds: UInt64 = 45_000_000
     static let replayWindow = 4096
     static let payloadBytes = 1140
     static let probeFrameID: UInt64 = 1

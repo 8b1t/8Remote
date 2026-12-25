@@ -875,6 +875,7 @@ final class ViewerSession: ObservableObject {
         }
         let scheduleReorderTimer: (UInt32, UInt32) -> Void = { [weak self, weak channel] gopID, missingPIndex in
             guard hybridUDP.reorderTimerWork == nil else { return }
+            let hasPartial = hybridUDP.reassembler.hasPartial(frameID: UDPMediaCodec.makeFrameID(gopID: gopID, pIndex: missingPIndex))
             let work = DispatchWorkItem { [weak self, weak channel] in
                 hybridUDP.reorderTimerWork = nil
                 guard channel != nil, !hybridUDP.downgradedToTCP, !hybridUDP.awaitingKeyframe,
@@ -886,7 +887,7 @@ final class ViewerSession: ObservableObject {
                 }
             }
             hybridUDP.reorderTimerWork = work
-            decoderQueue.asyncAfter(deadline: .now() + .milliseconds(12), execute: work)
+            decoderQueue.asyncAfter(deadline: .now() + .milliseconds(hasPartial ? 35 : 18), execute: work)
         }
         let decodeOrderedUDPChain: (VideoPacket, Int) -> Void = { [weak self, weak renderer] firstPacket, firstByteCount in
             guard let renderer else { return }
@@ -2390,18 +2391,36 @@ final class ViewerSession: ObservableObject {
         deferredMove = nil
     }
 
+    private func dispatchMoveOrRelativeMove(_ input: InputMessage) -> Bool {
+        if hostSupportsUDPInput, udpVideoActive, let udpReceiver {
+            guard udpInputSeq < UInt64.max else {
+                failSession("The UDP input sequence reached its limit.")
+                return false
+            }
+            var udpInput = input
+            udpInput.seq = udpInputSeq
+            udpInputSeq += 1
+            if let data = try? JSONEncoder().encode(udpInput), data.count <= UDPMediaCodec.payloadBytes {
+                udpReceiver.sendInput(data)
+                return true
+            }
+        }
+        guard pendingInput.count < 64 else {
+            failSession("The connection could not keep up with remote input.")
+            return false
+        }
+        pendingInput.append(input)
+        sendNext()
+        return true
+    }
+
     private func flushDeferredMove() -> Bool {
         moveFlushWorkItem?.cancel()
         moveFlushWorkItem = nil
         guard let pending = deferredMove else { return true }
         deferredMove = nil
-        guard pendingInput.count < 64 else {
-            failSession("The connection could not keep up with remote input.")
-            return false
-        }
         lastMoveDispatchedAt = ProcessInfo.processInfo.systemUptime
-        pendingInput.append(pending)
-        return true
+        return dispatchMoveOrRelativeMove(pending)
     }
 
     private func scheduleDeferredMoveFlush(after delay: TimeInterval) {
@@ -2440,32 +2459,16 @@ final class ViewerSession: ObservableObject {
         }
         #endif
         guard connected, !terminating else { return false }
-        if hostSupportsUDPInput, udpVideoActive, let udpReceiver,
-           input.kind == "relativeMove" || input.kind == "move" {
-            guard flushDeferredMove() else { return false }
-            guard udpInputSeq < UInt64.max else {
-                failSession("The UDP input sequence reached its limit.")
-                return false
-            }
-            var udpInput = input
-            udpInput.seq = udpInputSeq
-            udpInputSeq += 1
-            if let data = try? JSONEncoder().encode(udpInput), data.count <= UDPMediaCodec.payloadBytes {
-                udpReceiver.sendInput(data)
-                return true
-            }
-        }
         if input.kind == "releaseAll" {
             cancelDeferredMove()
             pendingInput.removeAll()
         } else if input.kind == "move" || input.kind == "relativeMove" {
             let now = ProcessInfo.processInfo.systemUptime
-            if deferredMove == nil && !inputInFlight && pendingInput.isEmpty &&
+            let usesUDP = hostSupportsUDPInput && udpVideoActive && udpReceiver != nil
+            if deferredMove == nil && (usesUDP || (!inputInFlight && pendingInput.isEmpty)) &&
                 now - lastMoveDispatchedAt >= minimumMoveInterval {
                 lastMoveDispatchedAt = now
-                pendingInput.append(input)
-                sendNext()
-                return true
+                return dispatchMoveOrRelativeMove(input)
             }
             if input.kind == "move", deferredMove?.kind == "move" {
                 deferredMove = input
@@ -4333,7 +4336,8 @@ private final class ViewerAudioPlayer {
 }
 
 private final class UDPMediaReceiver {
-    private let queue = DispatchQueue(label: "8Remote.viewer.udp", qos: .userInteractive)
+    private let receiveQueue = DispatchQueue(label: "8Remote.viewer.udp.recv", qos: .userInteractive)
+    private let sendQueue = DispatchQueue(label: "8Remote.viewer.udp.send", qos: .userInteractive)
     private let connection: NWConnection
     private let sessionID: Data
     private var sealer: UDPMediaCodec.Sealer
@@ -4342,7 +4346,7 @@ private final class UDPMediaReceiver {
     private let onRTT: ((Double) -> Void)?
     private let onAudio: ((Data) -> Void)?
     private var pingTimer: DispatchSourceTimer?
-    private var stopped = false
+    private let stoppedBox = AtomicBoolBox(false)
 
     init(host: String, port: UInt16, secret: Data, sessionID: Data,
          prohibitOtherInterfaces: Bool = false,
@@ -4359,7 +4363,6 @@ private final class UDPMediaReceiver {
         sealer = try UDPMediaCodec.Sealer(secret: secret, sessionID: sessionID, direction: .viewerToHost)
         opener = try UDPMediaCodec.Opener(secret: secret, sessionID: sessionID, direction: .hostToViewer, permitsParity: true)
         let params = NWParameters.udp
-        params.serviceClass = .interactiveVideo
         if prohibitOtherInterfaces {
             params.prohibitedInterfaceTypes = [.cellular, .loopback, .other]
         }
@@ -4367,28 +4370,31 @@ private final class UDPMediaReceiver {
     }
 
     func start() {
-        queue.async { [weak self] in
-            guard let self, !self.stopped else { return }
+        receiveQueue.async { [weak self] in
+            guard let self, !self.stoppedBox.value else { return }
             self.connection.stateUpdateHandler = { [weak self] state in
-                guard let self, !self.stopped else { return }
+                guard let self, !self.stoppedBox.value else { return }
                 if case .ready = state {
-                    self.sendProbes(remaining: 5)
                     self.receiveLoop()
-                    self.startPingLoop()
+                    self.sendQueue.async { [weak self] in
+                        guard let self, !self.stoppedBox.value else { return }
+                        self.sendProbes(remaining: 5)
+                        self.startPingLoop()
+                    }
                 }
             }
-            self.connection.start(queue: self.queue)
+            self.connection.start(queue: self.receiveQueue)
         }
     }
 
     private func sendProbes(remaining: Int) {
-        guard !stopped, remaining > 0 else { return }
+        guard !stoppedBox.value, remaining > 0 else { return }
         if let datagrams = try? sealer.seal(frameID: UDPMediaCodec.probeFrameID, payload: sessionID, addParity: false),
            let probe = datagrams.first {
             connection.send(content: probe, completion: .contentProcessed { _ in })
         }
         if remaining > 1 {
-            queue.asyncAfter(deadline: .now() + .milliseconds(120)) { [weak self] in
+            sendQueue.asyncAfter(deadline: .now() + .milliseconds(120)) { [weak self] in
                 self?.sendProbes(remaining: remaining - 1)
             }
         }
@@ -4396,7 +4402,7 @@ private final class UDPMediaReceiver {
 
     private func startPingLoop() {
         guard pingTimer == nil, onRTT != nil else { return }
-        let timer = DispatchSource.makeTimerSource(queue: queue)
+        let timer = DispatchSource.makeTimerSource(queue: sendQueue)
         timer.schedule(deadline: .now() + .milliseconds(400), repeating: .seconds(2))
         timer.setEventHandler { [weak self] in
             self?.sendPing()
@@ -4406,7 +4412,7 @@ private final class UDPMediaReceiver {
     }
 
     private func sendPing() {
-        guard !stopped else { return }
+        guard !stoppedBox.value else { return }
         let nowNs = DispatchTime.now().uptimeNanoseconds
         var payload = Data(count: 8)
         for i in 0..<8 {
@@ -4419,9 +4425,9 @@ private final class UDPMediaReceiver {
     }
 
     private func receiveLoop() {
-        guard !stopped else { return }
+        guard !stoppedBox.value else { return }
         connection.receiveMessage { [weak self] data, _, _, error in
-            guard let self, !self.stopped else { return }
+            guard let self, !self.stoppedBox.value else { return }
             if let data, !data.isEmpty, let fragment = try? self.opener.open(data) {
                 if fragment.frameID == UDPMediaCodec.pingFrameID {
                     if fragment.count == 1 && fragment.payload.count == 8 {
@@ -4445,7 +4451,7 @@ private final class UDPMediaReceiver {
                     self.onFragment(fragment)
                 }
             }
-            if error == nil && !self.stopped {
+            if error == nil && !self.stoppedBox.value {
                 self.receiveLoop()
             }
         }
@@ -4453,8 +4459,8 @@ private final class UDPMediaReceiver {
 
     func sendInput(_ payload: Data) {
         guard !payload.isEmpty, payload.count <= UDPMediaCodec.payloadBytes else { return }
-        queue.async { [weak self] in
-            guard let self, !self.stopped else { return }
+        sendQueue.async { [weak self] in
+            guard let self, !self.stoppedBox.value else { return }
             if let datagrams = try? self.sealer.seal(frameID: UDPMediaCodec.inputFrameID, payload: payload, addParity: false),
                let wire = datagrams.first {
                 self.connection.send(content: wire, completion: .contentProcessed { _ in })
@@ -4464,8 +4470,8 @@ private final class UDPMediaReceiver {
 
     func sendGamepad(_ payload: Data) {
         guard !payload.isEmpty, payload.count <= UDPMediaCodec.payloadBytes else { return }
-        queue.async { [weak self] in
-            guard let self, !self.stopped else { return }
+        sendQueue.async { [weak self] in
+            guard let self, !self.stoppedBox.value else { return }
             if let datagrams = try? self.sealer.seal(frameID: UDPMediaCodec.gamepadFrameID, payload: payload, addParity: false),
                let wire = datagrams.first {
                 self.connection.send(content: wire, completion: .contentProcessed { _ in })
@@ -4474,12 +4480,14 @@ private final class UDPMediaReceiver {
     }
 
     func stop() {
-        queue.async { [weak self] in
-            guard let self, !self.stopped else { return }
-            self.stopped = true
+        stoppedBox.value = true
+        sendQueue.async { [weak self] in
+            guard let self else { return }
             self.pingTimer?.cancel()
             self.pingTimer = nil
-            self.connection.cancel()
+        }
+        receiveQueue.async { [weak self] in
+            self?.connection.cancel()
         }
     }
 }

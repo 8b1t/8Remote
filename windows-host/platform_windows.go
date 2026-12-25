@@ -389,7 +389,7 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 		creditWindow = 5
 	}
 	useFEC := !cfg.DisableFEC
-	paceBatches := cfg.LowPing
+	paceBatches := true
 	hostLogf("Low-ping options: lowPing=%v fec=%v paceBatches=%v creditWindow=%d", cfg.LowPing, useFEC, paceBatches, creditWindow)
 	gate := NewVideoFeedbackGate(creditWindow)
 	abr := NewAdaptiveBitrateController(cfg.Bitrate)
