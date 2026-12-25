@@ -1166,7 +1166,11 @@ func testV18ProtocolsAndUDPMediaCodec() throws {
     for index in [0, 2, 3] {
         let frag = try opener.open(wires[index])
         rebuilt = try reassembler.assemble(frag, at: 1_000_000)
+        if index == 0 {
+            try expect(reassembler.hasPartial(frameID: frameID), "expected partial state while awaiting remaining shards")
+        }
     }
+    try expect(!reassembler.hasPartial(frameID: frameID), "completed frame should clear partial state")
     try expect(rebuilt == payload && reassembler.parityRecoveredCount == 1, "XOR parity recovery failed")
     try rejects("accepts replayed UDP fragment") { _ = try opener.open(wires[0]) }
     let wrongDir = try? UDPMediaCodec.Opener(secret: secret, sessionID: sessionID, direction: .viewerToHost, permitsParity: true)

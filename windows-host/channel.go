@@ -426,11 +426,9 @@ func writeFramed(w io.Writer, payload []byte) error {
 	if len(payload) == 0 || len(payload) > MaxFrameBytes {
 		return errors.New("outgoing frame length out of bounds")
 	}
-	var hdr [4]byte
-	binary.BigEndian.PutUint32(hdr[:], uint32(len(payload)))
-	if _, err := w.Write(hdr[:]); err != nil {
-		return err
-	}
-	_, err := w.Write(payload)
+	frame := make([]byte, 4+len(payload))
+	binary.BigEndian.PutUint32(frame[:4], uint32(len(payload)))
+	copy(frame[4:], payload)
+	_, err := w.Write(frame)
 	return err
 }

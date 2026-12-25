@@ -96,6 +96,7 @@ final class ViewerSession: ObservableObject {
     private var channel: SecureChannel?
     private var udpReceiver: UDPMediaReceiver?
     private var audioPlayer: ViewerAudioPlayer?
+    private nonisolated let audioBox = AudioPlayerBox()
     private var gamepadBridge: ViewerGamepadBridge?
     private var authenticatedInvite: ConnectionInvite?
     private var terminating = false
@@ -741,11 +742,13 @@ final class ViewerSession: ObservableObject {
                 if enabled {
                     hybridUDP.downgradedToTCP = false
                     hybridUDP.consecutiveUDPFailures = 0
+                    hybridUDP.pendingOrderedPackets.removeAll()
                     hybridUDP.reassembler.reset()
                 } else {
                     hybridUDP.downgradedToTCP = true
                     hybridUDP.awaitingKeyframe = true
                     hybridUDP.needsDecoderReset = true
+                    hybridUDP.pendingOrderedPackets.removeAll()
                     hybridUDP.reassembler.reset()
                 }
             }
@@ -755,6 +758,7 @@ final class ViewerSession: ObservableObject {
             hybridUDP.downgradedToTCP = true
             hybridUDP.awaitingKeyframe = true
             hybridUDP.needsDecoderReset = true
+            hybridUDP.pendingOrderedPackets.removeAll()
             hybridUDP.reassembler.reset()
             if let dis = try? UDPMediaControl.disable.encode() {
                 channel?.send(.status(dis))
@@ -767,14 +771,16 @@ final class ViewerSession: ObservableObject {
             }
         }
         let requestUDPKeyframe: () -> Void = { [weak channel] in
-            hybridUDP.consecutiveUDPFailures += 1
-            if hybridUDP.consecutiveUDPFailures >= 4 {
-                downgradeUDPToTCP()
-                return
-            }
             let nowNs = DispatchTime.now().uptimeNanoseconds
             guard nowNs - hybridUDP.lastKeyframeReqNs >= 250_000_000 else { return }
             hybridUDP.lastKeyframeReqNs = nowNs
+            hybridUDP.consecutiveUDPFailures += 1
+            hybridUDP.recentRecoveryTimestampsNs.removeAll { nowNs - $0 > 8_000_000_000 }
+            hybridUDP.recentRecoveryTimestampsNs.append(nowNs)
+            if hybridUDP.consecutiveUDPFailures >= 4 || hybridUDP.recentRecoveryTimestampsNs.count >= 3 {
+                downgradeUDPToTCP()
+                return
+            }
             if let req = try? UDPMediaControl.keyframeRequest.encode() {
                 channel?.send(.status(req))
             }
@@ -787,6 +793,7 @@ final class ViewerSession: ObservableObject {
             do {
                 assembled = try hybridUDP.reassembler.assemble(fragment, at: nowNs)
             } catch {
+                hybridUDP.pendingOrderedPackets.removeAll()
                 hybridUDP.awaitingKeyframe = true
                 hybridUDP.needsDecoderReset = true
                 requestUDPKeyframe()
@@ -800,6 +807,7 @@ final class ViewerSession: ObservableObject {
             }
             if hybridUDP.reassembler.expiredFrameCount > prevExpired {
                 let delta = hybridUDP.reassembler.expiredFrameCount - prevExpired
+                hybridUDP.pendingOrderedPackets.removeAll()
                 hybridUDP.awaitingKeyframe = true
                 hybridUDP.needsDecoderReset = true
                 requestUDPKeyframe()
@@ -818,6 +826,7 @@ final class ViewerSession: ObservableObject {
                 guard gopID == active else { return }
             } else {
                 guard pIndex == 1 else {
+                    hybridUDP.pendingOrderedPackets.removeAll()
                     hybridUDP.awaitingKeyframe = true
                     hybridUDP.needsDecoderReset = true
                     requestUDPKeyframe()
@@ -827,6 +836,14 @@ final class ViewerSession: ObservableObject {
             }
             if pIndex < hybridUDP.expectedPIndex { return }
             if pIndex > hybridUDP.expectedPIndex {
+                let expectedFrameID = UDPMediaCodec.makeFrameID(gopID: gopID, pIndex: hybridUDP.expectedPIndex)
+                if pIndex - hybridUDP.expectedPIndex <= 2,
+                   hybridUDP.pendingOrderedPackets.count < 2,
+                   hybridUDP.reassembler.hasPartial(frameID: expectedFrameID) {
+                    hybridUDP.pendingOrderedPackets[pIndex] = (packet, payload.count)
+                    return
+                }
+                hybridUDP.pendingOrderedPackets.removeAll()
                 hybridUDP.awaitingKeyframe = true
                 hybridUDP.needsDecoderReset = true
                 requestUDPKeyframe()
@@ -836,25 +853,31 @@ final class ViewerSession: ObservableObject {
                 }
                 return
             }
-            hybridUDP.expectedPIndex &+= 1
-            let started = DispatchTime.now().uptimeNanoseconds
-            guard renderer.recordEncodedBytes(payload.count, generation: generation) else { return }
-            do {
-                try decoder.decode(packet)
-                let completed = DispatchTime.now().uptimeNanoseconds
-                _ = renderer.recordDecodeDuration(startedAt: started, completedAt: completed, generation: generation)
-                hybridUDP.consecutiveUDPFailures = 0
-                hybridUDP.decodedUDPFrames += 1
-                if acknowledgesVideo.value {
-                    sendFeedback(.decoded(timestampUs: packet.timestampUs))
-                }
-            } catch {
-                hybridUDP.awaitingKeyframe = true
-                hybridUDP.needsDecoderReset = true
-                requestUDPKeyframe()
-                DispatchQueue.main.async { [weak self] in
-                    guard let self, self.generation == generation, !self.terminating else { return }
-                    self.udpDroppedFrames += 1
+            var nextToDecode: (packet: VideoPacket, byteCount: Int)? = (packet, payload.count)
+            while let current = nextToDecode {
+                hybridUDP.expectedPIndex &+= 1
+                let started = DispatchTime.now().uptimeNanoseconds
+                guard renderer.recordEncodedBytes(current.byteCount, generation: generation) else { return }
+                do {
+                    try decoder.decode(current.packet)
+                    let completed = DispatchTime.now().uptimeNanoseconds
+                    _ = renderer.recordDecodeDuration(startedAt: started, completedAt: completed, generation: generation)
+                    hybridUDP.consecutiveUDPFailures = 0
+                    hybridUDP.decodedUDPFrames += 1
+                    if acknowledgesVideo.value {
+                        sendFeedback(.decoded(timestampUs: current.packet.timestampUs))
+                    }
+                    nextToDecode = hybridUDP.pendingOrderedPackets.removeValue(forKey: hybridUDP.expectedPIndex)
+                } catch {
+                    hybridUDP.pendingOrderedPackets.removeAll()
+                    hybridUDP.awaitingKeyframe = true
+                    hybridUDP.needsDecoderReset = true
+                    requestUDPKeyframe()
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.generation == generation, !self.terminating else { return }
+                        self.udpDroppedFrames += 1
+                    }
+                    break
                 }
             }
         }
@@ -915,11 +938,14 @@ final class ViewerSession: ObservableObject {
                     case .state(let x, let y, let kind, let visible):
                         DispatchQueue.main.async { [weak self] in
                             guard let self, self.generation == generation, !self.terminating else { return }
-                            self.cursorModel.kind = kind
-                            self.cursorModel.visible = visible
+                            if self.cursorModel.kind != kind { self.cursorModel.kind = kind }
+                            if self.cursorModel.visible != visible { self.cursorModel.visible = visible }
                             let now = ProcessInfo.processInfo.systemUptime
                             if self.cursorModel.point == nil || now - self.lastLocalPointerAt > 0.12 {
-                                self.cursorModel.point = CGPoint(x: Double(x), y: Double(y))
+                                let nextPoint = CGPoint(x: Double(x), y: Double(y))
+                                if self.cursorModel.point != nextPoint {
+                                    self.cursorModel.point = nextPoint
+                                }
                             }
                         }
                     case .request:
@@ -997,6 +1023,7 @@ final class ViewerSession: ObservableObject {
                         hybridUDP.downgradedToTCP = true
                         hybridUDP.awaitingKeyframe = true
                         hybridUDP.needsDecoderReset = true
+                        hybridUDP.pendingOrderedPackets.removeAll()
                         hybridUDP.reassembler.reset()
                     }
                     DispatchQueue.main.async { [weak self] in
@@ -1016,11 +1043,14 @@ final class ViewerSession: ObservableObject {
                 case .accepted(let rate, let channels, let bits):
                     DispatchQueue.main.async { [weak self, weak channel] in
                         guard let self, self.generation == generation, !self.terminating else { return }
+                        self.audioBox.setPlayer(nil)
                         self.audioPlayer?.stop()
                         let player = ViewerAudioPlayer(sampleRate: Double(rate), channels: UInt32(channels), bitsPerSample: UInt32(bits))
                         if player.start() {
                             player.setMuted(self.audioMuted)
                             self.audioPlayer = player
+                            self.audioBox.setMuted(self.audioMuted)
+                            self.audioBox.setPlayer(player)
                             self.hostAudioActive = true
                             if self.audioMuted, let m = try? AudioControl.mute(true).encode() {
                                 channel?.send(.status(m))
@@ -1028,10 +1058,7 @@ final class ViewerSession: ObservableObject {
                         }
                     }
                 case .pcm(_, let pcm):
-                    DispatchQueue.main.async { [weak self] in
-                        guard let self, self.generation == generation, !self.terminating, !self.audioMuted else { return }
-                        self.audioPlayer?.enqueue(pcm)
-                    }
+                    self?.audioBox.enqueue(pcm)
                 case .request, .mute:
                     break
                 }
@@ -1104,6 +1131,7 @@ final class ViewerSession: ObservableObject {
                         hybridUDP.activeGopID = nil
                         hybridUDP.expectedPIndex = 1
                         hybridUDP.awaitingKeyframe = false
+                        hybridUDP.pendingOrderedPackets.removeAll()
                         hybridUDP.reassembler.reset()
                         if hybridUDP.needsDecoderReset {
                             decoder.resetForRecovery()
@@ -1491,7 +1519,7 @@ final class ViewerSession: ObservableObject {
 
     func toggleAudioMute() {
         audioMuted.toggle()
-        audioPlayer?.setMuted(audioMuted)
+        audioBox.setMuted(audioMuted)
         if let encoded = try? AudioControl.mute(audioMuted).encode() {
             channel?.send(.status(encoded))
         }
@@ -1554,6 +1582,7 @@ final class ViewerSession: ObservableObject {
         if connected { releaseAll() }
         onUDPToggle = nil
         udpReceiver?.stop(); udpReceiver = nil
+        audioBox.setPlayer(nil)
         audioPlayer?.stop(); audioPlayer = nil
         gamepadBridge?.releaseAll(); gamepadBridge?.stop(); gamepadBridge = nil
         terminating = true
@@ -1590,8 +1619,8 @@ final class ViewerSession: ObservableObject {
     func pointer(_ kind: String, at point: CGPoint, button: Int? = nil, modifiers: UInt64? = nil) {
         if (kind == "move" || kind == "down" || kind == "up"),
            cursorModel.hostHidesCursor || tracksLocalCursor {
-            cursorModel.point = point
-            cursorModel.visible = true
+            if cursorModel.point != point { cursorModel.point = point }
+            if !cursorModel.visible { cursorModel.visible = true }
             lastLocalPointerAt = ProcessInfo.processInfo.systemUptime
         }
         enqueue(InputMessage(kind: kind, seq: 1, x: Double(point.x), y: Double(point.y),
@@ -1621,7 +1650,7 @@ final class ViewerSession: ObservableObject {
     func scroll(dx: Double, dy: Double, at point: CGPoint, modifiers: UInt64? = nil) -> Bool {
         guard dx.isFinite, dy.isFinite else { return false }
         if cursorModel.hostHidesCursor || tracksLocalCursor {
-            cursorModel.point = point
+            if cursorModel.point != point { cursorModel.point = point }
             lastLocalPointerAt = ProcessInfo.processInfo.systemUptime
         }
         return enqueue(InputMessage(kind: "scroll", seq: 1, x: Double(point.x), y: Double(point.y),
@@ -2182,6 +2211,7 @@ final class ViewerSession: ObservableObject {
         error = detail
         onUDPToggle = nil
         udpReceiver?.stop(); udpReceiver = nil
+        audioBox.setPlayer(nil)
         audioPlayer?.stop(); audioPlayer = nil
         gamepadBridge?.releaseAll(); gamepadBridge?.stop(); gamepadBridge = nil
         terminating = true
@@ -2225,6 +2255,7 @@ final class ViewerSession: ObservableObject {
         channel = nil
         onUDPToggle = nil
         udpReceiver?.stop(); udpReceiver = nil
+        audioBox.setPlayer(nil)
         audioPlayer?.stop(); audioPlayer = nil
         gamepadBridge?.stop(); gamepadBridge = nil
         #if DEBUG && os(iOS)
@@ -3752,6 +3783,37 @@ private final class AtomicBoolBox: @unchecked Sendable {
     }
 }
 
+private final class AudioPlayerBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var player: ViewerAudioPlayer?
+    private var muted = false
+
+    func setPlayer(_ player: ViewerAudioPlayer?) {
+        lock.lock()
+        self.player = player
+        let isMuted = muted
+        lock.unlock()
+        player?.setMuted(isMuted)
+    }
+
+    func setMuted(_ muted: Bool) {
+        lock.lock()
+        self.muted = muted
+        let current = player
+        lock.unlock()
+        current?.setMuted(muted)
+    }
+
+    func enqueue(_ pcm: Data) {
+        lock.lock()
+        let isMuted = muted
+        let current = player
+        lock.unlock()
+        guard !isMuted else { return }
+        current?.enqueue(pcm)
+    }
+}
+
 private struct HybridUDPDecodeState {
     var reassembler = UDPMediaCodec.Reassembler()
     var lastTCPKeyframeTs: UInt64 = 0
@@ -3762,6 +3824,8 @@ private struct HybridUDPDecodeState {
     var needsDecoderReset = false
     var lastKeyframeReqNs: UInt64 = 0
     var consecutiveUDPFailures = 0
+    var recentRecoveryTimestampsNs: [UInt64] = []
+    var pendingOrderedPackets: [UInt32: (packet: VideoPacket, byteCount: Int)] = [:]
     var decodedUDPFrames = 0
     var downgradedToTCP = false
 }
@@ -3926,7 +3990,7 @@ private final class UDPMediaReceiver {
         sealer = try UDPMediaCodec.Sealer(secret: secret, sessionID: sessionID, direction: .viewerToHost)
         opener = try UDPMediaCodec.Opener(secret: secret, sessionID: sessionID, direction: .hostToViewer, permitsParity: true)
         let params = NWParameters.udp
-        params.serviceClass = .interactiveVideo
+        params.serviceClass = .bestEffort
         connection = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: params)
     }
 

@@ -484,6 +484,7 @@ enum UDPMediaCodec {
         private(set) var parityRecoveredCount = 0
         private(set) var lastParityRecoveryFrameID: UInt64?
         var partialFrameCount: Int { partials.count }
+        func hasPartial(frameID: UInt64) -> Bool { partials[frameID] != nil }
 
         mutating func expire(at now: UInt64) throws {
             guard lastNow.map({ now >= $0 }) ?? true else { throw Failure.invalid }

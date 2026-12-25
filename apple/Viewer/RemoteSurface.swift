@@ -481,6 +481,7 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate {
     private var pointerPress: (button: Int, point: CGPoint, epoch: UInt64)?
     private var scrollAnchors: [ObjectIdentifier: CGPoint] = [:]
     private var heldKeys: [UIKeyboardHIDUsage: UInt16] = [:]
+    private var lastReportedFirstResponder = false
     private var backspaceRepeat = PhysicalBackspaceRepeat()
     private var backspaceRepeatTimer: Timer?
     private var backspaceRepeatEpoch: UInt64?
@@ -1782,13 +1783,20 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate {
         if !remaining.isEmpty { super.pressesCancelled(remaining, with: event) }
     }
 
+    private func ensureFirstResponder() {
+        guard !isFirstResponder else { return }
+        _ = becomeFirstResponder()
+    }
+
     @discardableResult
     override func becomeFirstResponder() -> Bool {
         let became = super.becomeFirstResponder()
-        if became {
+        let active = isFirstResponder
+        if became && active != lastReportedFirstResponder {
+            lastReportedFirstResponder = active
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
-                self.onHardwareKeyboardChanged?(self.isFirstResponder)
+                self.onHardwareKeyboardChanged?(active)
             }
         }
         return became
@@ -1797,9 +1805,13 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate {
     override func resignFirstResponder() -> Bool {
         guard super.resignFirstResponder() else { return false }
         releaseInput()
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            self.onHardwareKeyboardChanged?(self.isFirstResponder)
+        let active = isFirstResponder
+        if active != lastReportedFirstResponder {
+            lastReportedFirstResponder = active
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.onHardwareKeyboardChanged?(active)
+            }
         }
         return true
     }
@@ -2012,7 +2024,7 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate {
         let button = recognizer.numberOfTouchesRequired == 2 || recognizer.buttonMaskRequired == .secondary ? 1 : 0
         let flags = modifiers(recognizer.modifierFlags)
         if relativeMouseMode {
-            becomeFirstResponder()
+            ensureFirstResponder()
             onRequestPointerLockRefresh?()
             session?.relativeButton("down", button: button, modifiers: flags)
             session?.relativeButton("up", button: button, modifiers: flags)
@@ -2026,7 +2038,7 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate {
             point = mapped
             trackpadCursor = mapped
         }
-        becomeFirstResponder()
+        ensureFirstResponder()
         session?.pointer("down", at: point, button: button, modifiers: flags)
         session?.pointer("up", at: point, button: button, modifiers: flags)
     }
@@ -2039,7 +2051,7 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate {
             switch recognizer.state {
             case .began:
                 guard pointerPress == nil, let button = recognizer.pressedButton, let session else { return }
-                becomeFirstResponder()
+                ensureFirstResponder()
                 onRequestPointerLockRefresh?()
                 pointerPress = (button, point ?? trackpadCursor, session.inputReleaseGeneration)
                 session.relativeButton("down", button: button, modifiers: flags)
@@ -2056,7 +2068,7 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate {
         switch recognizer.state {
         case .began:
             guard pointerPress == nil, let button = recognizer.pressedButton, let point, let session else { return }
-            becomeFirstResponder()
+            ensureFirstResponder()
             trackpadCursor = point
             pointerPress = (button, point, session.inputReleaseGeneration)
             session.pointer("down", at: point, button: button, modifiers: flags)
@@ -2085,7 +2097,7 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate {
         let flags = modifiers(recognizer.modifierFlags)
         switch recognizer.state {
         case .began:
-            becomeFirstResponder()
+            ensureFirstResponder()
             trackpadDrag = (trackpadCursor, recognizer.location(in: self))
             session?.pointer("down", at: trackpadCursor, button: 0, modifiers: flags)
         case .changed:
@@ -2116,7 +2128,7 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate {
             switch recognizer.state {
             case .began, .changed:
                 if recognizer.state == .began {
-                    becomeFirstResponder()
+                    ensureFirstResponder()
                     onRequestPointerLockRefresh?()
                 }
                 let delta = recognizer.translation(in: self)
@@ -2136,7 +2148,7 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate {
         if trackpadMode && !dragIsPencil {
             switch recognizer.state {
             case .began:
-                becomeFirstResponder()
+                ensureFirstResponder()
                 let delta = recognizer.translation(in: self)
                 recognizer.setTranslation(.zero, in: self)
                 if delta != .zero {
@@ -2164,7 +2176,7 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate {
             let delta = recognizer.translation(in: self)
             let original = CGPoint(x: location.x - delta.x, y: location.y - delta.y)
             guard let start = normalized(original, session: session) else { return }
-            becomeFirstResponder()
+            ensureFirstResponder()
             let button = recognizer.buttonMask.contains(.secondary) ? 1 : 0
             let current = point ?? start
             trackpadCursor = current

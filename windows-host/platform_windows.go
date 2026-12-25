@@ -242,6 +242,8 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 
 	creditWindow := 3
 	if cfg.FPS > 60 {
+		creditWindow = 5
+	} else if cfg.FPS > 30 {
 		creditWindow = 4
 	}
 	gate := NewVideoFeedbackGate(creditWindow)
@@ -700,7 +702,7 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 			if cerr != nil {
 				if cerr == errNoNewFrame {
 					if time.Since(iterStart) < 2*time.Millisecond {
-						if !waitBriefly(4 * time.Millisecond) {
+						if !waitBriefly(time.Millisecond) {
 							return
 						}
 					}
@@ -749,7 +751,7 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 			if err != nil {
 				if err == errNoNewFrame {
 					if time.Since(iterStart) < 2*time.Millisecond {
-						if !waitBriefly(4 * time.Millisecond) {
+						if !waitBriefly(time.Millisecond) {
 							return
 						}
 					}

@@ -29,9 +29,9 @@ const (
 	audioChannels               = 2
 	audioBitsPerSample          = 16
 	audioBytesPerFrame          = 4
-	audioChunkFrames            = 480 // 10 ms @ 48 kHz
-	audioChunkBytes             = audioChunkFrames * audioBytesPerFrame
-	wasapiBufferDuration100ns   = 200000 // 20 ms
+	audioChunkFrames          = 960 // 20 ms @ 48 kHz (3840 bytes)
+	audioChunkBytes           = audioChunkFrames * audioBytesPerFrame
+	wasapiBufferDuration100ns = 400000 // 40 ms
 )
 
 func buildPCM16WaveFormatEx() [18]byte {
@@ -161,7 +161,7 @@ func StartWASAPILoopback(stopCh <-chan struct{}, isMuted func() bool, onChunk fu
 		var seq uint32
 		accum := make([]byte, 0, audioChunkBytes*2)
 		var sentSilence bool
-		ticker := time.NewTicker(5 * time.Millisecond)
+		ticker := time.NewTicker(10 * time.Millisecond)
 		defer ticker.Stop()
 
 		for {

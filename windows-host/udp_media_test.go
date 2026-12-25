@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/binary"
 	"net"
 	"sync"
 	"testing"
@@ -138,5 +139,53 @@ func TestUDPMediaSenderProbeAndSend(t *testing.T) {
 	}
 	if got != 3 {
 		t.Fatalf("expected 3 verified datagrams, got %d", got)
+	}
+
+	// Verify paced multi-datagram (>6 shards) P-frame transmission and verification.
+	largeRaw := bytes.Repeat([]byte{0x42}, 16*UDPMediaPayloadBytes-200) // 16 data + 1 parity = 17 datagrams
+	largeN, err := sender.SendPFrame(1, 2, largeRaw)
+	if err != nil || largeN != 17 {
+		t.Fatalf("expected 17 datagrams (16 data + 1 parity), got n=%d err=%v", largeN, err)
+	}
+	_ = client.SetReadDeadline(time.Now().Add(2 * time.Second))
+	for i := 0; i < largeN; i++ {
+		readN, _, err := client.ReadFromUDP(buf)
+		if err != nil {
+			t.Fatalf("read large datagram %d failed: %v", i, err)
+		}
+		if _, err := opener.Open(buf[:readN]); err != nil {
+			t.Fatalf("open large datagram %d failed: %v", i, err)
+		}
+	}
+}
+
+type recordingWriter struct {
+	writes [][]byte
+}
+
+func (r *recordingWriter) Write(p []byte) (int, error) {
+	cp := append([]byte(nil), p...)
+	r.writes = append(r.writes, cp)
+	return len(p), nil
+}
+
+func TestWriteFramedSingleWrite(t *testing.T) {
+	var rec recordingWriter
+	payload := []byte("8Remote-single-write-check")
+	if err := writeFramed(&rec, payload); err != nil {
+		t.Fatalf("writeFramed failed: %v", err)
+	}
+	if len(rec.writes) != 1 {
+		t.Fatalf("expected exactly 1 Write call, got %d", len(rec.writes))
+	}
+	got := rec.writes[0]
+	if len(got) != 4+len(payload) {
+		t.Fatalf("unexpected framed length: got %d want %d", len(got), 4+len(payload))
+	}
+	if n := int(binary.BigEndian.Uint32(got[:4])); n != len(payload) {
+		t.Fatalf("unexpected length header: got %d want %d", n, len(payload))
+	}
+	if !bytes.Equal(got[4:], payload) {
+		t.Fatalf("payload mismatch: got %q want %q", got[4:], payload)
 	}
 }

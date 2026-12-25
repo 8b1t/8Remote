@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math"
 	"net"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -346,12 +347,28 @@ func (s *UDPMediaSender) SendPFrame(gopID, pIndex uint32, rawPacket []byte) (int
 		return 0, err
 	}
 	sentBytes := uint64(0)
-	for _, w := range wires {
+	pace := len(wires) > 6
+	var deadline, nextPace time.Time
+	if pace {
+		start := time.Now()
+		deadline = start.Add(4 * time.Millisecond)
+		nextPace = start
+	}
+	for i, w := range wires {
 		n, err := s.conn.WriteToUDP(w, target)
 		if err != nil {
 			return 0, err
 		}
 		sentBytes += uint64(n)
+		if pace && i+1 < len(wires) && (i+1)%4 == 0 {
+			nextPace = nextPace.Add(350 * time.Microsecond)
+			if nextPace.After(deadline) {
+				nextPace = deadline
+			}
+			for time.Now().Before(nextPace) {
+				runtime.Gosched()
+			}
+		}
 	}
 	s.framesSent.Add(1)
 	s.datagramsSent.Add(uint64(len(wires)))
