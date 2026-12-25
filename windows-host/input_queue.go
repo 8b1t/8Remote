@@ -2,7 +2,7 @@ package main
 
 import "sync"
 
-const maxInputQueue = 64
+const maxInputQueue = 256
 
 type queuedInput struct {
 	gen uint64
@@ -105,12 +105,38 @@ func (d *InputDispatcher) Enqueue(msg InputMessage) bool {
 			}
 		}
 	}
+	if msg.Kind == "scroll" && len(d.queue) > 0 {
+		last := &d.queue[len(d.queue)-1].msg
+		if last.Kind == "scroll" && sameModifiers(last.Modifiers, msg.Modifiers) &&
+			sameFloatPtr(last.X, msg.X) && sameFloatPtr(last.Y, msg.Y) &&
+			last.Dx != nil && last.Dy != nil && msg.Dx != nil && msg.Dy != nil {
+			sx := *last.Dx + *msg.Dx
+			sy := *last.Dy + *msg.Dy
+			if sx >= -1000 && sx <= 1000 && sy >= -1000 && sy <= 1000 {
+				merged := msg
+				merged.Dx = &sx
+				merged.Dy = &sy
+				d.queue[len(d.queue)-1] = queuedInput{gen: d.gen, msg: merged}
+				return true
+			}
+		}
+	}
 	if len(d.queue) >= maxInputQueue {
+		if msg.Kind == "move" || msg.Kind == "relativeMove" || msg.Kind == "scroll" {
+			return true
+		}
 		return false
 	}
 	d.queue = append(d.queue, queuedInput{gen: d.gen, msg: msg})
 	d.cond.Signal()
 	return true
+}
+
+func sameFloatPtr(a, b *float64) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
 }
 
 func sameModifiers(a, b *uint64) bool {

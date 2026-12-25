@@ -33,9 +33,10 @@ const (
 	d3d11UsageStaging   = 3
 	d3d11CPUAccessRead  = 0x20000
 	d3d11MapRead        = 1
-	dxgiErrorWaitTime   = 0x887A0027
-	dxgiErrorAccessLost = 0x887A0026
-	dxgiRotationMaxOK   = 1 // 0=UNSPECIFIED, 1=IDENTITY
+	dxgiErrorWaitTime    = 0x887A0027
+	dxgiErrorAccessLost  = 0x887A0026
+	dxgiErrorInvalidCall = 0x887A0001
+	dxgiRotationMaxOK    = 1 // 0=UNSPECIFIED, 1=IDENTITY
 )
 
 type dxgiOutduplPointerPosition struct {
@@ -120,12 +121,12 @@ type DXGICapturer struct {
 	cleanNV12Buf []byte
 	nv12Buf      []byte
 
-	hasFrame       bool
-	lastPointerX   int32
-	lastPointerY   int32
-	lastPointerVis bool
-	hasPointerVis  bool
-	accessLostRuns int
+	hasFrame        bool
+	lastPointerX    int32
+	lastPointerY    int32
+	lastPointerVis  bool
+	hasPointerVis   bool
+	accessLostSince time.Time
 
 	localCursorMode bool
 	onCursorUpdate  func(x, y float32, kind LocalCursorKind, visible bool, priority bool)
@@ -293,6 +294,14 @@ func (c *DXGICapturer) createDuplication() error {
 		return fmt.Errorf("IDXGIOutput1::DuplicateOutput failed: 0x%08x", uint32(hr))
 	}
 	c.dupl = dupl
+	if c.srcW > 0 && c.srcH > 0 {
+		var desc dxgiOutduplDesc
+		_, _, _ = syscall.SyscallN(comSlot(c.dupl, 7), uintptr(c.dupl), uintptr(unsafe.Pointer(&desc))) // GetDesc
+		if desc.modeDesc.width >= 2 && desc.modeDesc.height >= 2 &&
+			(int(desc.modeDesc.width) != c.srcW || int(desc.modeDesc.height) != c.srcH) {
+			return fmt.Errorf("%w (%dx%d -> %dx%d)", errDisplayModeChanged, c.srcW, c.srcH, desc.modeDesc.width, desc.modeDesc.height)
+		}
+	}
 	return nil
 }
 
@@ -301,7 +310,7 @@ func (c *DXGICapturer) ensureStagingTexture(desc d3d11Texture2DDesc) error {
 		return fmt.Errorf("unsupported DXGI surface format %d (expected BGRA8)", desc.format)
 	}
 	if int(desc.width) != c.srcW || int(desc.height) != c.srcH {
-		return fmt.Errorf("display resolution changed (%dx%d -> %dx%d)", c.srcW, c.srcH, desc.width, desc.height)
+		return fmt.Errorf("%w (%dx%d -> %dx%d)", errDisplayModeChanged, c.srcW, c.srcH, desc.width, desc.height)
 	}
 	if c.stagingTex != nil && c.stagingW == desc.width && c.stagingH == desc.height && c.stagingFmt == desc.format {
 		return nil
@@ -419,13 +428,15 @@ func (c *DXGICapturer) CaptureNextGPU(timeoutMs uint32, forceFrame bool, timesta
 	t0 := time.Now()
 	if c.dupl == nil {
 		if err := c.createDuplication(); err != nil {
-			c.accessLostRuns++
-			if c.accessLostRuns > 30 {
+			if errors.Is(err, errDisplayModeChanged) {
 				return nil, 0, err
 			}
-			return nil, 0, errNoNewFrame
+			if captureAccessLostExpired(&c.accessLostSince, time.Now(), dxgiAccessLostTimeout) {
+				return nil, 0, err
+			}
+			return nil, 0, errCaptureRecovering
 		}
-		c.accessLostRuns = 0
+		c.accessLostSince = time.Time{}
 	}
 
 	deadline := time.Now().Add(time.Duration(timeoutMs) * time.Millisecond)
@@ -461,23 +472,25 @@ func (c *DXGICapturer) CaptureNextGPU(timeoutMs uint32, forceFrame bool, timesta
 			}
 			return nil, 0, errNoNewFrame
 		}
-		if uint32(hr) == dxgiErrorAccessLost {
-			c.accessLostRuns++
+		if uint32(hr) == dxgiErrorAccessLost || uint32(hr) == dxgiErrorInvalidCall {
 			comRelease(c.dupl)
 			c.dupl = nil
-			if c.accessLostRuns > 30 {
+			if captureAccessLostExpired(&c.accessLostSince, time.Now(), dxgiAccessLostTimeout) {
 				return nil, 0, errors.New("DXGI desktop duplication access lost")
 			}
 			if err := c.createDuplication(); err != nil {
-				return nil, 0, errNoNewFrame
+				if errors.Is(err, errDisplayModeChanged) {
+					return nil, 0, err
+				}
+				return nil, 0, errCaptureRecovering
 			}
-			c.accessLostRuns = 0
+			c.accessLostSince = time.Time{}
 			return nil, 0, errNoNewFrame
 		}
 		if hrFailed(hr) {
 			return nil, 0, fmt.Errorf("AcquireNextFrame failed: 0x%08x", uint32(hr))
 		}
-		c.accessLostRuns = 0
+		c.accessLostSince = time.Time{}
 
 		if frameInfo.lastMouseUpdateTime != 0 {
 			vis := frameInfo.pointerPosition.visible != 0
@@ -552,7 +565,7 @@ func (c *DXGICapturer) CaptureNextGPU(timeoutMs uint32, forceFrame bool, timesta
 	if int(texDesc.width) != c.srcW || int(texDesc.height) != c.srcH {
 		comRelease(tex)
 		comRelease(desktopRes)
-		return nil, 0, fmt.Errorf("display resolution changed (%dx%d -> %dx%d)", c.srcW, c.srcH, texDesc.width, texDesc.height)
+		return nil, 0, fmt.Errorf("%w (%dx%d -> %dx%d)", errDisplayModeChanged, c.srcW, c.srcH, texDesc.width, texDesc.height)
 	}
 
 	sample, err := c.gpuProc.ConvertToSample(tex, timestampUs, durationUs)
@@ -570,13 +583,15 @@ func (c *DXGICapturer) CaptureNext(timeoutMs uint32, forceFrame bool) ([]byte, i
 	t0 := time.Now()
 	if c.dupl == nil {
 		if err := c.createDuplication(); err != nil {
-			c.accessLostRuns++
-			if c.accessLostRuns > 30 {
+			if errors.Is(err, errDisplayModeChanged) {
 				return nil, 0, 0, err
 			}
-			return nil, 0, 0, errNoNewFrame
+			if captureAccessLostExpired(&c.accessLostSince, time.Now(), dxgiAccessLostTimeout) {
+				return nil, 0, 0, err
+			}
+			return nil, 0, 0, errCaptureRecovering
 		}
-		c.accessLostRuns = 0
+		c.accessLostSince = time.Time{}
 	}
 
 	deadline := time.Now().Add(time.Duration(timeoutMs) * time.Millisecond)
@@ -619,23 +634,25 @@ func (c *DXGICapturer) CaptureNext(timeoutMs uint32, forceFrame bool) ([]byte, i
 			}
 			return nil, 0, 0, errNoNewFrame
 		}
-		if uint32(hr) == dxgiErrorAccessLost {
-			c.accessLostRuns++
+		if uint32(hr) == dxgiErrorAccessLost || uint32(hr) == dxgiErrorInvalidCall {
 			comRelease(c.dupl)
 			c.dupl = nil
-			if c.accessLostRuns > 30 {
+			if captureAccessLostExpired(&c.accessLostSince, time.Now(), dxgiAccessLostTimeout) {
 				return nil, 0, 0, errors.New("DXGI desktop duplication access lost")
 			}
 			if err := c.createDuplication(); err != nil {
-				return nil, 0, 0, errNoNewFrame
+				if errors.Is(err, errDisplayModeChanged) {
+					return nil, 0, 0, err
+				}
+				return nil, 0, 0, errCaptureRecovering
 			}
-			c.accessLostRuns = 0
+			c.accessLostSince = time.Time{}
 			return nil, 0, 0, errNoNewFrame
 		}
 		if hrFailed(hr) {
 			return nil, 0, 0, fmt.Errorf("AcquireNextFrame failed: 0x%08x", uint32(hr))
 		}
-		c.accessLostRuns = 0
+		c.accessLostSince = time.Time{}
 
 		mouseUpdated := frameInfo.lastMouseUpdateTime != 0
 		if mouseUpdated {

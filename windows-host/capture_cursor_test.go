@@ -106,3 +106,43 @@ func TestShouldWaitFullDeadline(t *testing.T) {
 		}
 	}
 }
+
+func TestCaptureAccessLostExpired(t *testing.T) {
+	t0 := time.Date(2026, 12, 25, 20, 0, 0, 0, time.UTC)
+	var since time.Time
+	if captureAccessLostExpired(&since, t0, 8*time.Second) {
+		t.Fatal("first call must record start time without expiring")
+	}
+	if !since.Equal(t0) {
+		t.Fatalf("expected since=%v, got %v", t0, since)
+	}
+	if captureAccessLostExpired(&since, t0.Add(7999*time.Millisecond), 8*time.Second) {
+		t.Fatal("expected not expired before limit")
+	}
+	if !captureAccessLostExpired(&since, t0.Add(8*time.Second), 8*time.Second) {
+		t.Fatal("expected expired at limit")
+	}
+	// Reset clears start time.
+	since = time.Time{}
+	if captureAccessLostExpired(&since, t0.Add(20*time.Second), 8*time.Second) {
+		t.Fatal("expected reset since to start fresh window")
+	}
+}
+
+func TestPipelineRecoveryBudget(t *testing.T) {
+	t0 := time.Date(2026, 12, 25, 20, 0, 0, 0, time.UTC)
+	b := newPipelineRecoveryBudget(3, 10*time.Second)
+	if !b.Allow(t0) || !b.Allow(t0.Add(time.Second)) || !b.Allow(t0.Add(2*time.Second)) {
+		t.Fatal("expected first 3 recoveries within window to be allowed")
+	}
+	if b.Allow(t0.Add(3 * time.Second)) {
+		t.Fatal("expected 4th recovery within 10s window to be rejected")
+	}
+	// After oldest (t0) ages past the 10s window while t0+1s and t0+2s remain active, one slot frees up.
+	if !b.Allow(t0.Add(10*time.Second + 500*time.Millisecond)) {
+		t.Fatal("expected recovery allowed after oldest entry expired")
+	}
+	if b.Allow(t0.Add(10*time.Second + 600*time.Millisecond)) {
+		t.Fatal("expected budget full again immediately after refill")
+	}
+}

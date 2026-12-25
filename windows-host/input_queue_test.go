@@ -194,3 +194,83 @@ func TestInputDispatcherRelativeMoveCoalescing(t *testing.T) {
 		t.Fatalf("expected modifier-changed delta separate, got %+v", got[3])
 	}
 }
+
+func TestInputDispatcherScrollCoalescingAndFullQueueDrop(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var mu sync.Mutex
+	var got []InputMessage
+	var firstOnce sync.Once
+	d := NewInputDispatcher(func(msg InputMessage) {
+		firstOnce.Do(func() {
+			close(started)
+			<-release
+		})
+		mu.Lock()
+		got = append(got, msg)
+		mu.Unlock()
+	}, func() {}, nil)
+	defer d.Close()
+
+	k := uint16(0)
+	d.Enqueue(InputMessage{V: 1, Seq: 1, Kind: "keyDown", KeyCode: &k})
+	<-started
+
+	x1, y1, x2 := 0.5, 0.5, 0.7
+	dx1, dy1 := 0.0, 10.0
+	dx2, dy2 := 0.0, 15.0
+	modA := uint64(0x00020000)
+	modB := uint64(0x00040000)
+
+	// Matching scroll merges.
+	d.Enqueue(InputMessage{V: 1, Seq: 2, Kind: "scroll", X: &x1, Y: &y1, Dx: &dx1, Dy: &dy1, Modifiers: &modA})
+	d.Enqueue(InputMessage{V: 1, Seq: 3, Kind: "scroll", X: &x1, Y: &y1, Dx: &dx2, Dy: &dy2, Modifiers: &modA})
+	// Different coordinate stays separate.
+	d.Enqueue(InputMessage{V: 1, Seq: 4, Kind: "scroll", X: &x2, Y: &y1, Dx: &dx1, Dy: &dy1, Modifiers: &modA})
+	// Different modifier stays separate.
+	d.Enqueue(InputMessage{V: 1, Seq: 5, Kind: "scroll", X: &x2, Y: &y1, Dx: &dx1, Dy: &dy1, Modifiers: &modB})
+
+	// Fill queue to maxInputQueue (256) with discrete keyUp events.
+	for i := 3; i < maxInputQueue; i++ {
+		if !d.Enqueue(InputMessage{V: 1, Seq: uint64(10 + i), Kind: "keyUp", KeyCode: &k}) {
+			t.Fatalf("unexpected enqueue failure at i=%d", i)
+		}
+	}
+	// Loss-tolerant motion/scroll return true (dropped) instead of failing the session.
+	if !d.Enqueue(InputMessage{V: 1, Seq: 900, Kind: "move", X: &x1, Y: &y1}) {
+		t.Fatal("expected full-queue move to drop safely returning true")
+	}
+	if !d.Enqueue(InputMessage{V: 1, Seq: 901, Kind: "relativeMove", Dx: &dx1, Dy: &dy1}) {
+		t.Fatal("expected full-queue relativeMove to drop safely returning true")
+	}
+	if !d.Enqueue(InputMessage{V: 1, Seq: 902, Kind: "scroll", Dx: &dx1, Dy: &dy1}) {
+		t.Fatal("expected full-queue scroll to drop safely returning true")
+	}
+	// Discrete key still returns false on full queue.
+	if d.Enqueue(InputMessage{V: 1, Seq: 903, Kind: "keyDown", KeyCode: &k}) {
+		t.Fatal("expected full-queue keyDown to return false")
+	}
+	close(release)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := len(got)
+		mu.Unlock()
+		if n >= 4 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if got[1].Kind != "scroll" || *got[1].Dy != 25.0 {
+		t.Fatalf("expected merged scroll dy=25, got %+v", got[1])
+	}
+	if got[2].Kind != "scroll" || *got[2].X != 0.7 || *got[2].Dy != 10.0 {
+		t.Fatalf("expected coord-changed scroll separate, got %+v", got[2])
+	}
+	if got[3].Kind != "scroll" || got[3].Modifiers == nil || *got[3].Modifiers != modB {
+		t.Fatalf("expected modifier-changed scroll separate, got %+v", got[3])
+	}
+}

@@ -154,8 +154,8 @@ func TestVideoFeedbackGateBroadcastWakeNoStall(t *testing.T) {
 
 func TestVideoFeedbackGateOldestAgeAndReset(t *testing.T) {
 	gate := NewVideoFeedbackGate(3)
-	if gate.ackTimeout != 8*time.Second {
-		t.Fatalf("expected default ackTimeout 8s, got %v", gate.ackTimeout)
+	if gate.ackTimeout != 14*time.Second {
+		t.Fatalf("expected default ackTimeout 14s, got %v", gate.ackTimeout)
 	}
 	if err := gate.AcceptFeedback(func() error { return nil }); err != nil {
 		t.Fatalf("AcceptFeedback: %v", err)
@@ -227,5 +227,78 @@ func TestVideoFeedbackGateUDPAckAndRedundantTCPAck(t *testing.T) {
 	}
 	if _, ok := gate.AcknowledgeUDPWithRTT(0, now); ok {
 		t.Fatalf("expected zero UDP ACK ignored")
+	}
+}
+
+func TestVideoFeedbackGateDisableLossTolerantAtomicWithSend(t *testing.T) {
+	gate := NewVideoFeedbackGate(3)
+	if err := gate.AcceptFeedback(func() error { return nil }); err != nil {
+		t.Fatalf("AcceptFeedback: %v", err)
+	}
+	gate.SetLossTolerant(true)
+	stopCh := make(chan struct{})
+	inSend := make(chan struct{})
+	releaseSend := make(chan struct{})
+	sendDone := make(chan error, 1)
+	pkt := VideoPacket{TimestampUs: 100, Width: 64, Height: 64, IsKeyframe: false, AVCC: []byte{0, 0, 0, 1, 0x41}}
+	go func() {
+		sendDone <- gate.WaitAndSendPacket(&pkt, stopCh, func([]byte, bool) error {
+			close(inSend)
+			<-releaseSend
+			return nil
+		})
+	}()
+	<-inSend
+	disabled := make(chan struct{})
+	go func() {
+		gate.DisableLossTolerant()
+		close(disabled)
+	}()
+	select {
+	case <-disabled:
+		close(releaseSend)
+		t.Fatal("DisableLossTolerant did not wait for in-flight sendMu")
+	case <-time.After(15 * time.Millisecond):
+	}
+	close(releaseSend)
+	if err := <-sendDone; err != nil {
+		t.Fatalf("WaitAndSendPacket failed: %v", err)
+	}
+	<-disabled
+	if _, out, _ := gate.Stats(); out != 0 {
+		t.Fatalf("expected 0 outstanding credits after DisableLossTolerant, got %d", out)
+	}
+}
+
+func TestVideoFeedbackGatePostUDPDuplicateTCPAckIgnored(t *testing.T) {
+	// Pure TCP session (clearedUpTo == 0) must still fail closed on out-of-order ACK.
+	tcpGate := NewVideoFeedbackGate(3)
+	_ = tcpGate.AcceptFeedback(func() error { return nil })
+	stopCh := make(chan struct{})
+	for _, ts := range []uint64{10, 20} {
+		p := VideoPacket{TimestampUs: ts, Width: 64, Height: 64, AVCC: []byte{0, 0, 0, 1, 0x41}}
+		if err := tcpGate.WaitAndSendPacket(&p, stopCh, func([]byte, bool) error { return nil }); err != nil {
+			t.Fatalf("tcp send %d: %v", ts, err)
+		}
+	}
+	if _, _, err := tcpGate.AcknowledgeWithRTT(20, time.Now()); err == nil {
+		t.Fatal("expected pure-TCP out-of-order ACK to fail closed")
+	}
+
+	// After UDP->TCP fallback (clearedUpTo > 0), duplicate/already-popped TCP ACKs are ignored.
+	gate := NewVideoFeedbackGate(3)
+	_ = gate.AcceptFeedback(func() error { return nil })
+	gate.SetLossTolerant(true)
+	p1 := VideoPacket{TimestampUs: 100, Width: 64, Height: 64, AVCC: []byte{0, 0, 0, 1, 0x41}}
+	_ = gate.WaitAndSendPacket(&p1, stopCh, func([]byte, bool) error { return nil })
+	gate.DisableLossTolerant()
+	p2 := VideoPacket{TimestampUs: 200, Width: 64, Height: 64, IsKeyframe: true, AVCC: []byte{0, 0, 0, 1, 0x65}}
+	_ = gate.WaitAndSendPacket(&p2, stopCh, func([]byte, bool) error { return nil })
+	if _, hasSample, err := gate.AcknowledgeWithRTT(200, time.Now()); err != nil || !hasSample {
+		t.Fatalf("expected post-fallback ACK(200) accepted, got hasSample=%v err=%v", hasSample, err)
+	}
+	// Duplicate ACK for 200 now that outstanding is empty must be ignored cleanly.
+	if _, hasSample, err := gate.AcknowledgeWithRTT(200, time.Now()); err != nil || hasSample {
+		t.Fatalf("expected duplicate post-UDP TCP ACK(200) ignored, got hasSample=%v err=%v", hasSample, err)
 	}
 }

@@ -153,7 +153,10 @@ final class VideoDecoder: @unchecked Sendable {
         }
         timestamp = packet.timestampUs
 
-        if packet.isKeyframe, (packet.codec != activeCodec || packet.parameterSets != parameterSets) {
+        let dims = format.map { CMVideoFormatDescriptionGetDimensions($0) }
+        if packet.isKeyframe,
+           (packet.codec != activeCodec || packet.parameterSets != parameterSets
+                || dims?.width != Int32(packet.width) || dims?.height != Int32(packet.height)) {
             try configure(packet)
         }
         guard let session, let format, activeCodec == packet.codec else { throw Failure.invalidFormat }

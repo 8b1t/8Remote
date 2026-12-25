@@ -1290,6 +1290,7 @@ final class ViewerSession: ObservableObject {
                         guard let self, self.generation == generation, !self.terminating else { return }
                         self.udpReceiver?.stop()
                         self.udpReceiver = nil
+                        self.udpReceiverBox.setReceiver(nil)
                         self.udpVideoActive = false
                         self.lastUDPRTTAt = 0
                         if !invite.relay, let channel {
@@ -1393,9 +1394,13 @@ final class ViewerSession: ObservableObject {
                     return
                 }
                 var decodedPacketCodec: VideoCodec?
+                var decodedPacketIsKeyframe = false
+                var decodedPacketTimestampUs: UInt64 = 0
                 do {
                     let packet = try VideoPacket.decode(data)
                     decodedPacketCodec = packet.codec
+                    decodedPacketIsKeyframe = packet.isKeyframe
+                    decodedPacketTimestampUs = packet.timestampUs
                     if packet.isKeyframe {
                         cancelUDPTimers()
                         let prevOrdinal = hybridUDP.tcpKeyframeOrdinal
@@ -1462,6 +1467,7 @@ final class ViewerSession: ObservableObject {
                     try decoder.decode(packet)
                     #endif
                     hybridUDP.lastDecodedTs = packet.timestampUs
+                    hybridUDP.consecutiveTCPDecodeErrors = 0
                     let completed = DispatchTime.now().uptimeNanoseconds
                     guard renderer.recordDecodeDuration(startedAt: started, completedAt: completed, packetTimestampUs: packet.timestampUs, generation: generation) else {
                         complete(false)
@@ -1527,6 +1533,29 @@ final class ViewerSession: ObservableObject {
                         isTimestampError = true
                     } else {
                         isTimestampError = false
+                    }
+                    if !decodedPacketIsKeyframe, decodedPacketTimestampUs > 0,
+                       hybridUDP.consecutiveTCPDecodeErrors < 3,
+                       (!isTimestampError || hybridUDP.hasReceivedUDP) {
+                        hybridUDP.consecutiveTCPDecodeErrors += 1
+                        hybridUDP.awaitingKeyframe = true
+                        hybridUDP.needsDecoderReset = true
+                        let nowNs = DispatchTime.now().uptimeNanoseconds
+                        if hybridUDP.lastKeyframeReqNs == 0 || (nowNs >= hybridUDP.lastKeyframeReqNs && nowNs - hybridUDP.lastKeyframeReqNs >= 80_000_000) {
+                            hybridUDP.lastKeyframeReqNs = nowNs
+                            if let req = try? UDPMediaControl.keyframeRequest.encode() {
+                                channel?.send(.status(req))
+                                DispatchQueue.main.async { [weak self] in
+                                    guard let self, self.generation == generation, !self.terminating else { return }
+                                    self.udpKeyframeReqCount += 1
+                                }
+                            }
+                        }
+                        if shouldAcknowledge {
+                            sendFeedback(.decoded(timestampUs: decodedPacketTimestampUs))
+                        }
+                        complete(true)
+                        return
                     }
                     if !isTimestampError && decodedPacketCodec == .hevc && allowHEVCForHost {
                         DispatchQueue.main.async { [weak self] in
@@ -2474,9 +2503,19 @@ final class ViewerSession: ObservableObject {
                 return true
             }
         }
+        if input.kind == "move", pendingInput.last?.kind == "move" {
+            pendingInput[pendingInput.count - 1] = input
+            sendNext()
+            return true
+        }
+        if input.kind == "relativeMove", let last = pendingInput.last,
+           let merged = last.coalescedRelativeMove(with: input) {
+            pendingInput[pendingInput.count - 1] = merged
+            sendNext()
+            return true
+        }
         guard pendingInput.count < 64 else {
-            failSession("The connection could not keep up with remote input.")
-            return false
+            return true
         }
         pendingInput.append(input)
         sendNext()
@@ -2560,6 +2599,7 @@ final class ViewerSession: ObservableObject {
             }
         }
         guard pendingInput.count < 64 else {
+            if input.kind == "scroll" { return true }
             failSession("The connection could not keep up with remote input.")
             return false
         }
@@ -4271,6 +4311,7 @@ private struct HybridUDPDecodeState {
     var needsDecoderReset = false
     var lastKeyframeReqNs: UInt64 = 0
     var consecutiveUDPFailures = 0
+    var consecutiveTCPDecodeErrors = 0
     var pendingOrderedPackets: [UInt32: (packet: VideoPacket, byteCount: Int)] = [:]
     var pendingNextGopID: UInt32?
     var pendingNextGopPackets: [UInt32: (packet: VideoPacket, byteCount: Int)] = [:]

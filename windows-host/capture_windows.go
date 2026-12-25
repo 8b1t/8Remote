@@ -4,12 +4,17 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"syscall"
 	"time"
 	"unsafe"
 )
 
-var errNoNewFrame = errors.New("no new desktop frame")
+var (
+	errNoNewFrame         = errors.New("no new desktop frame")
+	errDisplayModeChanged = errors.New("display mode changed")
+	errCaptureRecovering  = errors.New("capture recovering")
+)
 
 type DesktopCapturer interface {
 	Size() (int, int)
@@ -169,7 +174,7 @@ func (c *ScreenCapturer) CaptureNext(_ uint32, _ bool) ([]byte, int64, int64, er
 	t0 := time.Now()
 	curW, curH := PrimaryScreenSize()
 	if curW != c.srcW || curH != c.srcH {
-		return nil, 0, 0, errors.New("display resolution changed")
+		return nil, 0, 0, fmt.Errorf("%w (%dx%d -> %dx%d)", errDisplayModeChanged, c.srcW, c.srcH, curW, curH)
 	}
 	ok, _, _ := procBitBlt.Call(
 		c.memDC,

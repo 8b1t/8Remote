@@ -239,10 +239,13 @@ func (w *CreditWindow) Sent(ts uint64, now time.Time) error {
 }
 
 func (w *CreditWindow) Acknowledge(ts uint64, now time.Time) (time.Duration, error) {
-	if len(w.outstanding) == 0 || w.outstanding[0].timestamp != ts || now.Before(w.outstanding[0].sentAt) {
+	if len(w.outstanding) == 0 || w.outstanding[0].timestamp != ts {
 		return 0, errors.New("unexpected video acknowledgment")
 	}
 	elapsed := now.Sub(w.outstanding[0].sentAt)
+	if elapsed < 0 {
+		elapsed = 0
+	}
 	w.outstanding = w.outstanding[1:]
 	return elapsed, nil
 }
@@ -260,10 +263,13 @@ func (w *CreditWindow) AcknowledgeUpTo(ts uint64, now time.Time) (int, time.Dura
 			return 0, 0, errors.New("unexpected video acknowledgment")
 		}
 	}
-	if idx < 0 || now.Before(w.outstanding[idx].sentAt) {
+	if idx < 0 {
 		return 0, 0, errors.New("unexpected video acknowledgment")
 	}
 	elapsed := now.Sub(w.outstanding[idx].sentAt)
+	if elapsed < 0 {
+		elapsed = 0
+	}
 	w.outstanding = w.outstanding[idx+1:]
 	return idx + 1, elapsed, nil
 }

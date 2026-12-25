@@ -4,6 +4,7 @@ package main
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"os"
 	"runtime"
@@ -239,11 +240,21 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 		ch.Close("screen capture failed: " + err.Error())
 		return
 	}
-	defer capturer.Close()
-
 	srcW, srcH := capturer.SourceSize()
 	w, h := capturer.Size()
 	dxgiCap, isDXGI := capturer.(*DXGICapturer)
+	var capMu sync.Mutex
+	defer func() {
+		capMu.Lock()
+		c := capturer
+		capturer = nil
+		dxgiCap = nil
+		isDXGI = false
+		capMu.Unlock()
+		if c != nil {
+			c.Close()
+		}
+	}()
 
 	// Priority control channel for one-shot replies (8RVC/8RCU accepted/8RUD/8RAU accepted)
 	// separate from the droppable streaming side-channel (cursor updates & 100 Hz PCM audio).
@@ -484,6 +495,23 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 		}
 	}()
 
+	attachLocalCursor := func(d *DXGICapturer) {
+		if d == nil {
+			return
+		}
+		d.SetLocalCursorMode(true)
+		d.SetOnCursorUpdate(func(x, y float32, kind LocalCursorKind, visible bool, priority bool) {
+			if msg, err := EncodeLocalCursorState(x, y, kind, visible); err == nil {
+				if priority {
+					sendControl(msg)
+					hostLogf("Windows cursor state: visible=%v", visible)
+				} else {
+					enqueueSide(msg)
+				}
+			}
+		})
+	}
+
 	if cfg.HookV18Controls != nil {
 		cfg.HookV18Controls(StreamV18Hooks{
 			OnHEVCReq: func() {
@@ -495,18 +523,12 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 			},
 			OnLocalCursorReq: func() {
 				wantCursor.Store(true)
-				if isDXGI {
-					dxgiCap.SetLocalCursorMode(true)
-					dxgiCap.SetOnCursorUpdate(func(x, y float32, kind LocalCursorKind, visible bool, priority bool) {
-						if msg, err := EncodeLocalCursorState(x, y, kind, visible); err == nil {
-							if priority {
-								sendControl(msg)
-								hostLogf("Windows cursor state: visible=%v", visible)
-							} else {
-								enqueueSide(msg)
-							}
-						}
-					})
+				capMu.Lock()
+				d := dxgiCap
+				ok := isDXGI
+				capMu.Unlock()
+				if ok && d != nil {
+					attachLocalCursor(d)
 					sendControl(EncodeLocalCursorAccepted())
 				}
 			},
@@ -550,57 +572,62 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 		return
 	}
 
-	var dxgiMgr unsafe.Pointer
-	useGPUZeroCopy := false
-	if isDXGI && !cfg.ForceCPUNV12 && !cfg.ForceSW {
-		if mgr, gerr := dxgiCap.EnableGPUZeroCopy(cfg.FPS); gerr == nil && mgr != nil {
-			dxgiMgr = mgr
-			useGPUZeroCopy = true
-		} else if gerr != nil {
-			hostLogf("D3D11 GPU zero-copy NV12 unavailable (%v); using CPU NV12", gerr)
+	strictHEVC := false
+	buildEncoderForCapturer := func(d *DXGICapturer, dxgiOK bool, outW, outH, targetBitrate int, allowHEVC bool) (*MFH264Encoder, bool, error) {
+		var dxgiMgr unsafe.Pointer
+		gpuZC := false
+		if dxgiOK && d != nil && !cfg.ForceCPUNV12 && !cfg.ForceSW {
+			if mgr, gerr := d.EnableGPUZeroCopy(cfg.FPS); gerr == nil && mgr != nil {
+				dxgiMgr = mgr
+				gpuZC = true
+			} else if gerr != nil {
+				hostLogf("D3D11 GPU zero-copy NV12 unavailable (%v); using CPU NV12", gerr)
+			}
 		}
+		tryHEVC := allowHEVC && codecMode != "h264" && !cfg.ForceSW
+		type encAttempt struct {
+			codec VideoCodec
+			mgr   unsafe.Pointer
+			sw    bool
+			label string
+		}
+		var attempts []encAttempt
+		if tryHEVC {
+			if gpuZC {
+				attempts = append(attempts, encAttempt{CodecHEVC, dxgiMgr, false, "GPU zero-copy HW HEVC"})
+			}
+			attempts = append(attempts, encAttempt{CodecHEVC, nil, false, "CPU NV12 HW HEVC"})
+		}
+		if gpuZC {
+			attempts = append(attempts, encAttempt{CodecH264, dxgiMgr, false, "GPU zero-copy HW H.264"})
+		}
+		attempts = append(attempts, encAttempt{CodecH264, nil, cfg.ForceSW, "CPU NV12 H.264"})
+
+		var initErr error
+		for _, att := range attempts {
+			candidate, cerr := NewMFEncoder(outW, outH, cfg.FPS, targetBitrate, att.codec, cfg.Profile, att.mgr, att.sw, strictHEVC)
+			if cerr == nil {
+				if att.mgr == nil && dxgiOK && d != nil {
+					d.DisableGPUZeroCopy()
+					gpuZC = false
+				}
+				hostLogf("Selected encoder path: %s", att.label)
+				return candidate, gpuZC, nil
+			}
+			hostLogf("Encoder attempt %q failed: %v", att.label, cerr)
+			initErr = cerr
+		}
+		return nil, false, initErr
 	}
 
-	tryHEVC := wantHEVC.Load() && codecMode != "h264" && !cfg.ForceSW
-	strictHEVC := false
 	if codecMode == "hevc" && !wantHEVC.Load() {
 		hostLogf("Codec preference is HEVC (H.265), but viewer did not advertise HEVC support (8RVC); falling back to H.264")
 	} else if codecMode == "hevc" && cfg.ForceSW {
 		hostLogf("Codec preference is HEVC (H.265), but --sw-encoder is enabled; falling back to software H.264")
 	}
-	type encAttempt struct {
-		codec VideoCodec
-		mgr   unsafe.Pointer
-		sw    bool
-		label string
-	}
-	var attempts []encAttempt
-	if tryHEVC {
-		if useGPUZeroCopy {
-			attempts = append(attempts, encAttempt{CodecHEVC, dxgiMgr, false, "GPU zero-copy HW HEVC"})
-		}
-		attempts = append(attempts, encAttempt{CodecHEVC, nil, false, "CPU NV12 HW HEVC"})
-	}
-	if useGPUZeroCopy {
-		attempts = append(attempts, encAttempt{CodecH264, dxgiMgr, false, "GPU zero-copy HW H.264"})
-	}
-	attempts = append(attempts, encAttempt{CodecH264, nil, cfg.ForceSW, "CPU NV12 H.264"})
-
+	var useGPUZeroCopy bool
 	var initErr error
-	for _, att := range attempts {
-		candidate, cerr := NewMFEncoder(w, h, cfg.FPS, cfg.Bitrate, att.codec, cfg.Profile, att.mgr, att.sw, strictHEVC)
-		if cerr == nil {
-			enc = candidate
-			if att.mgr == nil && isDXGI {
-				dxgiCap.DisableGPUZeroCopy()
-				useGPUZeroCopy = false
-			}
-			hostLogf("Selected encoder path: %s", att.label)
-			break
-		}
-		hostLogf("Encoder attempt %q failed: %v", att.label, cerr)
-		initErr = cerr
-	}
+	enc, useGPUZeroCopy, initErr = buildEncoderForCapturer(dxgiCap, isDXGI, w, h, cfg.Bitrate, wantHEVC.Load())
 	if enc == nil {
 		hostLogf("Media Foundation encoder init failed: %v", initErr)
 		ch.Close("video encoder failed: " + initErr.Error())
@@ -621,7 +648,7 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 	}
 
 	if wantCursor.Load() && isDXGI {
-		dxgiCap.SetLocalCursorMode(true)
+		attachLocalCursor(dxgiCap)
 	}
 
 	hostLogf("Screen capture ready (%s): %dx%d -> %dx%d", capturer.BackendName(), srcW, srcH, w, h)
@@ -660,6 +687,7 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 		)
 	}
 
+	errUDPFallback := errors.New("udp send failed")
 	sendCh := make(chan []VideoPacket, 1)
 	sendErrCh := make(chan error, 1)
 	var senderWG sync.WaitGroup
@@ -741,14 +769,16 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 								if _, uerr := s.SendPFrame(gopID, pIndex, raw); uerr == nil {
 									return nil
 								}
-								// Disable UDP and drop this P-frame; DisableLossTolerant cleared its credit
-								// and the next forced recovery IDR resumes TCP cleanly on a GOP boundary.
-								disableUDP(true)
-								return nil
+								// Return sentinel so disableUDP(true) runs outside gate.sendMu (no deadlock).
+								return errUDPFallback
 							}
 						}
 						return ch.SendMessage(MsgTypeVideo, raw)
 					}); err != nil {
+						if errors.Is(err, errUDPFallback) {
+							disableUDP(true)
+							continue
+						}
 						select {
 						case sendErrCh <- fmt.Errorf("send video frame error (ts=%d framesSent=%d): %w", pkt.TimestampUs, framesSent, err):
 						default:
@@ -856,6 +886,82 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 		}
 	}
 
+	recoveryBudget := newPipelineRecoveryBudget(3, 10*time.Second)
+	reinitPipeline := func(reason string) bool {
+		hostLogf("Seamlessly reinitializing capture/encoder (%s) without disconnecting", reason)
+		encMu.Lock()
+		oldEnc := enc
+		enc = nil
+		encMu.Unlock()
+		if oldEnc != nil {
+			oldEnc.Close()
+		}
+		capMu.Lock()
+		oldCap := capturer
+		capturer = nil
+		dxgiCap = nil
+		isDXGI = false
+		capMu.Unlock()
+		if oldCap != nil {
+			oldCap.Close()
+		}
+		useGPUZeroCopy = false
+
+		if !waitBriefly(150 * time.Millisecond) {
+			return false
+		}
+		targetBitrate := appliedBitrate
+		if targetBitrate <= 0 {
+			targetBitrate = cfg.Bitrate
+		}
+		for attempt := 1; attempt <= 8; attempt++ {
+			newCap, cerr := NewBestCapturer(cfg.MaxWidth, cfg.MaxHeight, cfg.ForceGDI)
+			if cerr == nil {
+				newSrcW, newSrcH := newCap.SourceSize()
+				newW, newH := newCap.Size()
+				newDXGI, newIsDXGI := newCap.(*DXGICapturer)
+				newEnc, newGPUZC, eerr := buildEncoderForCapturer(newDXGI, newIsDXGI, newW, newH, targetBitrate, wantHEVC.Load())
+				if eerr == nil && newEnc != nil {
+					capMu.Lock()
+					capturer = newCap
+					dxgiCap = newDXGI
+					isDXGI = newIsDXGI
+					capMu.Unlock()
+					encMu.Lock()
+					enc = newEnc
+					encMu.Unlock()
+					useGPUZeroCopy = newGPUZC
+					srcW, srcH = newSrcW, newSrcH
+					w, h = newW, newH
+					appliedBitrate = targetBitrate
+					abrSupported = cfg.AdaptiveBitrate
+					lastFrameStart = time.Time{}
+					if wantCursor.Load() && newIsDXGI {
+						attachLocalCursor(newDXGI)
+					}
+					streamInfo = newEnc.ShortSummary() + " · " + newCap.BackendName()
+					hostLogf("Pipeline recovered (%s): %dx%d -> %dx%d | %s", reason, srcW, srcH, w, h, streamInfo)
+					if cfg.OnStreamInfo != nil {
+						cfg.OnStreamInfo(w, h, streamInfo)
+					}
+					needRecoveryIDR.Store(true)
+					forceKeyPending.Store(true)
+					newEnc.ForceKeyframe()
+					gate.ResetForKeyframe()
+					return true
+				}
+				hostLogf("Pipeline reinit attempt %d/8 encoder init failed: %v", attempt, eerr)
+				newCap.Close()
+			} else {
+				hostLogf("Pipeline reinit attempt %d/8 capture init failed: %v", attempt, cerr)
+			}
+			if attempt < 8 && !waitBriefly(200*time.Millisecond) {
+				return false
+			}
+		}
+		return false
+	}
+
 	for {
 		select {
 		case <-stopCh:
@@ -892,7 +998,7 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 			}
 		}
 		if gate.OldestExpired(now) {
-			hostLogf("Viewer ACK watchdog expired after 8s (framesEncoded=%d)", framesEncoded)
+			hostLogf("Viewer ACK watchdog expired after 14s (framesEncoded=%d)", framesEncoded)
 			ch.Close("viewer stopped acknowledging video")
 			return
 		}
@@ -975,6 +1081,25 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 					}
 					continue
 				}
+				if errors.Is(cerr, errCaptureRecovering) {
+					if !waitBriefly(25 * time.Millisecond) {
+						return
+					}
+					continue
+				}
+				if errors.Is(cerr, errDisplayModeChanged) {
+					if reinitPipeline(cerr.Error()) {
+						continue
+					}
+					hostLogf("Capture error (GPU): %v", cerr)
+					ch.Close("capture error: " + cerr.Error())
+					return
+				}
+				if gotFirstPacket && recoveryBudget.Allow(time.Now()) {
+					if reinitPipeline("capture error: " + cerr.Error()) {
+						continue
+					}
+				}
 				hostLogf("Capture error (GPU): %v", cerr)
 				ch.Close("capture error: " + cerr.Error())
 				return
@@ -1038,6 +1163,25 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 					}
 					continue
 				}
+				if errors.Is(err, errCaptureRecovering) {
+					if !waitBriefly(25 * time.Millisecond) {
+						return
+					}
+					continue
+				}
+				if errors.Is(err, errDisplayModeChanged) {
+					if reinitPipeline(err.Error()) {
+						continue
+					}
+					hostLogf("Capture error: %v", err)
+					ch.Close("capture error: " + err.Error())
+					return
+				}
+				if gotFirstPacket && recoveryBudget.Allow(time.Now()) {
+					if reinitPipeline("capture error: " + err.Error()) {
+						continue
+					}
+				}
 				hostLogf("Capture error: %v", err)
 				ch.Close("capture error: " + err.Error())
 				return
@@ -1077,6 +1221,11 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 			encNs = time.Since(tEnc).Nanoseconds()
 		}
 		if err != nil {
+			if gotFirstPacket && recoveryBudget.Allow(time.Now()) {
+				if reinitPipeline("encode error: " + err.Error()) {
+					continue
+				}
+			}
 			hostLogf("Encode error: %v", err)
 			ch.Close("encode error: " + err.Error())
 			return

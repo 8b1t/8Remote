@@ -28,7 +28,7 @@ type VideoFeedbackGate struct {
 func NewVideoFeedbackGate(maxWindow int) *VideoFeedbackGate {
 	return &VideoFeedbackGate{
 		credits:    NewCreditWindow(maxWindow),
-		ackTimeout: 8 * time.Second,
+		ackTimeout: 14 * time.Second,
 		wakeCh:     make(chan struct{}),
 	}
 }
@@ -87,10 +87,13 @@ func (g *VideoFeedbackGate) SetLossTolerant(enabled bool) {
 }
 
 // DisableLossTolerant transitions cleanly from loss-tolerant UDP back to strict TCP mode:
-// records clearedUpTo for any already-sent UDP/pre-reset frames, clears outstanding credits
-// so the forced recovery IDR is never blocked, switches to strict FIFO for subsequent frames,
-// and wakes any sender waiting on credits.
+// acquires sendMu before mu so no in-flight UDP send races the transition, records clearedUpTo
+// for any already-sent UDP/pre-reset frames, clears outstanding credits so the forced recovery
+// IDR is never blocked, switches to strict FIFO for subsequent frames, and wakes any waiter.
 func (g *VideoFeedbackGate) DisableLossTolerant() {
+	g.sendMu.Lock()
+	defer g.sendMu.Unlock()
+
 	g.mu.Lock()
 	if g.lastSentTs > g.clearedUpTo {
 		g.clearedUpTo = g.lastSentTs
@@ -152,8 +155,8 @@ func (g *VideoFeedbackGate) AcknowledgeWithRTT(ts uint64, now time.Time) (elapse
 	} else {
 		if ts > g.lastSentTs {
 			err = errors.New("unexpected video acknowledgment")
-		} else if g.clearedUpTo > 0 && ts <= g.clearedUpTo {
-			// Stale in-flight ACK from before a UDP->TCP recovery reset.
+		} else if g.clearedUpTo > 0 && (ts <= g.clearedUpTo || len(g.credits.outstanding) == 0 || ts < g.credits.outstanding[0].timestamp) {
+			// Stale or duplicate in-flight ACK from before/during a UDP->TCP recovery reset.
 			err = nil
 		} else {
 			elapsed, err = g.credits.Acknowledge(ts, now)
