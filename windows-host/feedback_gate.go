@@ -68,6 +68,24 @@ func (g *VideoFeedbackGate) SetLossTolerant(enabled bool) {
 	g.mu.Unlock()
 }
 
+// DisableLossTolerant transitions cleanly from loss-tolerant UDP back to strict TCP mode:
+// records clearedUpTo for any already-sent UDP/pre-reset frames, clears outstanding credits
+// so the forced recovery IDR is never blocked, switches to strict FIFO for subsequent frames,
+// and wakes any sender waiting on credits.
+func (g *VideoFeedbackGate) DisableLossTolerant() {
+	g.mu.Lock()
+	if g.lastSentTs > g.clearedUpTo {
+		g.clearedUpTo = g.lastSentTs
+	}
+	g.credits.outstanding = g.credits.outstanding[:0]
+	g.lossTolerant = false
+	g.mu.Unlock()
+	select {
+	case g.wakeCh <- struct{}{}:
+	default:
+	}
+}
+
 // ResetForKeyframe clears outstanding credits in loss-tolerant UDP mode so a burst of
 // dropped P-frames can never deadlock recovery IDR emission behind a full credit window.
 // Records clearedUpTo so already-in-flight ACKs for pre-reset frames are ignored safely.
@@ -112,9 +130,16 @@ func (g *VideoFeedbackGate) Acknowledge(ts uint64, now time.Time) error {
 			}
 		}
 	} else {
-		_, err = g.credits.Acknowledge(ts, now)
-		if err == nil {
-			g.ackedCount++
+		if ts > g.lastSentTs {
+			err = errors.New("unexpected video acknowledgment")
+		} else if g.clearedUpTo > 0 && ts <= g.clearedUpTo {
+			// Stale in-flight ACK from before a UDP->TCP recovery reset.
+			err = nil
+		} else {
+			_, err = g.credits.Acknowledge(ts, now)
+			if err == nil {
+				g.ackedCount++
+			}
 		}
 	}
 	g.mu.Unlock()

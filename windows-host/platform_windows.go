@@ -194,7 +194,10 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 	var enc *MFH264Encoder
 	var udpSenderMu sync.Mutex
 	var udpSender *UDPMediaSender
+	var udpReady atomic.Bool
 	var udpEnabled atomic.Bool
+	var udpPeerPort atomic.Uint32
+	var needRecoveryIDR atomic.Bool
 	var audioStarted atomic.Bool
 	var audioWG *sync.WaitGroup
 	var startAudioOnce sync.Once
@@ -243,6 +246,26 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 	}
 	gate := NewVideoFeedbackGate(creditWindow)
 
+	disableUDP := func(closeSender bool) {
+		udpSenderMu.Lock()
+		udpReady.Store(false)
+		udpEnabled.Store(false)
+		needRecoveryIDR.Store(true)
+		forceKeyPending.Store(true)
+		gate.DisableLossTolerant()
+		var s *UDPMediaSender
+		if closeSender && udpSender != nil {
+			s = udpSender
+			udpSender = nil
+		}
+		udpSenderMu.Unlock()
+		if s != nil {
+			s.Close()
+		}
+		sendControl(EncodeUDPMediaDisable())
+		hostLogf("8RUD switched back to reliable TCP video (waiting for recovery IDR)")
+	}
+
 	setupUDPOffer := func() {
 		if cfg.DisableUDP || cfg.IsRelay || len(cfg.SessionSecret) != 32 {
 			return
@@ -262,12 +285,10 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 			return
 		}
 		sender, port, err := NewUDPMediaSender(cfg.SessionSecret, sessID, peerIP, func(peerPort uint16) {
-			udpEnabled.Store(true)
-			gate.SetLossTolerant(true)
-			if activeMsg, aerr := EncodeUDPMediaActive(peerPort); aerr == nil {
-				sendControl(activeMsg)
-			}
-			hostLogf("8RUD hybrid UDP + XOR FEC path active (TCP keyframes, UDP P-frames)")
+			udpPeerPort.Store(uint32(peerPort))
+			udpReady.Store(true)
+			forceKeyPending.Store(true)
+			hostLogf("8RUD probe confirmed (peerPort=%d); activating on next TCP IDR keyframe", peerPort)
 		})
 		if err != nil {
 			udpSenderMu.Unlock()
@@ -318,17 +339,7 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 				gate.ResetForKeyframe()
 			},
 			OnUDPDisable: func() {
-				udpEnabled.Store(false)
-				gate.SetLossTolerant(false)
-				udpSenderMu.Lock()
-				s := udpSender
-				udpSender = nil
-				udpSenderMu.Unlock()
-				if s != nil {
-					s.Close()
-				}
-				sendControl(EncodeUDPMediaDisable())
-				hostLogf("8RUD switched back to reliable TCP video")
+				disableUDP(true)
 			},
 			OnAudioReq: func() {
 				wantAudio.Store(true)
@@ -469,6 +480,9 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 				}
 				for i := range pkts {
 					pkt := pkts[i]
+					if !pkt.IsKeyframe && needRecoveryIDR.Load() {
+						continue
+					}
 					if err := gate.WaitAndSendPacket(&pkt, stopCh, func(raw []byte, isKeyframe bool) error {
 						if isKeyframe {
 							gopID++
@@ -476,7 +490,29 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 								gopID = 1
 							}
 							pIndex = 0
-							return ch.SendMessage(MsgTypeVideo, raw)
+							needRecoveryIDR.Store(false)
+							if err := ch.SendMessage(MsgTypeVideo, raw); err != nil {
+								return err
+							}
+							var activeMsg []byte
+							activated := false
+							udpSenderMu.Lock()
+							if udpReady.Load() && !udpEnabled.Load() && udpSender != nil && udpSender.IsConfirmed() {
+								udpEnabled.Store(true)
+								gate.SetLossTolerant(true)
+								if msg, aerr := EncodeUDPMediaActive(uint16(udpPeerPort.Load())); aerr == nil {
+									activeMsg = msg
+								}
+								activated = true
+							}
+							udpSenderMu.Unlock()
+							if activated {
+								if activeMsg != nil {
+									sendControl(activeMsg)
+								}
+								hostLogf("8RUD hybrid UDP + XOR FEC path active on GOP %d (TCP keyframes, UDP P-frames)", gopID)
+							}
+							return nil
 						}
 						if udpEnabled.Load() && gopID > 0 {
 							udpSenderMu.Lock()
@@ -490,10 +526,10 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 								if _, uerr := s.SendPFrame(gopID, pIndex, raw); uerr == nil {
 									return nil
 								}
-								// Fall back seamlessly to TCP on UDP send failure.
-								udpEnabled.Store(false)
-								gate.SetLossTolerant(false)
-								sendControl(EncodeUDPMediaDisable())
+								// Disable UDP and drop this P-frame; DisableLossTolerant cleared its credit
+								// and the next forced recovery IDR resumes TCP cleanly on a GOP boundary.
+								disableUDP(true)
+								return nil
 							}
 						}
 						return ch.SendMessage(MsgTypeVideo, raw)
@@ -514,8 +550,12 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 					if !loggedFirstFrame {
 						loggedFirstFrame = true
 						firstKeyframeSent.Store(true)
-						hostLogf("First video frame sent: codec=%d %dx%d key=%v bytes=%d paramSets=%d ts=%d",
-							pkt.Codec, pkt.Width, pkt.Height, pkt.IsKeyframe, len(pkt.AVCC), len(pkt.ParameterSets), pkt.TimestampUs)
+						paramLens := make([]int, len(pkt.ParameterSets))
+						for pi, ps := range pkt.ParameterSets {
+							paramLens[pi] = len(ps)
+						}
+						hostLogf("First video frame sent: codec=%d %dx%d key=%v bytes=%d paramSets=%d paramLens=%v ts=%d",
+							pkt.Codec, pkt.Width, pkt.Height, pkt.IsKeyframe, len(pkt.AVCC), len(pkt.ParameterSets), paramLens, pkt.TimestampUs)
 						if wantUDP.Load() {
 							setupUDPOffer()
 						}

@@ -141,6 +141,9 @@ final class ViewerSession: ObservableObject {
     private var timedOutGeneration: UUID?
     private var resumeSavedCycle = false
     private var routeWrites = SavedRouteWriteMailbox()
+    private var hevcDisabledHosts: Set<String> = []
+    private var pendingHEVCFallbackRetry: (() -> Void)?
+    private var onUDPToggle: ((Bool) -> Void)?
 
     func connectSavedHost(_ host: SavedHost, preferLocal: Bool, autoReconnect: Bool) {
         guard channel == nil, sceneActive else { return }
@@ -176,6 +179,7 @@ final class ViewerSession: ObservableObject {
         if active {
             if savedIntent != nil, channel == nil { startSavedCycle() }
         } else {
+            pendingHEVCFallbackRetry = nil
             if savedIntent?.autoReconnect != true { cancelSavedIntent() }
             reconnectTask?.cancel()
             reconnectTask = nil
@@ -194,6 +198,7 @@ final class ViewerSession: ObservableObject {
 
     private func cancelSavedIntent() {
         savedIntent = nil
+        pendingHEVCFallbackRetry = nil
         routeWrites.discardPending()
         resumeSavedCycle = false
         reconnectTask?.cancel()
@@ -638,6 +643,8 @@ final class ViewerSession: ObservableObject {
         #endif
         let acknowledgesVideo = AtomicBoolBox(false)
         let initialWantsUDP = udpVideoRequested
+        let hevcHostKey = invite.persistentID?.uuidString ?? destination
+        let allowHEVCForHost = !hevcDisabledHosts.contains(hevcHostKey)
         let routeOffers = SavedRouteOfferMailbox()
         let requestsLocalRoutes = managedSaved && savedIntent?.preferLocal == true
         let usingLocalRoute = managedRoute != nil
@@ -676,7 +683,7 @@ final class ViewerSession: ObservableObject {
             let allowsHEVC = true
             let allowsV18 = true
             #endif
-            if allowsHEVC, VideoDecoder.supportsHardwareHEVC {
+            if allowsHEVC, allowHEVCForHost, VideoDecoder.supportsHardwareHEVC {
                 channel?.send(.ping(VideoCodecControl.requestHEVC.encode()))
             }
             if allowsV18 {
@@ -729,10 +736,25 @@ final class ViewerSession: ObservableObject {
         let hedgesLiveKeyframes = ProcessInfo.processInfo.environment["EIGHTREMOTE_QUIC_IDR_HEDGE"] == "1"
         #endif
         var hybridUDP = HybridUDPDecodeState()
+        self.onUDPToggle = { enabled in
+            decoderQueue.async {
+                if enabled {
+                    hybridUDP.downgradedToTCP = false
+                    hybridUDP.consecutiveUDPFailures = 0
+                    hybridUDP.reassembler.reset()
+                } else {
+                    hybridUDP.downgradedToTCP = true
+                    hybridUDP.awaitingKeyframe = true
+                    hybridUDP.needsDecoderReset = true
+                    hybridUDP.reassembler.reset()
+                }
+            }
+        }
         let downgradeUDPToTCP: () -> Void = { [weak self, weak channel] in
             guard !hybridUDP.downgradedToTCP else { return }
             hybridUDP.downgradedToTCP = true
-            hybridUDP.awaitingKeyframe = false
+            hybridUDP.awaitingKeyframe = true
+            hybridUDP.needsDecoderReset = true
             hybridUDP.reassembler.reset()
             if let dis = try? UDPMediaControl.disable.encode() {
                 channel?.send(.status(dis))
@@ -971,6 +993,12 @@ final class ViewerSession: ObservableObject {
                         self.udpVideoActive = true
                     }
                 case .disable:
+                    decoderQueue.async {
+                        hybridUDP.downgradedToTCP = true
+                        hybridUDP.awaitingKeyframe = true
+                        hybridUDP.needsDecoderReset = true
+                        hybridUDP.reassembler.reset()
+                    }
                     DispatchQueue.main.async { [weak self] in
                         guard let self, self.generation == generation, !self.terminating else { return }
                         self.udpReceiver?.stop()
@@ -1052,20 +1080,22 @@ final class ViewerSession: ObservableObject {
             channel?.close()
         }
         var reportedCodec: VideoCodec?
-        let decodeVideo: (Data, Bool, @escaping (Bool) -> Void) -> Void = { [weak self, weak renderer] data, reset, complete in
+        let decodeVideo: (Data, Bool, @escaping (Bool) -> Void) -> Void = { [weak self, weak renderer, weak channel] data, reset, complete in
             let shouldAcknowledge = acknowledgesVideo.value
             #if DEBUG
             let frameTiming = receiveTiming.consume()
             #endif
             let started = DispatchTime.now().uptimeNanoseconds
             // SecureChannel waits for completion before the next delivery. Debug lookahead may read one message.
-            decoderQueue.async { [weak self, weak renderer] in
+            decoderQueue.async { [weak self, weak renderer, weak channel] in
                 guard let renderer, renderer.recordEncodedBytes(data.count, generation: generation) else {
                     complete(false)
                     return
                 }
+                var decodedPacketCodec: VideoCodec?
                 do {
                     let packet = try VideoPacket.decode(data)
+                    decodedPacketCodec = packet.codec
                     if packet.isKeyframe {
                         hybridUDP.lastTCPKeyframeTs = packet.timestampUs
                         if let old = hybridUDP.activeGopID {
@@ -1079,6 +1109,20 @@ final class ViewerSession: ObservableObject {
                             decoder.resetForRecovery()
                             hybridUDP.needsDecoderReset = false
                         }
+                    } else if hybridUDP.awaitingKeyframe || hybridUDP.needsDecoderReset {
+                        // Drop orphan TCP P-frames until a clean recovery IDR keyframe arrives.
+                        if shouldAcknowledge {
+                            sendFeedback(.decoded(timestampUs: packet.timestampUs))
+                        }
+                        let nowNs = DispatchTime.now().uptimeNanoseconds
+                        if nowNs - hybridUDP.lastKeyframeReqNs >= 250_000_000 {
+                            hybridUDP.lastKeyframeReqNs = nowNs
+                            if let req = try? UDPMediaControl.keyframeRequest.encode() {
+                                channel?.send(.status(req))
+                            }
+                        }
+                        complete(true)
+                        return
                     }
                     if reportedCodec != packet.codec {
                         reportedCodec = packet.codec
@@ -1120,6 +1164,27 @@ final class ViewerSession: ObservableObject {
                     #if DEBUG
                     if Self.liveMediaRequested { complete(false); return }
                     #endif
+                    if decodedPacketCodec == .hevc && allowHEVCForHost {
+                        DispatchQueue.main.async { [weak self] in
+                            guard let self, self.generation == generation, !self.terminating else { return }
+                            self.hevcDisabledHosts.insert(hevcHostKey)
+                            self.state = "Switching to H.264…"
+                            if managedSaved && self.savedIntent != nil {
+                                self.resumeSavedCycle = true
+                                self.closeCurrentTransport()
+                            } else {
+                                self.pendingHEVCFallbackRetry = { [weak self] in
+                                    self?.connect(value, saved: saved, transportHost: transportHost,
+                                                  allowTransportReplay: allowTransportReplay,
+                                                  managedSaved: false, managedRoute: nil,
+                                                  transportPort: transportPort)
+                                }
+                                self.closeCurrentTransport()
+                            }
+                        }
+                        complete(false)
+                        return
+                    }
                     let detail = error.localizedDescription
                     DispatchQueue.main.async {
                         guard let self, self.generation == generation, !self.terminating else { return }
@@ -1437,6 +1502,7 @@ final class ViewerSession: ObservableObject {
         udpVideoRequested = next
         UserDefaults.standard.set(next, forKey: "viewerUDPVideo")
         guard let channel, connected, hostSupportsUDP else { return }
+        onUDPToggle?(next)
         if next {
             if let req = try? UDPMediaControl.request.encode() {
                 channel.send(.ping(req))
@@ -1458,6 +1524,7 @@ final class ViewerSession: ObservableObject {
     }
 
     func disconnect() {
+        pendingHEVCFallbackRetry = nil
         let wasWaiting = reconnectPending
         cancelSavedIntent()
         if wasWaiting { state = "Disconnected" }
@@ -1485,6 +1552,7 @@ final class ViewerSession: ObservableObject {
         }
         #endif
         if connected { releaseAll() }
+        onUDPToggle = nil
         udpReceiver?.stop(); udpReceiver = nil
         audioPlayer?.stop(); audioPlayer = nil
         gamepadBridge?.releaseAll(); gamepadBridge?.stop(); gamepadBridge = nil
@@ -2106,11 +2174,13 @@ final class ViewerSession: ObservableObject {
     }
 
     private func failSession(_ detail: String) {
+        pendingHEVCFallbackRetry = nil
         cancelSavedIntent()
         #if DEBUG && os(iOS)
         scrollBenchmarkTask?.cancel()
         #endif
         error = detail
+        onUDPToggle = nil
         udpReceiver?.stop(); udpReceiver = nil
         audioPlayer?.stop(); audioPlayer = nil
         gamepadBridge?.releaseAll(); gamepadBridge?.stop(); gamepadBridge = nil
@@ -2153,6 +2223,7 @@ final class ViewerSession: ObservableObject {
         scrollBenchmarkTask?.cancel()
         #endif
         channel = nil
+        onUDPToggle = nil
         udpReceiver?.stop(); udpReceiver = nil
         audioPlayer?.stop(); audioPlayer = nil
         gamepadBridge?.stop(); gamepadBridge = nil
@@ -2200,6 +2271,10 @@ final class ViewerSession: ObservableObject {
         #if os(iOS)
         zoom = 1
         #endif
+        if let retry = pendingHEVCFallbackRetry {
+            pendingHEVCFallbackRetry = nil
+            DispatchQueue.main.async { retry() }
+        }
     }
 }
 

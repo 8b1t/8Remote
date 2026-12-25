@@ -135,10 +135,11 @@ func (p *H264Packer) Pack(annexB []byte, width, height uint16, timestampUs uint6
 
 // HEVCPacker converts Media Foundation Annex-B HEVC bytestreams into 8Remote HVCC VideoPackets.
 type HEVCPacker struct {
-	vps     []byte
-	sps     []byte
-	pps     []byte
-	needIDR bool
+	vps      []byte
+	sps      []byte
+	pps      []byte
+	needIDR  bool
+	skipRASL bool
 }
 
 func (p *HEVCPacker) Pack(annexB []byte, width, height uint16, timestampUs uint64, cleanPoint bool) (VideoPacket, bool, error) {
@@ -150,6 +151,8 @@ func (p *HEVCPacker) Pack(annexB []byte, width, height uint16, timestampUs uint6
 	var frameNALs [][]byte
 	totalHVCC := 0
 	hasIDR := false
+	isOpenGOPIRAP := false
+	hasNonRASLSlice := false
 
 	for _, nal := range nals {
 		if len(nal) < 2 {
@@ -172,17 +175,31 @@ func (p *HEVCPacker) Pack(annexB []byte, width, height uint16, timestampUs uint6
 				p.pps = append([]byte(nil), nal...)
 				p.needIDR = true
 			}
-		case 19, 20: // IDR_W_RADL, IDR_N_LP
+		case 19, 20: // IDR_W_RADL, IDR_N_LP (closed-GOP)
 			hasIDR = true
+			isOpenGOPIRAP = false
 			frameNALs = append(frameNALs, nal)
 			totalHVCC += 4 + len(nal)
-		case 21: // CRA_NUT (treat as keyframe when clean point or awaiting initial keyframe)
+		case 16, 17, 18: // BLA_W_LP, BLA_W_RADL, BLA_N_LP (open-GOP IRAP)
+			hasIDR = true
+			isOpenGOPIRAP = true
+			frameNALs = append(frameNALs, nal)
+			totalHVCC += 4 + len(nal)
+		case 21: // CRA_NUT (treat as open-GOP IRAP when clean point or awaiting initial keyframe)
 			if p.needIDR || cleanPoint {
 				hasIDR = true
+				isOpenGOPIRAP = true
 			}
 			frameNALs = append(frameNALs, nal)
 			totalHVCC += 4 + len(nal)
-		case 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 17, 18: // Coded slices (Trail/TSA/STSA/RADL/RASL/BLA)
+		case 8, 9: // RASL_N, RASL_R (undecodable leading pictures right after open-GOP IRAP)
+			if p.skipRASL {
+				continue
+			}
+			frameNALs = append(frameNALs, nal)
+			totalHVCC += 4 + len(nal)
+		case 0, 1, 2, 3, 4, 5, 6, 7: // Trail/TSA/STSA/RADL coded slices
+			hasNonRASLSlice = true
 			frameNALs = append(frameNALs, nal)
 			totalHVCC += 4 + len(nal)
 		default:
@@ -212,11 +229,14 @@ func (p *HEVCPacker) Pack(annexB []byte, width, height uint16, timestampUs uint6
 	var paramSets [][]byte
 	if hasIDR {
 		p.needIDR = false
+		p.skipRASL = isOpenGOPIRAP
 		paramSets = [][]byte{
 			append([]byte(nil), p.vps...),
 			append([]byte(nil), p.sps...),
 			append([]byte(nil), p.pps...),
 		}
+	} else if hasNonRASLSlice {
+		p.skipRASL = false
 	}
 
 	return VideoPacket{

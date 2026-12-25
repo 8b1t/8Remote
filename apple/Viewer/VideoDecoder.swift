@@ -42,14 +42,15 @@ final class VideoDecoder: @unchecked Sendable {
         case invalidFormat
         case invalidTimestamp
         case missingFrame
-        case decoding(OSStatus)
+        case decoding(codec: VideoCodec, stage: String, status: OSStatus)
 
         var errorDescription: String? {
             switch self {
             case .invalidFormat: return "The host sent an unsupported video format."
             case .invalidTimestamp: return "The host sent an invalid video timestamp."
             case .missingFrame: return "The hardware decoder did not produce a frame."
-            case .decoding(let status): return "Video decoding failed (\(status))."
+            case .decoding(let codec, let stage, let status):
+                return "Video decoding failed (\(codec.label) \(stage) \(status))."
             }
         }
     }
@@ -166,12 +167,13 @@ final class VideoDecoder: @unchecked Sendable {
             allocator: kCFAllocatorDefault, memoryBlock: nil, blockLength: packet.avcc.count,
             blockAllocator: kCFAllocatorDefault, customBlockSource: nil, offsetToData: 0,
             dataLength: packet.avcc.count, flags: kCMBlockBufferAssureMemoryNowFlag, blockBufferOut: &block
-        ))
+        ), codec: packet.codec, stage: "block")
         guard let block else { throw Failure.invalidFormat }
         try packet.avcc.withUnsafeBytes { bytes in
             guard let base = bytes.baseAddress else { throw Failure.invalidFormat }
             try check(CMBlockBufferReplaceDataBytes(with: base, blockBuffer: block,
-                                                    offsetIntoDestination: 0, dataLength: bytes.count))
+                                                    offsetIntoDestination: 0, dataLength: bytes.count),
+                      codec: packet.codec, stage: "blockCopy")
         }
 
         let time = CMTime(value: Int64(packet.timestampUs), timescale: 1_000_000)
@@ -182,21 +184,22 @@ final class VideoDecoder: @unchecked Sendable {
             allocator: kCFAllocatorDefault, dataBuffer: block, formatDescription: format, sampleCount: 1,
             sampleTimingEntryCount: 1, sampleTimingArray: &timing, sampleSizeEntryCount: 1,
             sampleSizeArray: &size, sampleBufferOut: &sample
-        ))
+        ), codec: packet.codec, stage: "sample")
         guard let sample else { throw Failure.invalidFormat }
 
         // With asynchronous decompression and temporal processing disabled, VideoToolbox
         // finishes the output handler before this call returns.
         nonisolated(unsafe) var result: Result<(CVPixelBuffer, CMTime), Failure> = .failure(.missingFrame)
         var decodeInfo = VTDecodeInfoFlags()
+        let codec = packet.codec
         try check(VTDecompressionSessionDecodeFrame(session, sampleBuffer: sample, flags: [], infoFlagsOut: &decodeInfo) {
             status, info, image, presentationTime, _ in
             if status != noErr {
-                result = .failure(.decoding(status))
+                result = .failure(.decoding(codec: codec, stage: "frame", status: status))
             } else if let image, !info.contains(.frameDropped) {
                 result = .success((image, presentationTime))
             }
-        })
+        }, codec: codec, stage: "decode")
         let (image, presentationTime) = try result.get()
         guard !decodeInfo.contains(.frameDropped) else { throw Failure.missingFrame }
         let pixelFormat = CVPixelBufferGetPixelFormatType(image)
@@ -241,13 +244,13 @@ final class VideoDecoder: @unchecked Sendable {
                     allocator: kCFAllocatorDefault, parameterSetCount: sets.count,
                     parameterSetPointers: pointers, parameterSetSizes: sizes, nalUnitHeaderLength: 4,
                     formatDescriptionOut: &description
-                ))
+                ), codec: packet.codec, stage: "format")
             case .hevc:
                 try check(CMVideoFormatDescriptionCreateFromHEVCParameterSets(
                     allocator: kCFAllocatorDefault, parameterSetCount: sets.count,
                     parameterSetPointers: pointers, parameterSetSizes: sizes, nalUnitHeaderLength: 4,
                     extensions: nil, formatDescriptionOut: &description
-                ))
+                ), codec: packet.codec, stage: "format")
             }
         }
         let expectedSubtype = packet.codec == .hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264
@@ -263,10 +266,10 @@ final class VideoDecoder: @unchecked Sendable {
             self.session = nil
         }
         if preferNV12, let format = nv12PixelFormat(for: description),
-           let nativeSession = try? makeSession(description, pixelFormat: format) {
+           let nativeSession = try? makeSession(description, pixelFormat: format, codec: packet.codec) {
             session = nativeSession
         } else {
-            session = try makeSession(description, pixelFormat: kCVPixelFormatType_32BGRA)
+            session = try makeSession(description, pixelFormat: kCVPixelFormatType_32BGRA, codec: packet.codec)
         }
         format = description
         activeCodec = packet.codec
@@ -309,7 +312,7 @@ final class VideoDecoder: @unchecked Sendable {
         return fullRange ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
     }
 
-    private func makeSession(_ description: CMVideoFormatDescription, pixelFormat: OSType) throws -> VTDecompressionSession {
+    private func makeSession(_ description: CMVideoFormatDescription, pixelFormat: OSType, codec: VideoCodec) throws -> VTDecompressionSession {
         let attributes = [
             kCVPixelBufferPixelFormatTypeKey: pixelFormat,
             kCVPixelBufferMetalCompatibilityKey: true,
@@ -320,12 +323,12 @@ final class VideoDecoder: @unchecked Sendable {
             allocator: kCFAllocatorDefault, formatDescription: description,
             decoderSpecification: [kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder: true] as CFDictionary,
             imageBufferAttributes: attributes, outputCallback: nil, decompressionSessionOut: &session
-        ))
+        ), codec: codec, stage: "session")
         guard let session else { throw Failure.invalidFormat }
         return session
     }
 
-    private func check(_ status: OSStatus) throws {
-        guard status == noErr else { throw Failure.decoding(status) }
+    private func check(_ status: OSStatus, codec: VideoCodec, stage: String) throws {
+        guard status == noErr else { throw Failure.decoding(codec: codec, stage: stage, status: status) }
     }
 }

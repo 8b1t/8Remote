@@ -385,14 +385,14 @@ func (e *MFH264Encoder) tryCreateHardwareMFT(profile string) error {
 		}
 	}
 	order = append(order, others...)
-	hostLogf("Enumerated %d hardware H.264 MFT(s): %v", len(activates), names)
+	hostLogf("Enumerated %d hardware %s MFT(s): %v", len(activates), codecLabel, names)
 
 	var lastErr error
 	for _, idx := range order {
 		act := activates[idx]
 		name := names[idx]
 		if name == "" {
-			name = fmt.Sprintf("Hardware H.264 MFT #%d", idx)
+			name = fmt.Sprintf("Hardware %s MFT #%d", codecLabel, idx)
 		}
 		if err := e.activateHardwareCandidate(act, name, profile); err == nil {
 			// Take ownership of the chosen IMFActivate so Close() can call ShutdownObject.
@@ -409,7 +409,7 @@ func (e *MFH264Encoder) tryCreateHardwareMFT(profile string) error {
 		}
 	}
 	if lastErr == nil {
-		lastErr = fmt.Errorf("no usable hardware H.264 MFT")
+		lastErr = fmt.Errorf("no usable hardware %s MFT", codecLabel)
 	}
 	return lastErr
 }
@@ -563,6 +563,9 @@ func (e *MFH264Encoder) configureAndStartMFT(profile string) error {
 
 	// Re-apply ICodecAPI settings AFTER type negotiation so they stick for active encoding.
 	e.applyCodecAPISettings()
+	if e.codec == CodecHEVC && (!e.lowLatencyOK || !e.zeroBFramesOK) {
+		return fmt.Errorf("HEVC MFT rejected low-latency/zero-B-frame config (lowLatency=%v zeroB=%v)", e.lowLatencyOK, e.zeroBFramesOK)
+	}
 	e.refreshOutputStreamInfo()
 
 	_, _, _ = syscall.SyscallN(comSlot(e.mft, 23), uintptr(e.mft), mftMessageNotifyBeginStreaming, 0)
