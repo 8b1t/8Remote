@@ -326,6 +326,13 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 	var udpEnabled atomic.Bool
 	var udpPeerPort atomic.Uint32
 	var needRecoveryIDR atomic.Bool
+	keyframeWakeCh := make(chan struct{}, 1)
+	wakeForKeyframe := func() {
+		select {
+		case keyframeWakeCh <- struct{}{}:
+		default:
+		}
+	}
 	var audioStarted atomic.Bool
 	var audioWG *sync.WaitGroup
 	var startAudioOnce sync.Once
@@ -411,6 +418,7 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 		udpEnabled.Store(false)
 		needRecoveryIDR.Store(true)
 		forceKeyPending.Store(true)
+		wakeForKeyframe()
 		gate.DisableLossTolerant()
 		var s *UDPMediaSender
 		if closeSender && udpSender != nil {
@@ -547,6 +555,7 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 				abr.ObserveUDPKeyframeRequest(time.Now())
 				needRecoveryIDR.Store(true)
 				forceKeyPending.Store(true)
+				wakeForKeyframe()
 				gate.ResetForKeyframe()
 			},
 			OnUDPDisable: func() {
@@ -717,8 +726,9 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 						recoverySkipped = 0
 					} else if needRecoveryIDR.Load() {
 						recoverySkipped++
-						if recoverySkipped == 3 || recoverySkipped == 6 {
+						if recoverySkipped == 2 || recoverySkipped == 5 {
 							forceKeyPending.Store(true)
+							wakeForKeyframe()
 						}
 						if recoverySkipped <= 12 {
 							continue
@@ -886,6 +896,29 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 		}
 	}
 
+	waitPacing := func(d time.Duration) bool {
+		if d <= 0 {
+			return true
+		}
+		stopAndDrainTimer(loopTimer)
+		loopTimer.Reset(d)
+		select {
+		case <-stopCh:
+			stopAndDrainTimer(loopTimer)
+			return false
+		case err := <-sendErrCh:
+			stopAndDrainTimer(loopTimer)
+			hostLogf("%v", err)
+			ch.Close(err.Error())
+			return false
+		case <-keyframeWakeCh:
+			stopAndDrainTimer(loopTimer)
+			return true
+		case <-loopTimer.C:
+			return true
+		}
+	}
+
 	recoveryBudget := newPipelineRecoveryBudget(3, 10*time.Second)
 	reinitPipeline := func(reason string) bool {
 		hostLogf("Seamlessly reinitializing capture/encoder (%s) without disconnecting", reason)
@@ -993,6 +1026,7 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 					hostLogf("8RUD credit stall recovery #%d (oldest=%v); forcing TCP IDR keyframe", consecutiveUDPStalls, oldest.Round(time.Millisecond))
 					needRecoveryIDR.Store(true)
 					forceKeyPending.Store(true)
+					wakeForKeyframe()
 					gate.ResetForKeyframe()
 				}
 			}
@@ -1040,7 +1074,7 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 
 		if !lastFrameStart.IsZero() {
 			if rem := minInterval - time.Since(lastFrameStart); rem > 0 {
-				if !waitBriefly(rem) {
+				if !waitPacing(rem) {
 					return
 				}
 			}
@@ -1070,8 +1104,12 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 		var pkts []VideoPacket
 		var capNs, nv12Ns, encNs int64
 		forceFrame := !gotFirstPacket || forceKeyPending.Load() || needRecoveryIDR.Load()
+		capTimeoutMs := uint32(16)
+		if gotFirstPacket && (forceKeyPending.Load() || needRecoveryIDR.Load()) {
+			capTimeoutMs = 2
+		}
 		if useGPUZeroCopy && isDXGI && enc.IsZeroCopyGPU() {
-			sample, cns, cerr := dxgiCap.CaptureNextGPU(16, forceFrame, tsUs, durationUs)
+			sample, cns, cerr := dxgiCap.CaptureNextGPU(capTimeoutMs, forceFrame, tsUs, durationUs)
 			if cerr != nil {
 				if cerr == errNoNewFrame {
 					if time.Since(iterStart) < 2*time.Millisecond {
@@ -1153,7 +1191,7 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 			}
 		} else {
 			var nv12 []byte
-			nv12, capNs, nv12Ns, err = capturer.CaptureNext(16, forceFrame)
+			nv12, capNs, nv12Ns, err = capturer.CaptureNext(capTimeoutMs, forceFrame)
 			if err != nil {
 				if err == errNoNewFrame {
 					if time.Since(iterStart) < 2*time.Millisecond {

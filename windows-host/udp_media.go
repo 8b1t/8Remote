@@ -51,6 +51,21 @@ func xorInto(dst, src []byte) {
 	}
 }
 
+// udpParityCount selects interleaved XOR FEC depth so Wi-Fi A-MPDU burst drops
+// of 2-4 consecutive datagrams recover instantaneously without an IDR stall.
+func udpParityCount(dataShards int) int {
+	switch {
+	case dataShards < 2:
+		return 0
+	case dataShards <= 3:
+		return 1
+	case dataShards <= 7:
+		return 2
+	default:
+		return 4
+	}
+}
+
 type UDPMediaSealer struct {
 	mu        sync.Mutex
 	aead      *chacha20Poly1305
@@ -76,11 +91,11 @@ func (s *UDPMediaSealer) Seal(frameID uint64, payload []byte, addParity bool) ([
 		return nil, errors.New("invalid UDP media frame")
 	}
 	count := (len(payload) + UDPMediaPayloadBytes - 1) / UDPMediaPayloadBytes
-	includeParity := addParity && count >= 2
-	wireCount := count
-	if includeParity {
-		wireCount++
+	parityCount := 0
+	if addParity {
+		parityCount = udpParityCount(count)
 	}
+	wireCount := count + parityCount
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -89,15 +104,18 @@ func (s *UDPMediaSealer) Seal(frameID uint64, payload []byte, addParity bool) ([
 	}
 
 	out := make([][]byte, 0, wireCount)
-	var parity []byte
-	if includeParity {
-		parity = make([]byte, UDPMediaPayloadBytes)
+	var parities [][]byte
+	if parityCount > 0 {
+		parities = make([][]byte, parityCount)
+		for g := 0; g < parityCount; g++ {
+			parities[g] = make([]byte, UDPMediaPayloadBytes)
+		}
 	}
 	var nonce [12]byte
 	for idx := 0; idx < wireCount; idx++ {
 		var part []byte
-		if idx == count {
-			part = parity
+		if idx >= count {
+			part = parities[idx-count]
 		} else {
 			start := idx * UDPMediaPayloadBytes
 			end := start + UDPMediaPayloadBytes
@@ -105,8 +123,8 @@ func (s *UDPMediaSealer) Seal(frameID uint64, payload []byte, addParity bool) ([
 				end = len(payload)
 			}
 			part = payload[start:end]
-			if includeParity {
-				xorInto(parity, part)
+			if parityCount > 0 {
+				xorInto(parities[idx%parityCount], part)
 			}
 		}
 		header := make([]byte, UDPMediaHeaderBytes)
@@ -178,6 +196,10 @@ func (o *UDPMediaOpener) Open(wire []byte) (UDPMediaFragment, error) {
 	size := int(binary.BigEndian.Uint16(wire[30:32]))
 
 	expectedCount := (total + UDPMediaPayloadBytes - 1) / UDPMediaPayloadBytes
+	maxParity := 0
+	if o.permitsParity {
+		maxParity = udpParityCount(count)
+	}
 	expectedSize := UDPMediaPayloadBytes
 	if index < count {
 		rem := total - index*UDPMediaPayloadBytes
@@ -186,7 +208,7 @@ func (o *UDPMediaOpener) Open(wire []byte) (UDPMediaFragment, error) {
 		}
 	}
 	if frameID == 0 || total <= 0 || total > UDPMediaMaxFrameBytes || count != expectedCount ||
-		!(index < count || (o.permitsParity && count >= 2 && index == count)) ||
+		!(index < count || (maxParity > 0 && index >= count && index < count+maxParity)) ||
 		size != expectedSize || len(wire) != UDPMediaHeaderBytes+size+aeadTagSize {
 		return UDPMediaFragment{}, errors.New("invalid UDP media fragment header")
 	}

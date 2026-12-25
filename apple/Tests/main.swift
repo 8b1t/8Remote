@@ -1172,6 +1172,45 @@ func testV18ProtocolsAndUDPMediaCodec() throws {
     }
     try expect(!reassembler.hasPartial(frameID: frameID), "completed frame should clear partial state")
     try expect(rebuilt == payload && reassembler.parityRecoveredCount == 1, "XOR parity recovery failed")
+
+    // Stride-2 interleaved FEC: 6 data + 2 parity = 8 datagrams, recover 2 consecutive drops (#2, #3).
+    let p6Count = 6 * UDPMediaCodec.payloadBytes - 111
+    let p6 = Data((0..<p6Count).map { UInt8(($0 * 37 + 13) & 0xff) })
+    let f6ID = UDPMediaCodec.makeFrameID(gopID: 4, pIndex: 1)
+    let w6 = try sealer.seal(frameID: f6ID, payload: p6, addParity: true)
+    try expect(w6.count == 8, "expected 6 data + 2 stride-2 parity shards")
+    var rebuilt6: Data?
+    for index in 0..<w6.count where index != 2 && index != 3 {
+        let frag = try opener.open(w6[index])
+        rebuilt6 = try reassembler.assemble(frag, at: 2_000_000)
+    }
+    try expect(rebuilt6 == p6 && reassembler.parityRecoveredCount == 2 && reassembler.lastParityRecoveryFrameID == f6ID,
+               "stride-2 interleaved FEC failed on 2 consecutive drops")
+
+    // Stride-4 interleaved FEC: 16 data + 4 parity = 20 datagrams, recover 4 consecutive drops (#8..#11).
+    let p16Count = 16 * UDPMediaCodec.payloadBytes - 333
+    let p16 = Data((0..<p16Count).map { UInt8(($0 * 53 + 7) & 0xff) })
+    let f16ID = UDPMediaCodec.makeFrameID(gopID: 4, pIndex: 2)
+    let w16 = try sealer.seal(frameID: f16ID, payload: p16, addParity: true)
+    try expect(w16.count == 20, "expected 16 data + 4 stride-4 parity shards")
+    var rebuilt16: Data?
+    for index in 0..<w16.count where !(8...11).contains(index) {
+        let frag = try opener.open(w16[index])
+        rebuilt16 = try reassembler.assemble(frag, at: 3_000_000)
+    }
+    try expect(rebuilt16 == p16 && reassembler.parityRecoveredCount == 3 && reassembler.lastParityRecoveryFrameID == f16ID,
+               "stride-4 interleaved FEC failed on 4 consecutive drops")
+
+    // Unrecoverable check: drop #0 and #4 (same stride-4 group 0) and deliver parity shard 16.
+    let fUnrecID = UDPMediaCodec.makeFrameID(gopID: 4, pIndex: 3)
+    let wUnrec = try sealer.seal(frameID: fUnrecID, payload: p16, addParity: true)
+    for index in 0..<wUnrec.count where index != 0 && index != 4 {
+        let frag = try opener.open(wUnrec[index])
+        _ = try reassembler.assemble(frag, at: 4_000_000)
+    }
+    try expect(reassembler.isParityUnrecoverable(frameID: fUnrecID),
+               "expected isParityUnrecoverable to flag 2 drops in same stride-4 group")
+
     try rejects("accepts replayed UDP fragment") { _ = try opener.open(wires[0]) }
     let wrongDir = try? UDPMediaCodec.Opener(secret: secret, sessionID: sessionID, direction: .viewerToHost, permitsParity: true)
     var openerWrong = wrongDir!

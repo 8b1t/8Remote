@@ -143,11 +143,11 @@ func TestUDPMediaSenderProbeAndSend(t *testing.T) {
 		t.Fatalf("expected 3 verified datagrams, got %d", got)
 	}
 
-	// Verify paced multi-datagram (>6 shards) P-frame transmission and verification.
-	largeRaw := bytes.Repeat([]byte{0x42}, 16*UDPMediaPayloadBytes-200) // 16 data + 1 parity = 17 datagrams
+	// Verify paced multi-datagram (>6 shards) P-frame transmission and stride-4 interleaved FEC.
+	largeRaw := bytes.Repeat([]byte{0x42}, 16*UDPMediaPayloadBytes-200) // 16 data + 4 parity = 20 datagrams
 	largeN, err := sender.SendPFrame(1, 2, largeRaw)
-	if err != nil || largeN != 17 {
-		t.Fatalf("expected 17 datagrams (16 data + 1 parity), got n=%d err=%v", largeN, err)
+	if err != nil || largeN != 20 {
+		t.Fatalf("expected 20 datagrams (16 data + 4 parity), got n=%d err=%v", largeN, err)
 	}
 	_ = client.SetReadDeadline(time.Now().Add(2 * time.Second))
 	for i := 0; i < largeN; i++ {
@@ -658,5 +658,104 @@ func TestUDPPaceBatch(t *testing.T) {
 			t.Fatalf("udpPaceBatch(%d) = (batch=%d, sleeps=%d) left unbalanced tail=%d (actualSleeps=%d)",
 				n, batch, sleeps, tail, actualSleeps)
 		}
+	}
+}
+
+func TestUDPMediaInterleavedFECBurstRecovery(t *testing.T) {
+	secret := bytes.Repeat([]byte{0x24}, 32)
+	sessionID := bytes.Repeat([]byte{0x68}, 16)
+	sealer, err := NewUDPMediaSealer(secret, sessionID, UDPMediaDirHostToView)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opener, err := NewUDPMediaOpener(secret, sessionID, UDPMediaDirHostToView, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reconstruct := func(payload []byte, dropped map[int]bool, wantParity int) {
+		t.Helper()
+		count := (len(payload) + UDPMediaPayloadBytes - 1) / UDPMediaPayloadBytes
+		wires, err := sealer.Seal(MakeUDPMediaFrameID(4, 9), payload, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(wires) != count+wantParity {
+			t.Fatalf("expected %d datagrams (%d data + %d parity), got %d", count+wantParity, count, wantParity, len(wires))
+		}
+		shards := make(map[int][]byte)
+		parities := make(map[int][]byte)
+		for i, w := range wires {
+			if dropped[i] {
+				continue
+			}
+			frag, err := opener.Open(w)
+			if err != nil {
+				t.Fatalf("open shard %d failed: %v", i, err)
+			}
+			if frag.Index >= frag.Count {
+				parities[frag.Index-frag.Count] = frag.Payload
+			} else {
+				shards[frag.Index] = frag.Payload
+			}
+		}
+		for g := 0; g < wantParity; g++ {
+			var missing []int
+			for idx := g; idx < count; idx += wantParity {
+				if _, ok := shards[idx]; !ok {
+					missing = append(missing, idx)
+				}
+			}
+			if len(missing) == 1 {
+				rec := append([]byte(nil), parities[g]...)
+				for idx := g; idx < count; idx += wantParity {
+					if idx != missing[0] {
+						xorInto(rec, shards[idx])
+					}
+				}
+				size := UDPMediaPayloadBytes
+				if rem := len(payload) - missing[0]*UDPMediaPayloadBytes; rem < size {
+					size = rem
+				}
+				shards[missing[0]] = rec[:size]
+			}
+		}
+		var rebuilt []byte
+		for i := 0; i < count; i++ {
+			s, ok := shards[i]
+			if !ok {
+				t.Fatalf("shard %d was not recovered", i)
+			}
+			rebuilt = append(rebuilt, s...)
+		}
+		if !bytes.Equal(rebuilt, payload) {
+			t.Fatalf("reconstructed payload mismatch for count=%d parity=%d", count, wantParity)
+		}
+	}
+
+	// 6-shard stride-2: drop 2 consecutive shards (#2, #3).
+	p6 := make([]byte, 6*UDPMediaPayloadBytes-111)
+	for i := range p6 {
+		p6[i] = byte((i*37 + 13) & 0xff)
+	}
+	reconstruct(p6, map[int]bool{2: true, 3: true}, 2)
+
+	// 16-shard stride-4: drop 4 consecutive shards (#8, #9, #10, #11).
+	p16 := make([]byte, 16*UDPMediaPayloadBytes-333)
+	for i := range p16 {
+		p16[i] = byte((i*53 + 7) & 0xff)
+	}
+	reconstruct(p16, map[int]bool{8: true, 9: true, 10: true, 11: true}, 4)
+
+	// Out-of-range parity index (index == count + parityCount) must be rejected by Opener.
+	badWire, err := sealer.Seal(MakeUDPMediaFrameID(5, 1), p6, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Mutate index header to 8 (count=6, parity=2 -> valid 0..7) and test rejection.
+	fake := append([]byte(nil), badWire[6]...)
+	fake[23] = 8
+	if _, err := opener.Open(fake); err == nil {
+		t.Fatal("accepted out-of-range parity shard index")
 	}
 }

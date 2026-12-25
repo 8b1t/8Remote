@@ -335,9 +335,19 @@ enum UDPMediaCodec {
     static let maximumWireBytes = 1200
     static let maximumFrameBytes = 2 * 1024 * 1024
     static let maximumPartialFrames = 8
-    static let expiryNanoseconds: UInt64 = 45_000_000
+    static let expiryNanoseconds: UInt64 = 28_000_000
     static let replayWindow = 4096
     static let payloadBytes = 1140
+
+    /// Interleaved XOR FEC parity shard count matching Go `udpParityCount`.
+    static func parityCount(for dataShardCount: Int) -> Int {
+        switch dataShardCount {
+        case ..<2: return 0
+        case 2...3: return 1
+        case 4...7: return 2
+        default: return 4
+        }
+    }
     static let probeFrameID: UInt64 = 1
     static let pingFrameID: UInt64 = 2
     static let audioFrameID: UInt64 = 3
@@ -391,20 +401,20 @@ enum UDPMediaCodec {
         mutating func seal(frameID: UInt64, payload: Data, addParity: Bool = false) throws -> [Data] {
             guard frameID > 0, !payload.isEmpty, payload.count <= maximumFrameBytes else { throw Failure.invalid }
             let count = (payload.count + payloadBytes - 1) / payloadBytes
-            let includesParity = addParity && count >= 2
-            let wireCount = count + (includesParity ? 1 : 0)
+            let parityCount = addParity ? UDPMediaCodec.parityCount(for: count) : 0
+            let wireCount = count + parityCount
             guard !exhausted, UInt64(wireCount - 1) <= UInt64.max - sequence else { throw Failure.exhausted }
             var result: [Data] = []
             result.reserveCapacity(wireCount)
-            var parity = Data(count: includesParity ? payloadBytes : 0)
+            var parities = (0..<parityCount).map { _ in Data(count: payloadBytes) }
             for index in 0..<wireCount {
                 let start = index * payloadBytes
                 let part: Data
-                if index == count {
-                    part = parity
+                if index >= count {
+                    part = parities[index - count]
                 } else {
                     part = payload.subdata(in: start..<min(start + payloadBytes, payload.count))
-                    if includesParity { UDPMediaCodec.xor(part, into: &parity) }
+                    if parityCount > 0 { UDPMediaCodec.xor(part, into: &parities[index % parityCount]) }
                 }
                 var header = magic
                 header.append(direction.rawValue)
@@ -449,10 +459,11 @@ enum UDPMediaCodec {
             let count = Int(read(normalized, at: 24) as UInt16)
             let total = Int(read(normalized, at: 26) as UInt32)
             let size = Int(read(normalized, at: 30) as UInt16)
+            let maxParity = permitsParity ? UDPMediaCodec.parityCount(for: count) : 0
             guard frame > 0, total > 0, total <= maximumFrameBytes,
                   count == (total + payloadBytes - 1) / payloadBytes,
-                  index < count || (permitsParity && count >= 2 && index == count),
-                  size == (index == count ? payloadBytes : min(payloadBytes, total - index * payloadBytes)),
+                  index < count || (maxParity > 0 && index >= count && index < count + maxParity),
+                  size == (index >= count ? payloadBytes : min(payloadBytes, total - index * payloadBytes)),
                   normalized.count == headerBytes + size + 16 else { throw Failure.invalid }
             if let highest, sequence <= highest && highest - sequence >= UInt64(replayWindow) { throw Failure.replay }
             let slot = Int(sequence % UInt64(replayWindow))
@@ -480,7 +491,8 @@ enum UDPMediaCodec {
             let count: Int
             let total: Int
             var fragments: [Int: Data] = [:]
-            var parity: Data?
+            var parities: [Int: Data] = [:]
+            var usedFEC = false
         }
         private var partials: [UInt64: Partial] = [:]
         private var highestFrame: UInt64?
@@ -494,7 +506,16 @@ enum UDPMediaCodec {
 
         func isParityUnrecoverable(frameID: UInt64) -> Bool {
             guard let p = partials[frameID] else { return false }
-            return p.parity != nil && p.fragments.count < p.count - 1
+            let strideCount = UDPMediaCodec.parityCount(for: p.count)
+            guard strideCount > 0 else { return false }
+            for (g, _) in p.parities {
+                var missing = 0
+                for idx in Swift.stride(from: g, to: p.count, by: strideCount) where p.fragments[idx] == nil {
+                    missing += 1
+                    if missing >= 2 { return true }
+                }
+            }
+            return false
         }
 
         mutating func expire(at now: UInt64) throws {
@@ -521,11 +542,11 @@ enum UDPMediaCodec {
             lastParityRecoveryFrameID = nil
             try expire(at: now)
             let id = fragment.frameID
+            let maxParity = UDPMediaCodec.parityCount(for: fragment.count)
             guard id > 0, fragment.totalBytes > 0, fragment.totalBytes <= maximumFrameBytes,
                   fragment.count == (fragment.totalBytes + payloadBytes - 1) / payloadBytes,
-                  fragment.index >= 0, fragment.index <= fragment.count,
-                  fragment.index != fragment.count || fragment.count >= 2,
-                  fragment.payload.count == (fragment.index == fragment.count ? payloadBytes : min(payloadBytes, fragment.totalBytes - fragment.index * payloadBytes))
+                  fragment.index >= 0, fragment.index < fragment.count + maxParity,
+                  fragment.payload.count == (fragment.index >= fragment.count ? payloadBytes : min(payloadBytes, fragment.totalBytes - fragment.index * payloadBytes))
             else { throw Failure.invalid }
             if let highestFrame, id <= highestFrame && highestFrame - id >= UInt64(replayWindow) { throw Failure.replay }
             let retiredSlot = Int(id % UInt64(replayWindow))
@@ -545,26 +566,49 @@ enum UDPMediaCodec {
                 }
                 partials[id] = Partial(started: now, count: fragment.count, total: fragment.totalBytes)
             }
-            guard partials[id]?.count == fragment.count, partials[id]?.total == fragment.totalBytes,
-                  partials[id]?.fragments[fragment.index] == nil,
-                  fragment.index != fragment.count || partials[id]?.parity == nil else { throw Failure.invalid }
+            guard let existing = partials[id],
+                  existing.count == fragment.count, existing.total == fragment.totalBytes,
+                  fragment.index >= fragment.count
+                      ? existing.parities[fragment.index - fragment.count] == nil
+                      : existing.fragments[fragment.index] == nil
+            else { throw Failure.invalid }
             var partial = partials.removeValue(forKey: id)!
-            if fragment.index == fragment.count { partial.parity = fragment.payload }
-            else { partial.fragments[fragment.index] = fragment.payload }
-            if partial.fragments.count == partial.count - 1, var recovered = partial.parity {
-                let missing = (0..<partial.count).first { partial.fragments[$0] == nil }!
-                for shard in partial.fragments.values {
-                    UDPMediaCodec.xor(shard, into: &recovered)
+            let groupIndex: Int?
+            if fragment.index >= fragment.count {
+                let g = fragment.index - fragment.count
+                partial.parities[g] = fragment.payload
+                groupIndex = g
+            } else {
+                partial.fragments[fragment.index] = fragment.payload
+                groupIndex = maxParity > 0 ? (fragment.index % maxParity) : nil
+            }
+            if maxParity > 0, let g = groupIndex, let parityData = partial.parities[g] {
+                var missing: [Int] = []
+                for idx in Swift.stride(from: g, to: partial.count, by: maxParity) where partial.fragments[idx] == nil {
+                    missing.append(idx)
+                    if missing.count > 1 { break }
                 }
-                let size = min(payloadBytes, partial.total - missing * payloadBytes)
-                partial.fragments[missing] = Data(recovered.prefix(size))
-                lastParityRecoveryFrameID = id
-                if parityRecoveredCount < Int.max { parityRecoveredCount += 1 }
+                if missing.count == 1 {
+                    let targetIdx = missing[0]
+                    var recovered = parityData
+                    for idx in Swift.stride(from: g, to: partial.count, by: maxParity) where idx != targetIdx {
+                        if let shard = partial.fragments[idx] {
+                            UDPMediaCodec.xor(shard, into: &recovered)
+                        }
+                    }
+                    let size = min(payloadBytes, partial.total - targetIdx * payloadBytes)
+                    partial.fragments[targetIdx] = Data(recovered.prefix(size))
+                    partial.usedFEC = true
+                }
             }
             if partial.fragments.count == partial.count {
                 var output = Data()
                 output.reserveCapacity(partial.total)
                 for index in 0..<partial.count { output.append(partial.fragments[index]!) }
+                if partial.usedFEC {
+                    lastParityRecoveryFrameID = id
+                    if parityRecoveredCount < Int.max { parityRecoveredCount += 1 }
+                }
                 partials.removeValue(forKey: id)
                 retired[retiredSlot] = id
                 return output

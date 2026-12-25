@@ -823,9 +823,9 @@ final class ViewerSession: ObservableObject {
             guard !hybridUDP.downgradedToTCP else { return }
             let nowNs = DispatchTime.now().uptimeNanoseconds
             if hybridUDP.lastKeyframeReqNs > 0 && nowNs >= hybridUDP.lastKeyframeReqNs
-                && nowNs - hybridUDP.lastKeyframeReqNs < 80_000_000 {
+                && nowNs - hybridUDP.lastKeyframeReqNs < 60_000_000 {
                 if hybridUDP.keyframeRetryWork == nil {
-                    let delayNs = (80_000_000 - (nowNs - hybridUDP.lastKeyframeReqNs)) + 2_000_000
+                    let delayNs = (60_000_000 - (nowNs - hybridUDP.lastKeyframeReqNs)) + 2_000_000
                     let work = DispatchWorkItem { [weak channel] in
                         hybridUDP.keyframeRetryWork = nil
                         guard channel != nil, !hybridUDP.downgradedToTCP, hybridUDP.awaitingKeyframe else { return }
@@ -857,7 +857,7 @@ final class ViewerSession: ObservableObject {
                 requestUDPKeyframe?()
             }
             hybridUDP.keyframeRetryWork = safety
-            decoderQueue.asyncAfter(deadline: .now() + .milliseconds(160), execute: safety)
+            decoderQueue.asyncAfter(deadline: .now() + .milliseconds(110), execute: safety)
         }
         let enterAwaitingKeyframe: (UInt32?, Bool) -> Void = { retiringGopID, resetDecoder in
             hybridUDP.reorderTimerWork?.cancel()
@@ -882,7 +882,7 @@ final class ViewerSession: ObservableObject {
             let missingFrameID = UDPMediaCodec.makeFrameID(gopID: gopID, pIndex: missingPIndex)
             let unrecoverable = hybridUDP.reassembler.isParityUnrecoverable(frameID: missingFrameID)
             let hasPartial = hybridUDP.reassembler.hasPartial(frameID: missingFrameID)
-            let delayMs = unrecoverable ? 8 : (hasPartial ? 35 : 18)
+            let delayMs = unrecoverable ? 6 : (hasPartial ? 20 : 12)
             let work = DispatchWorkItem { [weak self, weak channel] in
                 hybridUDP.reorderTimerWork = nil
                 guard channel != nil, !hybridUDP.downgradedToTCP, !hybridUDP.awaitingKeyframe,
@@ -920,7 +920,7 @@ final class ViewerSession: ObservableObject {
                 }
             }
             hybridUDP.partialExpiryWork = work
-            decoderQueue.asyncAfter(deadline: .now() + .milliseconds(50), execute: work)
+            decoderQueue.asyncAfter(deadline: .now() + .milliseconds(28), execute: work)
         }
         let decodeOrderedUDPChain: (VideoPacket, Int) -> Void = { [weak self, weak renderer] firstPacket, firstByteCount in
             guard let renderer else { return }
@@ -1016,7 +1016,7 @@ final class ViewerSession: ObservableObject {
                 schedulePartialExpiryTimer?()
             }
             guard let payload = assembled else {
-                if fragment.index == fragment.count,
+                if fragment.index >= fragment.count,
                    hybridUDP.reassembler.isParityUnrecoverable(frameID: fragment.frameID),
                    hybridUDP.activeGopID == fragGopID,
                    fragPIndex == hybridUDP.expectedPIndex,
@@ -1034,7 +1034,7 @@ final class ViewerSession: ObservableObject {
                         }
                     }
                     hybridUDP.reorderTimerWork = work
-                    decoderQueue.asyncAfter(deadline: .now() + .milliseconds(8), execute: work)
+                    decoderQueue.asyncAfter(deadline: .now() + .milliseconds(6), execute: work)
                 }
                 return
             }
@@ -4469,6 +4469,7 @@ private final class ViewerAudioPlayer {
 private final class UDPMediaReceiver {
     private let receiveQueue = DispatchQueue(label: "8Remote.viewer.udp.recv", qos: .userInteractive)
     private let sendQueue = DispatchQueue(label: "8Remote.viewer.udp.send", qos: .userInteractive)
+    private let audioQueue = DispatchQueue(label: "8Remote.viewer.audio", qos: .userInitiated)
     private let connection: NWConnection
     private let sessionID: Data
     private var sealer: UDPMediaCodec.Sealer
@@ -4559,6 +4560,9 @@ private final class UDPMediaReceiver {
         guard !stoppedBox.value else { return }
         connection.receiveMessage { [weak self] data, _, _, error in
             guard let self, !self.stoppedBox.value else { return }
+            if error == nil && !self.stoppedBox.value {
+                self.receiveLoop()
+            }
             if let data, !data.isEmpty, let fragment = try? self.opener.open(data) {
                 if fragment.frameID == UDPMediaCodec.pingFrameID {
                     if fragment.count == 1 && fragment.payload.count == 8 {
@@ -4576,14 +4580,14 @@ private final class UDPMediaReceiver {
                     }
                 } else if fragment.frameID == UDPMediaCodec.audioFrameID {
                     if fragment.count == 1 {
-                        self.onAudio?(fragment.payload)
+                        let payload = fragment.payload
+                        self.audioQueue.async { [weak self] in
+                            self?.onAudio?(payload)
+                        }
                     }
                 } else {
                     self.onFragment(fragment)
                 }
-            }
-            if error == nil && !self.stoppedBox.value {
-                self.receiveLoop()
             }
         }
     }
