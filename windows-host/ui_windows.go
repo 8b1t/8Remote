@@ -467,6 +467,8 @@ func (a *guiApp) handleClick(hwnd uintptr, ctl uiControlID) {
 		a.invalidate(hwnd)
 	case ctlTogglePublic:
 		a.ctrl.SetAllowPublic(!a.ctrl.Snapshot().AllowPublic)
+	case ctlToggleLowPing:
+		a.ctrl.SetLowPing(!a.ctrl.Snapshot().LowPing)
 	case ctlPastePublicIP:
 		raw := getTextFromClipboard(hwnd)
 		if a.ctrl.SetPublicHost(raw) {
@@ -487,6 +489,8 @@ func (a *guiApp) handleClick(hwnd uintptr, ctl uiControlID) {
 		}
 	case ctlQuality0, ctlQuality1, ctlQuality2, ctlQuality3, ctlQuality4:
 		a.ctrl.SetQuality(uiQualities[ctl-ctlQuality0])
+	case ctlBitrate0, ctlBitrate1, ctlBitrate2, ctlBitrate3, ctlBitrate4, ctlBitrate5:
+		a.ctrl.SetBitrateMbps(uiBitrateOptions[ctl-ctlBitrate0])
 	case ctlFPS0, ctlFPS1, ctlFPS2:
 		a.ctrl.SetFPS(uiFPSOptions[ctl-ctlFPS0])
 	case ctlCodec0, ctlCodec1, ctlCodec2:

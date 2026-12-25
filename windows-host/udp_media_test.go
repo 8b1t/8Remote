@@ -471,3 +471,160 @@ func TestHostChannelUDPMediaRequestCooldown(t *testing.T) {
 		t.Fatalf("expected OnUDPMediaReq to fire once within cooldown, got %d", got)
 	}
 }
+
+func TestUDPMediaAudioInputGamepadAndOptions(t *testing.T) {
+	secret := bytes.Repeat([]byte{0x42}, 32)
+	sessionID := bytes.Repeat([]byte{0x13}, 16)
+	confirmedCh := make(chan uint16, 1)
+
+	sender, port, err := NewUDPMediaSender(secret, sessionID, net.ParseIP("127.0.0.1"), func(peerPort uint16) {
+		select {
+		case confirmedCh <- peerPort:
+		default:
+		}
+	})
+	if err != nil {
+		t.Fatalf("NewUDPMediaSender: %v", err)
+	}
+	defer sender.Close()
+
+	var mu sync.Mutex
+	var gotInputs []InputMessage
+	var gotGamepads []GamepadState
+	sender.SetInputHandlers(
+		func(msg InputMessage) {
+			mu.Lock()
+			gotInputs = append(gotInputs, msg)
+			mu.Unlock()
+		},
+		func(st GamepadState) {
+			mu.Lock()
+			gotGamepads = append(gotGamepads, st)
+			mu.Unlock()
+		},
+	)
+
+	client, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	hostAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(port)}
+
+	sealer, err := NewUDPMediaSealer(secret, sessionID, UDPMediaDirViewToHost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opener, err := NewUDPMediaOpener(secret, sessionID, UDPMediaDirHostToView, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sendSealed := func(frameID uint64, payload []byte) {
+		t.Helper()
+		wires, err := sealer.Seal(frameID, payload, false)
+		if err != nil || len(wires) != 1 {
+			t.Fatalf("seal frame %d: %v (len=%d)", frameID, err, len(wires))
+		}
+		if _, err := client.WriteToUDP(wires[0], hostAddr); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	sendSealed(UDPMediaProbeFrameID, sessionID)
+	select {
+	case <-confirmedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("sender did not confirm probe")
+	}
+
+	// 1. SendAudio sends single-datagram ADPCM block decodable by opener + DecodeStereoIMAADPCM.
+	var enc StereoIMAADPCMEncoder
+	pcm := makeSinePCM(0, 960)
+	block, err := enc.Encode(7, pcm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sender.SendAudio(block); err != nil {
+		t.Fatalf("SendAudio failed: %v", err)
+	}
+	_ = client.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, UDPMediaMaxWireBytes+64)
+	n, _, err := client.ReadFromUDP(buf)
+	if err != nil {
+		t.Fatalf("read audio datagram: %v", err)
+	}
+	frag, err := opener.Open(buf[:n])
+	if err != nil {
+		t.Fatalf("open audio datagram: %v", err)
+	}
+	if frag.FrameID != UDPMediaAudioFrameID || frag.Count != 1 || !bytes.Equal(frag.Payload, block) {
+		t.Fatalf("unexpected audio fragment: frameID=%d count=%d len=%d", frag.FrameID, frag.Count, len(frag.Payload))
+	}
+	seq, decPCM, err := DecodeStereoIMAADPCM(frag.Payload)
+	if err != nil || seq != 7 || len(decPCM) != len(pcm) {
+		t.Fatalf("decode audio: seq=%d len=%d err=%v", seq, len(decPCM), err)
+	}
+
+	// 2. UDPMediaInputFrameID allows relativeMove, move (with stale drop), and scroll; rejects everything else.
+	dx, dy := 5.0, -3.0
+	x, y := 0.5, 0.5
+	key := uint16(0)
+	btn := 0
+	text := "hi"
+	mustJSON := func(m InputMessage) []byte {
+		b, err := json.Marshal(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	sendSealed(UDPMediaInputFrameID, mustJSON(InputMessage{V: 1, Kind: "relativeMove", Seq: 1, Dx: &dx, Dy: &dy}))
+	sendSealed(UDPMediaInputFrameID, mustJSON(InputMessage{V: 1, Kind: "move", Seq: 10, X: &x, Y: &y}))
+	sendSealed(UDPMediaInputFrameID, mustJSON(InputMessage{V: 1, Kind: "move", Seq: 9, X: &x, Y: &y})) // stale
+	sendSealed(UDPMediaInputFrameID, mustJSON(InputMessage{V: 1, Kind: "scroll", Seq: 11, Dx: &dx, Dy: &dy}))
+	// Forbidden on UDP:
+	sendSealed(UDPMediaInputFrameID, mustJSON(InputMessage{V: 1, Kind: "keyDown", Seq: 12, KeyCode: &key}))
+	sendSealed(UDPMediaInputFrameID, mustJSON(InputMessage{V: 1, Kind: "down", Seq: 13, Button: &btn}))
+	sendSealed(UDPMediaInputFrameID, mustJSON(InputMessage{V: 1, Kind: "up", Seq: 14, Button: &btn}))
+	sendSealed(UDPMediaInputFrameID, mustJSON(InputMessage{V: 1, Kind: "text", Seq: 15, Text: &text}))
+	sendSealed(UDPMediaInputFrameID, mustJSON(InputMessage{V: 1, Kind: "releaseAll", Seq: 16}))
+	sendSealed(UDPMediaInputFrameID, []byte("{bad json"))
+
+	// 3. UDPMediaGamepadFrameID delivers valid 8RGP state.
+	gp := []byte{'8', 'R', 'G', 'P', 1, 3, 0, 0x10, 0x00, 0x20, 0x40, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08}
+	sendSealed(UDPMediaGamepadFrameID, gp)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		nIn, nGP := len(gotInputs), len(gotGamepads)
+		mu.Unlock()
+		_, _, _, rej := sender.Stats()
+		if nIn == 3 && nGP == 1 && rej >= 6 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(gotInputs) != 3 {
+		t.Fatalf("expected 3 admitted UDP inputs, got %d: %+v", len(gotInputs), gotInputs)
+	}
+	if gotInputs[0].Kind != "relativeMove" || gotInputs[1].Kind != "move" || gotInputs[1].Seq != 10 || gotInputs[2].Kind != "scroll" {
+		t.Fatalf("unexpected admitted UDP inputs: %+v", gotInputs)
+	}
+	if len(gotGamepads) != 1 || gotGamepads[0].Slot != 0 || gotGamepads[0].Buttons != 0x1000 {
+		t.Fatalf("unexpected admitted UDP gamepad: %+v", gotGamepads)
+	}
+	if _, _, _, rej := sender.Stats(); rej != 6 {
+		t.Fatalf("expected 6 rejected UDP inputs, got %d", rej)
+	}
+
+	// 4. SetOptions(false, true) disables XOR parity datagrams (2500 B -> 3 shards, no parity 4th).
+	sender.SetOptions(false, true)
+	nSent, err := sender.SendPFrame(1, 1, bytes.Repeat([]byte{0xab}, 2500))
+	if err != nil || nSent != 3 {
+		t.Fatalf("expected 3 datagrams without parity, got n=%d err=%v", nSent, err)
+	}
+}

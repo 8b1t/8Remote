@@ -33,11 +33,15 @@ type HostConfig struct {
 	ForceSW            bool
 	ForceGDI           bool
 	ForceH264          bool
-	ForceCPUNV12       bool
-	AdaptiveBitrate    bool
-	DisableUDP         bool
-	DisableAudio       bool
-	IsRelay            bool
+	ForceCPUNV12        bool
+	AdaptiveBitrate     bool
+	DisableUDP          bool
+	DisableFEC          bool
+	DisableAudio        bool
+	LowPing             bool
+	CreditWindow        int
+	BitrateOverrideMbps int
+	IsRelay             bool
 	CLI                bool
 	RelayAddress       string
 	NoQR               bool
@@ -57,12 +61,15 @@ type HostConfig struct {
 	OnChannelReady     func(ch *HostChannel)
 	OnSessionReady     func()
 	OnSessionClosed    func(reason string)
+	OnUDPInput         func(InputMessage)
+	OnUDPGamepad       func(GamepadState)
 }
 
 type StreamV18Hooks struct {
 	OnHEVCReq        func()
 	OnLocalCursorReq func()
 	OnUDPMediaReq    func()
+	OnUDPInputReq    func()
 	OnUDPKeyframeReq func()
 	OnUDPDisable     func()
 	OnAudioReq       func()
@@ -93,6 +100,24 @@ func presetDimensionsAndBitrate(quality string, fps int) (int, int, int, error) 
 		return w, h, baseMbps * 3 / 2 * 1_000_000, nil
 	}
 	return w, h, baseMbps * 2 * 1_000_000, nil
+}
+
+func effectiveTargetBitrate(quality string, fps int, overrideMbps int, lowPing bool) (int, int, int, error) {
+	w, h, base, err := presetDimensionsAndBitrate(quality, fps)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	if overrideMbps >= 2 && overrideMbps <= 48 {
+		return w, h, overrideMbps * 1_000_000, nil
+	}
+	if lowPing {
+		br := base / 2
+		if br < 3_000_000 {
+			br = 3_000_000
+		}
+		return w, h, br, nil
+	}
+	return w, h, base, nil
 }
 
 func detectLocalIPv4Candidates() (lan []string, tailscale []string) {
@@ -147,6 +172,9 @@ func main() {
 	cpuNV12Flag := flag.Bool("cpu-nv12", false, "Disable D3D11 zero-copy GPU NV12 path and use CPU conversion")
 	adaptiveBitrateFlag := flag.Bool("adaptive-bitrate", false, "Enable experimental dynamic NVENC bitrate stepping on ACK RTT pressure (off by default)")
 	noUDPFlag := flag.Bool("no-udp", false, "Disable hybrid UDP + XOR FEC P-frames and keep all video on TCP")
+	noFECFlag := flag.Bool("no-fec", false, "Disable single-shard XOR FEC parity on UDP P-frames")
+	lowPingFlag := flag.Bool("low-ping", false, "Enable Lowest Ping mode (50% auto bitrate, 2-frame window, UDP micro-pacing, FEC off)")
+	creditWindowFlag := flag.Int("credit-window", 0, "Optional credit window override (1..4; 0 uses preset default)")
 	noAudioFlag := flag.Bool("no-audio", false, "Disable WASAPI loopback PCM audio forwarding")
 	cliFlag := flag.Bool("cli", false, "Run in console mode instead of the desktop window on Windows")
 	relayFlag := flag.String("relay", "", "Optional 8Remote relay host:port instead of direct TCP listener")
@@ -191,17 +219,18 @@ func main() {
 		fmt.Fprintln(os.Stderr, "Error: --fps must be 30, 60, or 120")
 		os.Exit(2)
 	}
-	maxW, maxH, bitrate, err := presetDimensionsAndBitrate(*qualityFlag, *fpsFlag)
+	if *creditWindowFlag < 0 || *creditWindowFlag > 4 {
+		fmt.Fprintln(os.Stderr, "Error: --credit-window must be 0..4")
+		os.Exit(2)
+	}
+	if *bitrateFlag != 0 && (*bitrateFlag < 2 || *bitrateFlag > 48) {
+		fmt.Fprintln(os.Stderr, "Error: --bitrate must be 2..48 Mbps")
+		os.Exit(2)
+	}
+	maxW, maxH, bitrate, err := effectiveTargetBitrate(*qualityFlag, *fpsFlag, *bitrateFlag, *lowPingFlag)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "Error:", err)
 		os.Exit(2)
-	}
-	if *bitrateFlag != 0 {
-		if *bitrateFlag < 2 || *bitrateFlag > 48 {
-			fmt.Fprintln(os.Stderr, "Error: --bitrate must be 2..48 Mbps")
-			os.Exit(2)
-		}
-		bitrate = *bitrateFlag * 1_000_000
 	}
 	prof := strings.ToLower(strings.TrimSpace(*profileFlag))
 	switch prof {
@@ -273,10 +302,14 @@ func main() {
 		ForceGDI:       *gdiFlag,
 		ForceH264:      codec == "h264",
 		ForceCPUNV12:    *cpuNV12Flag,
-		AdaptiveBitrate: *adaptiveBitrateFlag,
-		DisableUDP:      *noUDPFlag,
-		DisableAudio:   *noAudioFlag,
-		IsRelay:        strings.TrimSpace(*relayFlag) != "",
+		AdaptiveBitrate:     *adaptiveBitrateFlag,
+		DisableUDP:          *noUDPFlag,
+		DisableFEC:          *noFECFlag,
+		DisableAudio:        *noAudioFlag,
+		LowPing:             *lowPingFlag,
+		CreditWindow:        *creditWindowFlag,
+		BitrateOverrideMbps: *bitrateFlag,
+		IsRelay:             strings.TrimSpace(*relayFlag) != "",
 		CLI:            isCLI,
 		RelayAddress:   strings.TrimSpace(*relayFlag),
 		NoQR:           *noQRFlag,
@@ -303,21 +336,22 @@ func main() {
 		if !explicitFlags["keep-awake"] {
 			cfg.KeepAwake = prefs.KeepAwake
 		}
+		if !explicitFlags["low-ping"] {
+			cfg.LowPing = prefs.LowPing
+		}
+		if !explicitFlags["bitrate"] && prefs.BitrateMbps >= 2 && prefs.BitrateMbps <= 48 {
+			cfg.BitrateOverrideMbps = prefs.BitrateMbps
+		}
 		if !explicitFlags["quality"] && prefs.Quality != "" {
-			if qw, qh, qbr, qerr := presetDimensionsAndBitrate(prefs.Quality, cfg.FPS); qerr == nil {
+			if qw, qh, _, qerr := presetDimensionsAndBitrate(prefs.Quality, cfg.FPS); qerr == nil {
 				cfg.MaxWidth, cfg.MaxHeight = qw, qh
-				if !explicitFlags["bitrate"] {
-					cfg.Bitrate = qbr
-				}
 			}
 		}
 		if !explicitFlags["fps"] && (prefs.FPS == 30 || prefs.FPS == 60 || prefs.FPS == 120) {
 			cfg.FPS = prefs.FPS
-			if !explicitFlags["bitrate"] {
-				if _, _, qbr, qerr := presetDimensionsAndBitrate(inferQualityKey(cfg.MaxWidth, cfg.MaxHeight), cfg.FPS); qerr == nil {
-					cfg.Bitrate = qbr
-				}
-			}
+		}
+		if qw, qh, qbr, qerr := effectiveTargetBitrate(inferQualityKey(cfg.MaxWidth, cfg.MaxHeight), cfg.FPS, cfg.BitrateOverrideMbps, cfg.LowPing); qerr == nil {
+			cfg.MaxWidth, cfg.MaxHeight, cfg.Bitrate = qw, qh, qbr
 		}
 		if !explicitFlags["codec"] && !explicitFlags["h264"] && prefs.Codec != "" {
 			cfg.Codec = normalizeCodecKey(prefs.Codec)
@@ -631,7 +665,7 @@ func serveConnectionWithAuth(cfg HostConfig, conn net.Conn, secret []byte, relay
 	var onDecodedACK func(uint64)
 	var fbRequested bool
 	var v18 StreamV18Hooks
-	var hevcReq, cursorReq, udpReq, audioReq bool
+	var hevcReq, cursorReq, udpReq, udpInputReq, audioReq bool
 
 	cfgCopy := cfg
 	cfgCopy.IsRelay = relayPrelude != ""
@@ -649,7 +683,7 @@ func serveConnectionWithAuth(cfg HostConfig, conn net.Conn, secret []byte, relay
 	cfgCopy.HookV18Controls = func(h StreamV18Hooks) {
 		mu.Lock()
 		v18 = h
-		pHEVC, pCur, pUDP, pAud := hevcReq, cursorReq, udpReq, audioReq
+		pHEVC, pCur, pUDP, pUDPIn, pAud := hevcReq, cursorReq, udpReq, udpInputReq, audioReq
 		mu.Unlock()
 		if pHEVC && h.OnHEVCReq != nil {
 			h.OnHEVCReq()
@@ -659,6 +693,9 @@ func serveConnectionWithAuth(cfg HostConfig, conn net.Conn, secret []byte, relay
 		}
 		if pUDP && h.OnUDPMediaReq != nil {
 			h.OnUDPMediaReq()
+		}
+		if pUDPIn && h.OnUDPInputReq != nil {
+			h.OnUDPInputReq()
 		}
 		if pAud && h.OnAudioReq != nil {
 			h.OnAudioReq()
@@ -676,6 +713,19 @@ func serveConnectionWithAuth(cfg HostConfig, conn net.Conn, secret []byte, relay
 
 	gamepad := OpenViGEmGamepad()
 	defer gamepad.Close()
+
+	cfgCopy.OnUDPInput = func(msg InputMessage) {
+		if !allowCheck() {
+			return
+		}
+		_ = dispatcher.Enqueue(msg)
+	}
+	cfgCopy.OnUDPGamepad = func(st GamepadState) {
+		if !allowCheck() {
+			return
+		}
+		_ = gamepad.Apply(st)
+	}
 
 	var ch *HostChannel
 	ch = NewHostChannel(conn, secret, SessionCallbacks{
@@ -727,6 +777,15 @@ func serveConnectionWithAuth(cfg HostConfig, conn net.Conn, secret []byte, relay
 			mu.Lock()
 			udpReq = true
 			fn := v18.OnUDPMediaReq
+			mu.Unlock()
+			if fn != nil {
+				fn()
+			}
+		},
+		OnUDPInputReq: func() {
+			mu.Lock()
+			udpInputReq = true
+			fn := v18.OnUDPInputReq
 			mu.Unlock()
 			if fn != nil {
 				fn()

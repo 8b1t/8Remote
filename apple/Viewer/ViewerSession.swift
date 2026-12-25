@@ -43,6 +43,7 @@ final class ViewerSession: ObservableObject {
     @Published private(set) var activeCodec: VideoCodec?
     @Published private(set) var hostSupportsRelativeMouse = false
     @Published private(set) var hostSupportsUDP = false
+    @Published private(set) var hostSupportsUDPInput = false
     @Published private(set) var udpVideoActive = false
     @Published private(set) var udpVideoRequested = (UserDefaults.standard.object(forKey: "viewerUDPVideo") as? Bool) ?? true
     @Published private(set) var hostAudioActive = false
@@ -119,6 +120,7 @@ final class ViewerSession: ObservableObject {
     private var moveFlushWorkItem: DispatchWorkItem?
     private let minimumMoveInterval: TimeInterval = 0.008
     private var sequence: UInt64 = 1
+    private var udpInputSeq: UInt64 = 1
     private var generation = UUID()
     private var statisticsSample: (time: TimeInterval, counters: VideoRenderer.Statistics)?
 
@@ -558,6 +560,8 @@ final class ViewerSession: ObservableObject {
         #endif
         let generation = UUID()
         self.generation = generation
+        hostSupportsUDPInput = false
+        udpInputSeq = 1
         cancelUDPRecovery(resetAttempts: true)
         #if DEBUG && os(iOS)
         let backspaceProbe = BackspaceMeasurement.make(sessionID: generation)
@@ -699,6 +703,9 @@ final class ViewerSession: ObservableObject {
             if allowsV18 {
                 if !invite.relay, initialWantsUDP, let req = try? UDPMediaControl.request.encode() {
                     channel?.send(.ping(req))
+                }
+                if !invite.relay {
+                    channel?.send(.ping(UDPInputControl.request.encode()))
                 }
                 if let audReq = try? AudioControl.request.encode() {
                     channel?.send(.ping(audReq))
@@ -1001,6 +1008,21 @@ final class ViewerSession: ObservableObject {
                 channel?.close()
                 return
             }
+            if UDPInputControl.matches(data) {
+                if case .accepted? = try? UDPInputControl.decode(data) {
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.generation == generation, !self.terminating else { return }
+                        self.hostSupportsUDPInput = true
+                    }
+                    return
+                }
+                DispatchQueue.main.async {
+                    guard let self, self.generation == generation, !self.terminating else { return }
+                    self.failSession("The host sent an invalid UDP input message.")
+                }
+                channel?.close()
+                return
+            }
             if UDPMediaControl.matches(data) {
                 guard let ctrl = try? UDPMediaControl.decode(data) else {
                     DispatchQueue.main.async {
@@ -1037,6 +1059,11 @@ final class ViewerSession: ObservableObject {
                                     guard let self, self.generation == generation, self.connected, !self.terminating else { return }
                                     self.lastUDPRTTAt = ProcessInfo.processInfo.systemUptime
                                     self.pingMs = rtt
+                                }
+                            },
+                            onAudio: { [weak self] block in
+                                if let (_, pcm) = try? StereoIMAADPCM.decode(block) {
+                                    self?.audioBox.enqueue(pcm)
                                 }
                             }
                         ) else { return }
@@ -1096,6 +1123,10 @@ final class ViewerSession: ObservableObject {
                     }
                 case .pcm(_, let pcm):
                     self?.audioBox.enqueue(pcm)
+                case .adpcm(let block):
+                    if let (_, pcm) = try? StereoIMAADPCM.decode(block) {
+                        self?.audioBox.enqueue(pcm)
+                    }
                 case .request, .mute:
                     break
                 }
@@ -1112,10 +1143,15 @@ final class ViewerSession: ObservableObject {
                         self.connectedGamepadCount = 0
                         guard ready, let channel else { return }
                         let bridge = ViewerGamepadBridge(
-                            send: { [weak channel] message in
-                                if let encoded = try? message.encode() {
-                                    channel?.send(.status(encoded))
+                            send: { [weak self, weak channel] message in
+                                guard let encoded = try? message.encode() else { return }
+                                if case .state = message,
+                                   let self, self.hostSupportsUDPInput, self.udpVideoActive,
+                                   let receiver = self.udpReceiver {
+                                    receiver.sendGamepad(encoded)
+                                    return
                                 }
+                                channel?.send(.status(encoded))
                             },
                             onCountChanged: { [weak self] count in
                                 DispatchQueue.main.async {
@@ -1667,6 +1703,8 @@ final class ViewerSession: ObservableObject {
         activeCodec = nil
         hostSupportsRelativeMouse = false
         hostSupportsUDP = false
+        hostSupportsUDPInput = false
+        udpInputSeq = 1
         udpVideoActive = false
         hostAudioActive = false
         gamepadBackendReady = false
@@ -2189,6 +2227,21 @@ final class ViewerSession: ObservableObject {
         }
         #endif
         guard connected, !terminating else { return false }
+        if hostSupportsUDPInput, udpVideoActive, let udpReceiver,
+           input.kind == "relativeMove" || input.kind == "move" || input.kind == "scroll" {
+            guard flushDeferredMove() else { return false }
+            guard udpInputSeq < UInt64.max else {
+                failSession("The UDP input sequence reached its limit.")
+                return false
+            }
+            var udpInput = input
+            udpInput.seq = udpInputSeq
+            udpInputSeq += 1
+            if let data = try? JSONEncoder().encode(udpInput), data.count <= UDPMediaCodec.payloadBytes {
+                udpReceiver.sendInput(data)
+                return true
+            }
+        }
         if input.kind == "releaseAll" {
             cancelDeferredMove()
             pendingInput.removeAll()
@@ -2298,6 +2351,8 @@ final class ViewerSession: ObservableObject {
         activeCodec = nil
         hostSupportsRelativeMouse = false
         hostSupportsUDP = false
+        hostSupportsUDPInput = false
+        udpInputSeq = 1
         udpVideoActive = false
         hostAudioActive = false
         gamepadBackendReady = false
@@ -2332,6 +2387,8 @@ final class ViewerSession: ObservableObject {
         channel = nil
         onUDPToggle = nil
         udpReceiver?.stop(); udpReceiver = nil
+        hostSupportsUDPInput = false
+        udpInputSeq = 1
         audioBox.setPlayer(nil)
         audioPlayer?.stop(); audioPlayer = nil
         gamepadBridge?.stop(); gamepadBridge = nil
@@ -4056,18 +4113,21 @@ private final class UDPMediaReceiver {
     private var opener: UDPMediaCodec.Opener
     private let onFragment: (UDPMediaCodec.Fragment) -> Void
     private let onRTT: ((Double) -> Void)?
+    private let onAudio: ((Data) -> Void)?
     private var pingTimer: DispatchSourceTimer?
     private var stopped = false
 
     init(host: String, port: UInt16, secret: Data, sessionID: Data,
          onFragment: @escaping (UDPMediaCodec.Fragment) -> Void,
-         onRTT: ((Double) -> Void)? = nil) throws {
+         onRTT: ((Double) -> Void)? = nil,
+         onAudio: ((Data) -> Void)? = nil) throws {
         guard let nwPort = NWEndpoint.Port(rawValue: port) else {
             throw RemoteError.invalid("Invalid UDP port.")
         }
         self.sessionID = sessionID
         self.onFragment = onFragment
         self.onRTT = onRTT
+        self.onAudio = onAudio
         sealer = try UDPMediaCodec.Sealer(secret: secret, sessionID: sessionID, direction: .viewerToHost)
         opener = try UDPMediaCodec.Opener(secret: secret, sessionID: sessionID, direction: .hostToViewer, permitsParity: true)
         let params = NWParameters.udp
@@ -4146,12 +4206,38 @@ private final class UDPMediaReceiver {
                             }
                         }
                     }
+                } else if fragment.frameID == UDPMediaCodec.audioFrameID {
+                    if fragment.count == 1 {
+                        self.onAudio?(fragment.payload)
+                    }
                 } else {
                     self.onFragment(fragment)
                 }
             }
             if error == nil && !self.stopped {
                 self.receiveLoop()
+            }
+        }
+    }
+
+    func sendInput(_ payload: Data) {
+        guard !payload.isEmpty, payload.count <= UDPMediaCodec.payloadBytes else { return }
+        queue.async { [weak self] in
+            guard let self, !self.stopped else { return }
+            if let datagrams = try? self.sealer.seal(frameID: UDPMediaCodec.inputFrameID, payload: payload, addParity: false),
+               let wire = datagrams.first {
+                self.connection.send(content: wire, completion: .contentProcessed { _ in })
+            }
+        }
+    }
+
+    func sendGamepad(_ payload: Data) {
+        guard !payload.isEmpty, payload.count <= UDPMediaCodec.payloadBytes else { return }
+        queue.async { [weak self] in
+            guard let self, !self.stopped else { return }
+            if let datagrams = try? self.sealer.seal(frameID: UDPMediaCodec.gamepadFrameID, payload: payload, addParity: false),
+               let wire = datagrams.first {
+                self.connection.send(content: wire, completion: .contentProcessed { _ in })
             }
         }
     }

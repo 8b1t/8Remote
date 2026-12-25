@@ -21,6 +21,7 @@ type SessionCallbacks struct {
 	OnVideoCodecHEVCReq func()
 	OnLocalCursorReq    func()
 	OnUDPMediaReq       func()
+	OnUDPInputReq       func()
 	OnUDPKeyframeReq    func()
 	OnUDPDisable        func()
 	OnAudioReq          func()
@@ -246,6 +247,7 @@ func (c *HostChannel) Run(relayPrelude string) {
 	admittedHEVCReq := false
 	admittedLocalCursorReq := false
 	var lastUDPMediaReq time.Time
+	admittedUDPInputReq := false
 	admittedAudioReq := false
 	admittedGamepadReq := false
 	for {
@@ -304,6 +306,9 @@ func (c *HostChannel) Run(relayPrelude string) {
 				if allowUDPMediaRequest(&lastUDPMediaReq, time.Now()) {
 					c.cb.OnUDPMediaReq()
 				}
+			} else if !admittedUDPInputReq && IsUDPInputRequest(body) && c.cb.OnUDPInputReq != nil {
+				admittedUDPInputReq = true
+				c.cb.OnUDPInputReq()
 			} else if !admittedAudioReq && IsAudioRequest(body) && c.cb.OnAudioReq != nil {
 				admittedAudioReq = true
 				c.cb.OnAudioReq()

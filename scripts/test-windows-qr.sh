@@ -24,6 +24,7 @@ func consoleSupportsANSI() bool             { return true }
 func hostLogPath() string                   { return "8RemoteHost.log" }
 func hostLogf(string, ...any)               {}
 func presetDimensionsAndBitrate(string, int) (int, int, int, error) { return 1920, 1080, 12_000_000, nil }
+func effectiveTargetBitrate(string, int, int, bool) (int, int, int, error) { return 1920, 1080, 12_000_000, nil }
 func detectLocalIPv4Candidates() ([]string, []string) { return nil, nil }
 func randomBytes(int) ([]byte, error)       { return nil, nil }
 func acceptPrivateViewer(net.Listener) (net.Conn, error) { return nil, nil }
@@ -33,8 +34,8 @@ func serveConnectionWithAuth(HostConfig, net.Conn, []byte, string, *WindowsInput
 func newPlatformKeepAwake(bool) (*KeepAwake, error) { return &KeepAwake{}, nil }
 type HostConfig struct {
 	HostAddress, RelayAddress, Codec, PublicHost string
-	Port, UDPPort, MaxWidth, MaxHeight, FPS, Bitrate int
-	AllowInput, AllowPublic, KeepAwake, Reusable, CLI, ForceH264 bool
+	Port, UDPPort, MaxWidth, MaxHeight, FPS, Bitrate, CreditWindow, BitrateOverrideMbps int
+	AllowInput, AllowPublic, KeepAwake, Reusable, CLI, ForceH264, LowPing, DisableFEC bool
 	AuthGuard *AuthRateLimiter
 	AllowInputCheck func() bool
 	OnStreamInfo func(int, int, string)
@@ -60,6 +61,8 @@ type HostPreferences struct {
 	Quality     string
 	FPS         int
 	Codec       string
+	LowPing     bool
+	BitrateMbps int
 }
 func SaveHostPreferences(HostPreferences) {}
 type HostChannel struct{}

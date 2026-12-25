@@ -309,6 +309,7 @@ const (
 	videoCodecHeader = "8RVC\x01"
 	localCursorHeader = "8RCU\x01"
 	udpMediaHeader    = "8RUD\x01"
+	udpInputHeader    = "8RUI\x01"
 	audioControlHeader   = "8RAU\x01"
 	gamepadControlHeader = "8RGP\x01"
 	MaxAudioPCMBytes     = 8192
@@ -400,6 +401,25 @@ func IsUDPMediaDisable(data []byte) bool {
 
 func EncodeUDPMediaDisable() []byte {
 	return []byte{'8', 'R', 'U', 'D', 1, 5}
+}
+
+func IsUDPInputRequest(data []byte) bool {
+	return len(data) == 6 && string(data[:5]) == udpInputHeader && data[5] == 1
+}
+
+func EncodeUDPInputAccepted() []byte {
+	return []byte{'8', 'R', 'U', 'I', 1, 2}
+}
+
+func EncodeAudioADPCM(adpcmBlock []byte) ([]byte, error) {
+	if len(adpcmBlock) < imaADPCMHeaderBytes || len(adpcmBlock) > imaADPCMMaxBlock {
+		return nil, errors.New("invalid ADPCM audio payload")
+	}
+	out := make([]byte, 6+len(adpcmBlock))
+	copy(out[:5], audioControlHeader)
+	out[5] = 5
+	copy(out[6:], adpcmBlock)
+	return out, nil
 }
 
 func IsAudioRequest(data []byte) bool {

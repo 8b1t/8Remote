@@ -5,6 +5,7 @@ import (
 	"crypto/hkdf"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -22,6 +23,9 @@ const (
 	UDPMediaReplayWindow   = 4096
 	UDPMediaProbeFrameID   = uint64(1)
 	UDPMediaPingFrameID    = uint64(2)
+	UDPMediaAudioFrameID   = uint64(3)
+	UDPMediaInputFrameID   = uint64(4)
+	UDPMediaGamepadFrameID = uint64(5)
 	UDPMediaDirHostToView  = uint8(1)
 	UDPMediaDirViewToHost  = uint8(2)
 )
@@ -129,6 +133,7 @@ func (s *UDPMediaSealer) Seal(frameID uint64, payload []byte, addParity bool) ([
 }
 
 type UDPMediaFragment struct {
+	Seq        uint64
 	FrameID    uint64
 	Index      int
 	Count      int
@@ -208,6 +213,7 @@ func (o *UDPMediaOpener) Open(wire []byte) (UDPMediaFragment, error) {
 	o.seen[slot] = seq
 	o.seenValid[slot] = true
 	return UDPMediaFragment{
+		Seq:        seq,
 		FrameID:    frameID,
 		Index:      index,
 		Count:      count,
@@ -227,10 +233,18 @@ type UDPMediaSender struct {
 	opener         *UDPMediaOpener
 	onConfirmed    func(peerPort uint16)
 
-	mu        sync.Mutex
-	peerAddr  *net.UDPAddr
-	confirmed bool
-	closed    bool
+	mu          sync.Mutex
+	peerAddr    *net.UDPAddr
+	confirmed   bool
+	closed      bool
+	addParity   bool
+	paceBatches bool
+	onInput     func(InputMessage)
+	onGamepad   func(GamepadState)
+
+	// Confined to readLoop goroutine.
+	lastMoveSeq    uint64
+	lastGamepadSeq [4]uint64
 
 	framesSent     atomic.Uint64
 	datagramsSent  atomic.Uint64
@@ -279,9 +293,52 @@ func NewUDPMediaSenderOnPort(secret, sessionID []byte, expectedPeerIP net.IP, bi
 		sealer:         sealer,
 		opener:         opener,
 		onConfirmed:    onConfirmed,
+		addParity:      true,
 	}
 	go s.readLoop()
 	return s, port, nil
+}
+
+func (s *UDPMediaSender) SetOptions(addParity, paceBatches bool) {
+	s.mu.Lock()
+	s.addParity = addParity
+	s.paceBatches = paceBatches
+	s.mu.Unlock()
+}
+
+func (s *UDPMediaSender) SetInputHandlers(onInput func(InputMessage), onGamepad func(GamepadState)) {
+	s.mu.Lock()
+	s.onInput = onInput
+	s.onGamepad = onGamepad
+	s.mu.Unlock()
+}
+
+func (s *UDPMediaSender) SendAudio(adpcmBlock []byte) error {
+	if len(adpcmBlock) < imaADPCMHeaderBytes || len(adpcmBlock) > UDPMediaPayloadBytes {
+		return errors.New("invalid UDP audio block size")
+	}
+	s.mu.Lock()
+	if s.closed || !s.confirmed || s.peerAddr == nil {
+		s.mu.Unlock()
+		return errors.New("UDP media path not confirmed")
+	}
+	target := s.peerAddr
+	s.mu.Unlock()
+
+	wires, err := s.sealer.Seal(UDPMediaAudioFrameID, adpcmBlock, false)
+	if err != nil || len(wires) != 1 {
+		if err == nil {
+			err = errors.New("unexpected multi-datagram audio frame")
+		}
+		return err
+	}
+	n, err := s.conn.WriteToUDP(wires[0], target)
+	if err != nil {
+		return err
+	}
+	s.datagramsSent.Add(1)
+	s.bytesSent.Add(uint64(n))
+	return nil
 }
 
 func (s *UDPMediaSender) readLoop() {
@@ -341,6 +398,60 @@ func (s *UDPMediaSender) readLoop() {
 			}
 			continue
 		}
+		if frag.FrameID == UDPMediaInputFrameID && frag.Count == 1 && len(frag.Payload) <= MaxInputPayloadBytes {
+			s.mu.Lock()
+			ok := s.confirmed && !s.closed
+			cb := s.onInput
+			s.mu.Unlock()
+			if !ok {
+				s.rejectedProbes.Add(1)
+				continue
+			}
+			var msg InputMessage
+			if err := json.Unmarshal(frag.Payload, &msg); err != nil || msg.Validate() != nil {
+				s.rejectedProbes.Add(1)
+				continue
+			}
+			// Fail-closed whitelist: only high-frequency, loss-tolerant motion/scroll may use UDP.
+			switch msg.Kind {
+			case "relativeMove", "scroll":
+			case "move":
+				if msg.Seq <= s.lastMoveSeq {
+					continue
+				}
+				s.lastMoveSeq = msg.Seq
+			default:
+				s.rejectedProbes.Add(1)
+				continue
+			}
+			if cb != nil {
+				cb(msg)
+			}
+			continue
+		}
+		if frag.FrameID == UDPMediaGamepadFrameID && frag.Count == 1 {
+			s.mu.Lock()
+			ok := s.confirmed && !s.closed
+			cb := s.onGamepad
+			s.mu.Unlock()
+			if !ok {
+				s.rejectedProbes.Add(1)
+				continue
+			}
+			st, valid := DecodeGamepadState(frag.Payload)
+			if !valid || st.Slot >= 4 {
+				s.rejectedProbes.Add(1)
+				continue
+			}
+			if frag.Seq <= s.lastGamepadSeq[st.Slot] {
+				continue
+			}
+			s.lastGamepadSeq[st.Slot] = frag.Seq
+			if cb != nil {
+				cb(st)
+			}
+			continue
+		}
 		s.rejectedProbes.Add(1)
 	}
 }
@@ -358,17 +469,31 @@ func (s *UDPMediaSender) SendPFrame(gopID, pIndex uint32, rawPacket []byte) (int
 		return 0, errors.New("UDP media path not confirmed")
 	}
 	target := s.peerAddr
+	addParity := s.addParity
+	paceBatches := s.paceBatches
 	s.mu.Unlock()
 
 	if gopID == 0 || pIndex == 0 {
 		return 0, errors.New("invalid UDP P-frame coordinates")
 	}
-	wires, err := s.sealer.Seal(MakeUDPMediaFrameID(gopID, pIndex), rawPacket, true)
+	wires, err := s.sealer.Seal(MakeUDPMediaFrameID(gopID, pIndex), rawPacket, addParity)
 	if err != nil {
 		return 0, err
 	}
+	split1, split2 := -1, -1
+	if paceBatches && len(wires) >= 8 {
+		if len(wires) < 20 {
+			split1 = len(wires) / 2
+		} else {
+			split1 = len(wires) / 3
+			split2 = (2 * len(wires)) / 3
+		}
+	}
 	sentBytes := uint64(0)
-	for _, w := range wires {
+	for i, w := range wires {
+		if i > 0 && (i == split1 || i == split2) {
+			time.Sleep(time.Millisecond)
+		}
 		n, err := s.conn.WriteToUDP(w, target)
 		if err != nil {
 			return 0, err

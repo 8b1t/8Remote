@@ -9,15 +9,17 @@ import (
 
 const (
 	uiLogicalW = 740
-	uiLogicalH = 648
+	uiLogicalH = 760
 )
 
 var (
-	uiQualities     = []string{"720p", "1080p", "1440p", "ipad", "native"}
-	uiQualityLabels = []string{"720p", "1080p", "1440p", "iPad", "Native"}
-	uiFPSOptions    = []int{30, 60, 120}
-	uiCodecKeys     = []string{"auto", "hevc", "h264"}
-	uiCodecLabels   = []string{"Auto", "HEVC (H.265)", "H.264"}
+	uiQualities      = []string{"720p", "1080p", "1440p", "ipad", "native"}
+	uiQualityLabels  = []string{"720p", "1080p", "1440p", "iPad", "Native"}
+	uiBitrateOptions = []int{0, 4, 6, 8, 12, 20}
+	uiBitrateLabels  = []string{"Auto", "4M", "6M", "8M", "12M", "20M"}
+	uiFPSOptions     = []int{30, 60, 120}
+	uiCodecKeys      = []string{"auto", "hevc", "h264"}
+	uiCodecLabels    = []string{"Auto", "HEVC (H.265)", "H.264"}
 )
 
 type uiControlID int
@@ -33,12 +35,19 @@ const (
 	ctlResetPairing
 	ctlTogglePublic
 	ctlPastePublicIP
+	ctlToggleLowPing
 	ctlCopyInvite
 	ctlQuality0
 	ctlQuality1
 	ctlQuality2
 	ctlQuality3
 	ctlQuality4
+	ctlBitrate0
+	ctlBitrate1
+	ctlBitrate2
+	ctlBitrate3
+	ctlBitrate4
+	ctlBitrate5
 	ctlFPS0
 	ctlFPS1
 	ctlFPS2
@@ -130,10 +139,16 @@ type uiLayout struct {
 	PublicRow       uiRect
 	PublicToggle    uiRect
 	PastePublicBtn  uiRect
+	LowPingRow      uiRect
+	LowPingToggle   uiRect
 
 	QualityLabel uiRect
 	QualityTrack uiRect
 	QualityBtns  [5]uiRect
+
+	BitrateLabel uiRect
+	BitrateTrack uiRect
+	BitrateBtns  [6]uiRect
 
 	FPSLabel uiRect
 	FPSTrack uiRect
@@ -176,41 +191,47 @@ func computeUILayout(w, h, dpi int, snap HostStatusSnapshot) uiLayout {
 		BadgeBox:  r(152, 18, 96, 20),
 		StatusBox: r(516, 14, 204, 28),
 
-		LeftCard:  r(20, 62, 384, 548),
-		RightCard: r(420, 62, 300, 548),
+		LeftCard:  r(20, 62, 384, 660),
+		RightCard: r(420, 62, 300, 660),
 
 		// Left card internal layout (x: 38..386, width 348)
-		StartStopBtn: r(38, 80, 348, 42),
-		AddrRow:      r(38, 134, 348, 38),
+		StartStopBtn: r(38, 78, 348, 42),
+		AddrRow:      r(38, 130, 348, 38),
 
-		InputRow:    r(38, 186, 348, 46),
-		InputToggle: r(342, 197, 44, 24),
+		InputRow:    r(38, 184, 348, 44),
+		InputToggle: r(342, 194, 44, 24),
 
-		AwakeRow:    r(38, 242, 348, 46),
-		AwakeToggle: r(342, 253, 44, 24),
+		AwakeRow:    r(38, 236, 348, 44),
+		AwakeToggle: r(342, 246, 44, 24),
 
-		ReusableRow:     r(38, 298, 348, 46),
-		ReusableToggle:  r(342, 309, 44, 24),
-		ResetPairingBtn: r(276, 308, 58, 26),
+		ReusableRow:     r(38, 288, 348, 44),
+		ReusableToggle:  r(342, 298, 44, 24),
+		ResetPairingBtn: r(276, 297, 58, 26),
 
-		PublicRow:      r(38, 354, 348, 46),
-		PublicToggle:   r(342, 365, 44, 24),
-		PastePublicBtn: r(264, 364, 70, 26),
+		PublicRow:      r(38, 340, 348, 44),
+		PublicToggle:   r(342, 350, 44, 24),
+		PastePublicBtn: r(264, 349, 70, 26),
 
-		QualityLabel: r(38, 416, 348, 18),
-		QualityTrack: r(38, 436, 348, 34),
+		LowPingRow:    r(38, 392, 348, 44),
+		LowPingToggle: r(342, 402, 44, 24),
 
-		FPSLabel: r(38, 480, 348, 18),
-		FPSTrack: r(38, 500, 348, 30),
+		QualityLabel: r(38, 452, 348, 18),
+		QualityTrack: r(38, 472, 348, 32),
 
-		CodecLabel: r(38, 540, 348, 18),
-		CodecTrack: r(38, 560, 348, 30),
+		BitrateLabel: r(38, 514, 348, 18),
+		BitrateTrack: r(38, 534, 348, 30),
+
+		FPSLabel: r(38, 574, 348, 18),
+		FPSTrack: r(38, 594, 348, 30),
+
+		CodecLabel: r(38, 634, 348, 18),
+		CodecTrack: r(38, 654, 348, 30),
 
 		// Right card internal layout (x: 438..702, width 264)
 		RightTitle: r(438, 82, 264, 26),
 		QRCard:     r(458, 146, 224, 224),
 		CopyInvite: r(458, 392, 224, 38),
-		RightNote:  r(438, 456, 264, 28),
+		RightNote:  r(438, 496, 264, 28),
 		EmblemBox:  r(480, 178, 180, 140),
 
 		Metrics: [4]uiRect{
@@ -220,18 +241,18 @@ func computeUILayout(w, h, dpi int, snap HostStatusSnapshot) uiLayout {
 			r(576, 248, 126, 76),
 		},
 
-		FooterLeft:  r(22, 618, 420, 22),
-		FooterRight: r(450, 618, 268, 22),
+		FooterLeft:  r(22, 730, 420, 22),
+		FooterRight: r(450, 730, 268, 22),
 	}
 
 	// Address row segments.
-	l.AddrLabel = r(50, 134, 62, 38)
-	l.CopyAddrBtn = r(322, 140, 56, 26)
+	l.AddrLabel = r(50, 130, 62, 38)
+	l.CopyAddrBtn = r(322, 136, 56, 26)
 	if snap.CanSwitchAddress && !snap.IsSharing() {
-		l.SwitchBtn = r(258, 140, 58, 26)
-		l.AddrValue = r(114, 134, 138, 38)
+		l.SwitchBtn = r(258, 136, 58, 26)
+		l.AddrValue = r(114, 130, 138, 38)
 	} else {
-		l.AddrValue = r(114, 134, 200, 38)
+		l.AddrValue = r(114, 130, 200, 38)
 	}
 
 	// Quality segmented buttons inside track.
@@ -242,6 +263,16 @@ func computeUILayout(w, h, dpi int, snap HostStatusSnapshot) uiLayout {
 		bx0 := l.QualityTrack.X + qPad + (qInnerW*i)/5
 		bx1 := l.QualityTrack.X + qPad + (qInnerW*(i+1))/5
 		l.QualityBtns[i] = uiRect{X: bx0, Y: l.QualityTrack.Y + qPad, W: bx1 - bx0, H: qBtnH}
+	}
+
+	// Bitrate segmented buttons inside track.
+	bPad := p(3)
+	bInnerW := l.BitrateTrack.W - bPad*2
+	bBtnH := l.BitrateTrack.H - bPad*2
+	for i := 0; i < 6; i++ {
+		bx0 := l.BitrateTrack.X + bPad + (bInnerW*i)/6
+		bx1 := l.BitrateTrack.X + bPad + (bInnerW*(i+1))/6
+		l.BitrateBtns[i] = uiRect{X: bx0, Y: l.BitrateTrack.Y + bPad, W: bx1 - bx0, H: bBtnH}
 	}
 
 	// FPS segmented buttons inside track.
@@ -301,9 +332,17 @@ func (l uiLayout) HitTest(x, y int, snap HostStatusSnapshot) uiControlID {
 		return ctlCopyInvite
 	}
 	if !snap.IsSharing() {
+		if l.LowPingRow.Contains(x, y) {
+			return ctlToggleLowPing
+		}
 		for i, btn := range l.QualityBtns {
 			if btn.Contains(x, y) {
 				return ctlQuality0 + uiControlID(i)
+			}
+		}
+		for i, btn := range l.BitrateBtns {
+			if btn.Contains(x, y) {
+				return ctlBitrate0 + uiControlID(i)
 			}
 		}
 		for i, btn := range l.FPSBtns {
@@ -578,6 +617,28 @@ func renderUI(canvas *uiCanvas, l uiLayout, snap HostStatusSnapshot, ui uiIntera
 	}
 	canvas.DrawToggle(l.PublicToggle.X, l.PublicToggle.Y, l.PublicToggle.W, l.PublicToggle.H, snap.AllowPublic && !snap.RelayMode, !snap.IsSharing() && !snap.RelayMode && ui.Hovered == ctlTogglePublic)
 
+	canvas.FillRect(l.LeftCard.X+p(18), l.LowPingRow.Y-p(4), l.LeftCard.W-p(36), 1, colDivider)
+
+	// Toggle 5: Lowest ping mode
+	lpTitleRect := uiRect{X: l.LowPingRow.X, Y: l.LowPingRow.Y + p(3), W: l.LowPingToggle.X - l.LowPingRow.X - p(10), H: p(20)}
+	lpSubRect := uiRect{X: l.LowPingRow.X, Y: l.LowPingRow.Y + p(23), W: l.LowPingToggle.X - l.LowPingRow.X - p(10), H: p(18)}
+	lpSub := "Balanced · 3-frame · XOR FEC"
+	lpSubCol := colTextSecondary
+	if snap.LowPing {
+		lpSub = "2-frame · UDP paced · no FEC"
+		lpSubCol = colLive
+		if snap.IsSharing() {
+			lpSubCol = colAccentTint
+		}
+	}
+	lpTitleCol := colTextPrimary
+	if snap.IsSharing() {
+		lpTitleCol = colTextSecondary
+	}
+	addText(lpTitleRect, "Lowest ping mode", fontLabel, lpTitleCol, alignLeft, true)
+	addText(lpSubRect, lpSub, fontCaption, lpSubCol, alignLeft, true)
+	canvas.DrawToggle(l.LowPingToggle.X, l.LowPingToggle.Y, l.LowPingToggle.W, l.LowPingToggle.H, snap.LowPing, !snap.IsSharing() && ui.Hovered == ctlToggleLowPing)
+
 	canvas.FillRect(l.LeftCard.X+p(18), l.QualityLabel.Y-p(8), l.LeftCard.W-p(36), 1, colDivider)
 
 	// Segmented Quality selector
@@ -612,6 +673,40 @@ func renderUI(canvas *uiCanvas, l uiLayout, snap HostStatusSnapshot, ui uiIntera
 			col = colTextMuted
 		}
 		addText(btn, uiQualityLabels[i], fontPill, col, alignCenter, true)
+	}
+
+	// Segmented Bitrate selector
+	bLabel := fmt.Sprintf("Bitrate · %d Mbps target", snap.BitrateMbps)
+	if snap.BitrateOverrideMbps == 0 && snap.LowPing {
+		bLabel = fmt.Sprintf("Bitrate · %d Mbps (lowest ping)", snap.BitrateMbps)
+	}
+	addText(l.BitrateLabel, bLabel, fontCaption, colTextSecondary, alignLeft, true)
+	canvas.FillRoundedRect(l.BitrateTrack.X, l.BitrateTrack.Y, l.BitrateTrack.W, l.BitrateTrack.H, p(9), colWell)
+	canvas.StrokeRoundedRect(l.BitrateTrack.X, l.BitrateTrack.Y, l.BitrateTrack.W, l.BitrateTrack.H, p(9), colCardBorder)
+	for i, mbps := range uiBitrateOptions {
+		btn := l.BitrateBtns[i]
+		selected := snap.BitrateOverrideMbps == mbps
+		hovered := !snap.IsSharing() && ui.Hovered == ctlBitrate0+uiControlID(i)
+		if selected {
+			selCol := colInsetHover
+			if snap.IsSharing() {
+				selCol = colInset
+			}
+			canvas.FillRoundedRect(btn.X, btn.Y, btn.W, btn.H, p(6), selCol)
+			canvas.StrokeRoundedRect(btn.X, btn.Y, btn.W, btn.H, p(6), colStopBorder)
+		} else if hovered {
+			canvas.FillRoundedRect(btn.X, btn.Y, btn.W, btn.H, p(6), rgba(255, 255, 255, 10))
+		}
+		col := colTextSecondary
+		if selected {
+			col = colTextPrimary
+			if snap.IsSharing() {
+				col = colTextSecondary
+			}
+		} else if snap.IsSharing() {
+			col = colTextMuted
+		}
+		addText(btn, uiBitrateLabels[i], fontPill, col, alignCenter, true)
 	}
 
 	// Segmented FPS selector
@@ -747,6 +842,16 @@ func renderUI(canvas *uiCanvas, l uiLayout, snap HostStatusSnapshot, ui uiIntera
 			canvas.FillRoundedRect(reusablePill.X, reusablePill.Y, reusablePill.W, reusablePill.H, p(9), rgb(18, 24, 38))
 			canvas.StrokeRoundedRect(reusablePill.X, reusablePill.Y, reusablePill.W, reusablePill.H, p(9), rgb(36, 56, 98))
 			addText(reusablePill, "Reusable · stays ready on disconnect", fontCaption, colAccentTint, alignCenter, true)
+		}
+		if snap.LowPing {
+			lpPillY := l.RightCard.Y + p(316)
+			if snap.Reusable {
+				lpPillY = l.RightCard.Y + p(360)
+			}
+			lpPill := uiRect{X: l.RightCard.X + p(24), Y: lpPillY, W: l.RightCard.W - p(48), H: p(34)}
+			canvas.FillRoundedRect(lpPill.X, lpPill.Y, lpPill.W, lpPill.H, p(9), rgb(16, 28, 22))
+			canvas.StrokeRoundedRect(lpPill.X, lpPill.Y, lpPill.W, lpPill.H, p(9), rgb(31, 66, 46))
+			addText(lpPill, "Lowest ping · 2-frame · UDP fast-path", fontCaption, colLive, alignCenter, true)
 		}
 		addText(l.RightNote, "Use Stop Sharing to disconnect.", fontCaption, colTextMuted, alignCenter, true)
 

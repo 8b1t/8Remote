@@ -301,7 +301,7 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 		sideWG.Wait()
 	}()
 
-	var wantHEVC, wantCursor, wantUDP, wantAudio atomic.Bool
+	var wantHEVC, wantCursor, wantUDP, wantUDPInput, wantAudio atomic.Bool
 	hevcArrivedCh := make(chan struct{}, 1)
 	var audioMuted atomic.Bool
 	var audioAccepted atomic.Bool
@@ -319,6 +319,7 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 	var audioWG *sync.WaitGroup
 	var startAudioOnce sync.Once
 	var audioMu sync.Mutex
+	var adpcmEnc StereoIMAADPCMEncoder
 
 	startAudioIfWanted := func() {
 		if cfg.DisableAudio {
@@ -328,6 +329,24 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 			wg, aerr := StartWASAPILoopback(stopCh, audioMuted.Load, func(seq uint32, pcm []byte) {
 				if !audioAccepted.Load() {
 					return
+				}
+				if wantUDPInput.Load() {
+					if adpcmBlock, aerr := adpcmEnc.Encode(seq, pcm); aerr == nil {
+						if udpEnabled.Load() {
+							udpSenderMu.Lock()
+							s := udpSender
+							udpSenderMu.Unlock()
+							if s != nil && s.IsConfirmed() {
+								if err := s.SendAudio(adpcmBlock); err == nil {
+									return
+								}
+							}
+						}
+						if pkt, perr := EncodeAudioADPCM(adpcmBlock); perr == nil {
+							enqueueSide(pkt)
+						}
+						return
+					}
 				}
 				if pkt, perr := EncodeAudioPCM(seq, pcm); perr == nil {
 					enqueueSide(pkt)
@@ -358,9 +377,20 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 	}()
 
 	creditWindow := 3
-	if cfg.FPS > 60 {
+	if cfg.CreditWindow >= 1 && cfg.CreditWindow <= 4 {
+		creditWindow = cfg.CreditWindow
+	} else if cfg.LowPing {
+		if cfg.FPS > 60 {
+			creditWindow = 3
+		} else {
+			creditWindow = 2
+		}
+	} else if cfg.FPS > 60 {
 		creditWindow = 4
 	}
+	useFEC := !cfg.LowPing && !cfg.DisableFEC
+	paceBatches := cfg.LowPing
+	hostLogf("Low-ping options: lowPing=%v fec=%v paceBatches=%v creditWindow=%d", cfg.LowPing, useFEC, paceBatches, creditWindow)
 	gate := NewVideoFeedbackGate(creditWindow)
 	abr := NewAdaptiveBitrateController(cfg.Bitrate)
 
@@ -423,7 +453,9 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 			hostLogf("UDP media listener unavailable (%v); keeping TCP video", err)
 			return
 		}
-		hostLogf("8RUD UDP media listener bound on port %d", port)
+		sender.SetOptions(useFEC, paceBatches)
+		sender.SetInputHandlers(cfg.OnUDPInput, cfg.OnUDPGamepad)
+		hostLogf("8RUD UDP media listener bound on port %d (fec=%v pace=%v)", port, useFEC, paceBatches)
 		udpSender = sender
 		udpSenderMu.Unlock()
 		if offer, oerr := EncodeUDPMediaOffer(port, sessID); oerr == nil {
@@ -471,6 +503,11 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 				if firstKeyframeSent.Load() {
 					setupUDPOffer()
 				}
+			},
+			OnUDPInputReq: func() {
+				wantUDPInput.Store(true)
+				sendControl(EncodeUDPInputAccepted())
+				hostLogf("8RUI low-latency UDP input + IMA-ADPCM audio active")
 			},
 			OnUDPKeyframeReq: func() {
 				abr.ObserveUDPKeyframeRequest(time.Now())

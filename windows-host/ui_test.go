@@ -130,7 +130,10 @@ func TestUILayoutDPIAndBounds(t *testing.T) {
 				{"PublicRow", l.PublicRow},
 				{"PublicToggle", l.PublicToggle},
 				{"PastePublicBtn", l.PastePublicBtn},
+				{"LowPingRow", l.LowPingRow},
+				{"LowPingToggle", l.LowPingToggle},
 				{"QualityTrack", l.QualityTrack},
+				{"BitrateTrack", l.BitrateTrack},
 				{"FPSTrack", l.FPSTrack},
 				{"CodecTrack", l.CodecTrack},
 				{"QRCard", l.QRCard},
@@ -145,7 +148,7 @@ func TestUILayoutDPIAndBounds(t *testing.T) {
 			if l.LeftCard.Overlaps(l.RightCard) {
 				t.Fatalf("dpi=%d cards overlap", dpi)
 			}
-			if l.InputRow.Overlaps(l.AwakeRow) || l.AwakeRow.Overlaps(l.ReusableRow) || l.ReusableRow.Overlaps(l.PublicRow) || l.PublicRow.Overlaps(l.QualityTrack) || l.QualityTrack.Overlaps(l.FPSTrack) || l.FPSTrack.Overlaps(l.CodecTrack) {
+			if l.InputRow.Overlaps(l.AwakeRow) || l.AwakeRow.Overlaps(l.ReusableRow) || l.ReusableRow.Overlaps(l.PublicRow) || l.PublicRow.Overlaps(l.LowPingRow) || l.LowPingRow.Overlaps(l.QualityTrack) || l.QualityTrack.Overlaps(l.BitrateTrack) || l.BitrateTrack.Overlaps(l.FPSTrack) || l.FPSTrack.Overlaps(l.CodecTrack) {
 				t.Fatalf("dpi=%d left card rows overlap", dpi)
 			}
 			if l.PastePublicBtn.Overlaps(l.PublicToggle) {
@@ -207,6 +210,14 @@ func TestUIHitTestControls(t *testing.T) {
 	if got := hit(l, l.PastePublicBtn, idle); got != ctlPastePublicIP {
 		t.Fatalf("PastePublicBtn hit=%v", got)
 	}
+	if got := hit(l, l.LowPingToggle, idle); got != ctlToggleLowPing {
+		t.Fatalf("LowPingToggle hit=%v", got)
+	}
+	for i, btn := range l.BitrateBtns {
+		if got := hit(l, btn, idle); got != ctlBitrate0+uiControlID(i) {
+			t.Fatalf("BitrateBtn[%d] hit=%v", i, got)
+		}
+	}
 	unsetPublic := idle
 	unsetPublic.AllowPublic = true
 	unsetPublic.AddressValue = publicHostPlaceholder
@@ -246,6 +257,12 @@ func TestUIHitTestControls(t *testing.T) {
 	if got := hit(lw, lw.CodecBtns[0], waiting); got != ctlNone {
 		t.Fatalf("CodecBtn must be locked while waiting, got=%v", got)
 	}
+	if got := hit(lw, lw.LowPingToggle, waiting); got != ctlNone {
+		t.Fatalf("LowPingToggle must be locked while waiting, got=%v", got)
+	}
+	if got := hit(lw, lw.BitrateBtns[0], waiting); got != ctlNone {
+		t.Fatalf("BitrateBtn must be locked while waiting, got=%v", got)
+	}
 	if got := hit(lw, lw.InputToggle, waiting); got != ctlToggleInput {
 		t.Fatalf("ToggleInput must stay live while sharing, got=%v", got)
 	}
@@ -260,6 +277,46 @@ func TestUIHitTestControls(t *testing.T) {
 	}
 	if got := hit(lw, lw.PastePublicBtn, waiting); got != ctlNone {
 		t.Fatalf("PastePublicBtn must be locked while sharing, got=%v", got)
+	}
+}
+
+func TestLowPingAndBitrateControls(t *testing.T) {
+	_, _, base1080, err := effectiveTargetBitrate("1080p", 60, 0, false)
+	if err != nil || base1080 != 12_000_000 {
+		t.Fatalf("1080p@60 base = %d err=%v, want 12000000", base1080, err)
+	}
+	_, _, lp1080, err := effectiveTargetBitrate("1080p", 60, 0, true)
+	if err != nil || lp1080 != 6_000_000 {
+		t.Fatalf("1080p@60 lowPing = %d err=%v, want 6000000", lp1080, err)
+	}
+	_, _, lp720, err := effectiveTargetBitrate("720p", 30, 0, true)
+	if err != nil || lp720 != 3_000_000 {
+		t.Fatalf("720p@30 lowPing floor = %d err=%v, want 3000000", lp720, err)
+	}
+	_, _, ov, err := effectiveTargetBitrate("1080p", 60, 8, true)
+	if err != nil || ov != 8_000_000 {
+		t.Fatalf("manual override = %d err=%v, want 8000000", ov, err)
+	}
+
+	ctrl := NewHostController(HostConfig{MaxWidth: 1920, MaxHeight: 1080, FPS: 60}, nil)
+	if ctrl.Snapshot().BitrateMbps != 12 || ctrl.Snapshot().LowPing {
+		t.Fatalf("unexpected initial snap: %+v", ctrl.Snapshot())
+	}
+	ctrl.SetLowPing(true)
+	if !ctrl.Snapshot().LowPing || ctrl.Snapshot().BitrateMbps != 6 {
+		t.Fatalf("after SetLowPing(true): lowPing=%v br=%d", ctrl.Snapshot().LowPing, ctrl.Snapshot().BitrateMbps)
+	}
+	ctrl.SetBitrateMbps(4)
+	if ctrl.Snapshot().BitrateOverrideMbps != 4 || ctrl.Snapshot().BitrateMbps != 4 {
+		t.Fatalf("after SetBitrateMbps(4): ov=%d br=%d", ctrl.Snapshot().BitrateOverrideMbps, ctrl.Snapshot().BitrateMbps)
+	}
+	ctrl.SetBitrateMbps(0)
+	if ctrl.Snapshot().BitrateOverrideMbps != 0 || ctrl.Snapshot().BitrateMbps != 6 {
+		t.Fatalf("after SetBitrateMbps(0): ov=%d br=%d", ctrl.Snapshot().BitrateOverrideMbps, ctrl.Snapshot().BitrateMbps)
+	}
+	ctrl.SetBitrateMbps(99)
+	if ctrl.Snapshot().BitrateOverrideMbps != 0 {
+		t.Fatalf("invalid bitrate override accepted: %d", ctrl.Snapshot().BitrateOverrideMbps)
 	}
 }
 

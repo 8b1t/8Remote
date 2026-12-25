@@ -340,6 +340,9 @@ enum UDPMediaCodec {
     static let payloadBytes = 1140
     static let probeFrameID: UInt64 = 1
     static let pingFrameID: UInt64 = 2
+    static let audioFrameID: UInt64 = 3
+    static let inputFrameID: UInt64 = 4
+    static let gamepadFrameID: UInt64 = 5
     private static let headerBytes = 32
     private static let magic = Data([0x38, 0x52, 0x44, 0x47, 1]) // 8RDG v1
 
@@ -582,12 +585,121 @@ enum UDPMediaCodec {
     }
 }
 
-/// Low-latency PCM16 loopback audio carried inside encrypted status payloads (8RAU v1).
+/// Negotiates low-latency UDP motion/scroll/gamepad input and 4:1 IMA-ADPCM audio (8RUI v1).
+enum UDPInputControl: Equatable, Sendable {
+    case request
+    case accepted
+
+    private static let magic = Data([0x38, 0x52, 0x55, 0x49]) // 8RUI
+
+    static func matches(_ data: Data) -> Bool { data.starts(with: magic) }
+
+    func encode() -> Data {
+        var data = Self.magic
+        data.append(1)
+        switch self {
+        case .request: data.append(1)
+        case .accepted: data.append(2)
+        }
+        return data
+    }
+
+    static func decode(_ data: Data) throws -> Self {
+        guard data.count == 6, matches(data) else {
+            throw RemoteError.invalid("Invalid UDP input control message.")
+        }
+        let bytes = [UInt8](data)
+        guard bytes[4] == 1 else { throw RemoteError.invalid("Unsupported UDP input control version.") }
+        switch bytes[5] {
+        case 1: return .request
+        case 2: return .accepted
+        default: throw RemoteError.invalid("Unknown UDP input control command.")
+        }
+    }
+}
+
+/// Self-contained 4:1 stereo IMA-ADPCM block codec matching windows-host/audio_adpcm.go.
+enum StereoIMAADPCM {
+    static let headerBytes = 12
+    static let maxFrames = 1024
+    static let maxBlockBytes = headerBytes + maxFrames - 1
+
+    private static let stepTable: [Int] = [
+        7, 8, 9, 10, 11, 12, 13, 14, 16, 17,
+        19, 21, 23, 25, 28, 31, 34, 37, 41, 45,
+        50, 55, 60, 66, 73, 80, 88, 97, 107, 118,
+        130, 143, 157, 173, 190, 209, 230, 253, 279, 307,
+        337, 371, 408, 449, 494, 544, 598, 658, 724, 796,
+        876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066,
+        2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358,
+        5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899,
+        15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767
+    ]
+
+    private static let indexTable: [Int] = [
+        -1, -1, -1, -1, 2, 4, 6, 8,
+        -1, -1, -1, -1, 2, 4, 6, 8
+    ]
+
+    private static func decodeSample(_ code: Int, pred: inout Int, idx: inout Int) -> Int16 {
+        let step = stepTable[idx]
+        var vpdiff = step >> 3
+        if (code & 4) != 0 { vpdiff += step }
+        if (code & 2) != 0 { vpdiff += step >> 1 }
+        if (code & 1) != 0 { vpdiff += step >> 2 }
+        if (code & 8) != 0 { pred -= vpdiff } else { pred += vpdiff }
+        if pred > 32767 { pred = 32767 } else if pred < -32768 { pred = -32768 }
+        idx += indexTable[code & 0x0f]
+        if idx < 0 { idx = 0 } else if idx > 88 { idx = 88 }
+        return Int16(pred)
+    }
+
+    static func decode(_ block: Data) throws -> (seq: UInt32, pcm: Data) {
+        guard block.count >= headerBytes, block.count <= maxBlockBytes else {
+            throw RemoteError.invalid("IMA-ADPCM block length out of bounds.")
+        }
+        let bytes = [UInt8](block)
+        var idxL = Int(bytes[6])
+        var idxR = Int(bytes[10])
+        guard idxL <= 88, idxR <= 88, bytes[7] == 0, bytes[11] == 0 else {
+            throw RemoteError.invalid("Invalid IMA-ADPCM header.")
+        }
+        let seq = UInt32(bytes[0]) << 24 | UInt32(bytes[1]) << 16 | UInt32(bytes[2]) << 8 | UInt32(bytes[3])
+        let rawL = UInt16(bytes[4]) << 8 | UInt16(bytes[5])
+        let rawR = UInt16(bytes[8]) << 8 | UInt16(bytes[9])
+        var predL = Int(Int16(bitPattern: rawL))
+        var predR = Int(Int16(bitPattern: rawR))
+
+        let frames = 1 + (bytes.count - headerBytes)
+        var out = [UInt8](repeating: 0, count: frames * 4)
+        let pL0 = UInt16(bitPattern: Int16(predL))
+        let pR0 = UInt16(bitPattern: Int16(predR))
+        out[0] = UInt8(pL0 & 0xff)
+        out[1] = UInt8(pL0 >> 8)
+        out[2] = UInt8(pR0 & 0xff)
+        out[3] = UInt8(pR0 >> 8)
+
+        for i in 1..<frames {
+            let b = Int(bytes[headerBytes + i - 1])
+            let sL = UInt16(bitPattern: decodeSample(b & 0x0f, pred: &predL, idx: &idxL))
+            let sR = UInt16(bitPattern: decodeSample((b >> 4) & 0x0f, pred: &predR, idx: &idxR))
+            let off = i * 4
+            out[off] = UInt8(sL & 0xff)
+            out[off + 1] = UInt8(sL >> 8)
+            out[off + 2] = UInt8(sR & 0xff)
+            out[off + 3] = UInt8(sR >> 8)
+        }
+        return (seq, Data(out))
+    }
+}
+
+/// Low-latency PCM16/IMA-ADPCM loopback audio carried inside encrypted status payloads (8RAU v1).
 enum AudioControl: Equatable, Sendable {
     case request
     case accepted(sampleRate: UInt32, channels: UInt8, bitsPerSample: UInt8)
     case pcm(seq: UInt32, data: Data)
     case mute(Bool)
+    case adpcm(Data)
 
     static let maximumPCMBytes = 8192
     private static let magic = Data([0x38, 0x52, 0x41, 0x55]) // 8RAU
@@ -618,6 +730,12 @@ enum AudioControl: Equatable, Sendable {
         case .mute(let muted):
             data.append(4)
             data.append(muted ? 1 : 0)
+        case .adpcm(let block):
+            guard block.count >= StereoIMAADPCM.headerBytes, block.count <= StereoIMAADPCM.maxBlockBytes else {
+                throw RemoteError.invalid("Invalid ADPCM audio payload.")
+            }
+            data.append(5)
+            data.append(block)
         }
         return data
     }
@@ -652,6 +770,12 @@ enum AudioControl: Equatable, Sendable {
         case 4:
             guard bytes.count == 7, bytes[6] <= 1 else { throw RemoteError.invalid("Invalid audio mute flag.") }
             return .mute(bytes[6] == 1)
+        case 5:
+            let blockLen = bytes.count - 6
+            guard blockLen >= StereoIMAADPCM.headerBytes, blockLen <= StereoIMAADPCM.maxBlockBytes else {
+                throw RemoteError.invalid("Invalid ADPCM audio length.")
+            }
+            return .adpcm(Data(bytes[6...]))
         default:
             throw RemoteError.invalid("Unknown audio control command.")
         }

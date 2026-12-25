@@ -37,11 +37,13 @@ type HostStatusSnapshot struct {
 	FPS              int
 	Codec            string
 	BitrateMbps      int
-	AllowInput       bool
-	KeepAwake        bool
-	KeepAwakeActive  bool
-	Reusable         bool
-	PairingNotice    string
+	AllowInput          bool
+	KeepAwake           bool
+	KeepAwakeActive     bool
+	Reusable            bool
+	LowPing             bool
+	BitrateOverrideMbps int
+	PairingNotice       string
 	InviteURL        string
 	QRMatrix         [][]bool
 	StreamWidth      int
@@ -136,9 +138,13 @@ func NewHostController(cfg HostConfig, onChange func()) *HostController {
 	if fps != 30 && fps != 60 && fps != 120 {
 		fps = 60
 	}
+	bitrateOverride := cfg.BitrateOverrideMbps
+	if bitrateOverride != 0 && (bitrateOverride < 2 || bitrateOverride > 48) {
+		bitrateOverride = 0
+	}
 	bitrate := cfg.Bitrate
 	if bitrate <= 0 {
-		_, _, bitrate, _ = presetDimensionsAndBitrate(qKey, fps)
+		_, _, bitrate, _ = effectiveTargetBitrate(qKey, fps, bitrateOverride, cfg.LowPing)
 	}
 	initPublicHost := strings.TrimSpace(cfg.PublicHost)
 	if initPublicHost != "" {
@@ -179,10 +185,12 @@ func NewHostController(cfg HostConfig, onChange func()) *HostController {
 			FPS:         fps,
 			Codec:       codecKey,
 			BitrateMbps: bitrate / 1_000_000,
-			AllowInput:  cfg.AllowInput,
-			KeepAwake:   cfg.KeepAwake,
-			Reusable:    cfg.Reusable && cfg.RelayAddress == "",
-			LogPath:     hostLogPath(),
+			AllowInput:          cfg.AllowInput,
+			KeepAwake:           cfg.KeepAwake,
+			Reusable:            cfg.Reusable && cfg.RelayAddress == "",
+			LowPing:             cfg.LowPing,
+			BitrateOverrideMbps: bitrateOverride,
+			LogPath:             hostLogPath(),
 		},
 	}
 	c.allowInput.Store(cfg.AllowInput)
@@ -297,6 +305,8 @@ func (c *HostController) persistPrefsLocked() {
 		Quality:     c.snap.Quality,
 		FPS:         c.snap.FPS,
 		Codec:       c.snap.Codec,
+		LowPing:     c.snap.LowPing,
+		BitrateMbps: c.snap.BitrateOverrideMbps,
 	}
 	go SaveHostPreferences(p)
 }
@@ -453,7 +463,7 @@ func (c *HostController) SetQuality(q string) {
 		return
 	}
 	qKey := normalizeQualityKey(q)
-	_, _, br, err := presetDimensionsAndBitrate(qKey, c.snap.FPS)
+	_, _, br, err := effectiveTargetBitrate(qKey, c.snap.FPS, c.snap.BitrateOverrideMbps, c.snap.LowPing)
 	if err != nil {
 		c.mu.Unlock()
 		return
@@ -474,13 +484,46 @@ func (c *HostController) SetFPS(fps int) {
 		c.mu.Unlock()
 		return
 	}
-	_, _, br, err := presetDimensionsAndBitrate(c.snap.Quality, fps)
+	_, _, br, err := effectiveTargetBitrate(c.snap.Quality, fps, c.snap.BitrateOverrideMbps, c.snap.LowPing)
 	if err != nil {
 		c.mu.Unlock()
 		return
 	}
 	c.snap.FPS = fps
 	c.snap.BitrateMbps = br / 1_000_000
+	c.persistPrefsLocked()
+	c.mu.Unlock()
+	c.notify()
+}
+
+func (c *HostController) SetLowPing(enabled bool) {
+	c.mu.Lock()
+	if c.snap.IsSharing() {
+		c.mu.Unlock()
+		return
+	}
+	c.snap.LowPing = enabled
+	if _, _, br, err := effectiveTargetBitrate(c.snap.Quality, c.snap.FPS, c.snap.BitrateOverrideMbps, enabled); err == nil {
+		c.snap.BitrateMbps = br / 1_000_000
+	}
+	c.persistPrefsLocked()
+	c.mu.Unlock()
+	c.notify()
+}
+
+func (c *HostController) SetBitrateMbps(mbps int) {
+	if mbps != 0 && (mbps < 2 || mbps > 48) {
+		return
+	}
+	c.mu.Lock()
+	if c.snap.IsSharing() {
+		c.mu.Unlock()
+		return
+	}
+	c.snap.BitrateOverrideMbps = mbps
+	if _, _, br, err := effectiveTargetBitrate(c.snap.Quality, c.snap.FPS, mbps, c.snap.LowPing); err == nil {
+		c.snap.BitrateMbps = br / 1_000_000
+	}
 	c.persistPrefsLocked()
 	c.mu.Unlock()
 	c.notify()
@@ -526,7 +569,7 @@ func (c *HostController) Start() {
 	fps := c.snap.FPS
 	wantAwake := c.snap.KeepAwake
 	advertised := c.snap.AddressValue
-	maxW, maxH, bitrate, err := presetDimensionsAndBitrate(qKey, fps)
+	maxW, maxH, bitrate, err := effectiveTargetBitrate(qKey, fps, c.snap.BitrateOverrideMbps, c.snap.LowPing)
 	if err != nil {
 		c.snap.Phase = PhaseError
 		c.snap.Title = "Invalid settings"
@@ -542,9 +585,8 @@ func (c *HostController) Start() {
 	cfg.FPS = fps
 	cfg.Codec = c.snap.Codec
 	cfg.ForceH264 = (c.snap.Codec == "h264")
-	if c.baseCfg.Bitrate > 0 && qKey == inferQualityKey(c.baseCfg.MaxWidth, c.baseCfg.MaxHeight) && fps == c.baseCfg.FPS {
-		bitrate = c.baseCfg.Bitrate
-	}
+	cfg.LowPing = c.snap.LowPing
+	cfg.BitrateOverrideMbps = c.snap.BitrateOverrideMbps
 	cfg.Bitrate = bitrate
 	cfg.AllowPublic = c.allowPublic && c.baseCfg.RelayAddress == ""
 	cfg.UDPPort = c.udpPort
