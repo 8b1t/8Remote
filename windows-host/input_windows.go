@@ -4,6 +4,8 @@ package main
 
 import (
 	"sync"
+	"sync/atomic"
+	"time"
 	"unsafe"
 )
 
@@ -21,6 +23,10 @@ type winInput struct {
 	union     [32]byte
 }
 
+var _ [40]byte = [unsafe.Sizeof(winInput{})]byte{}
+
+var lastSendInputErrLogNs atomic.Int64
+
 func winScanCode(vk uint16) uint16 {
 	r, _, _ := procMapVirtualKeyW.Call(uintptr(vk), mapVKToVSC)
 	return uint16(r)
@@ -30,11 +36,19 @@ func sendWinInputs(inputs ...winInput) {
 	if len(inputs) == 0 {
 		return
 	}
-	_, _, _ = procSendInput.Call(
+	r, _, lastErr := procSendInput.Call(
 		uintptr(len(inputs)),
 		uintptr(unsafe.Pointer(&inputs[0])),
 		unsafe.Sizeof(inputs[0]),
 	)
+	if int(r) != len(inputs) {
+		now := time.Now().UnixNano()
+		prev := lastSendInputErrLogNs.Load()
+		if now-prev >= int64(5*time.Second) && lastSendInputErrLogNs.CompareAndSwap(prev, now) {
+			hostLogf("SendInput partial/blocked: sent=%d/%d err=%v (note: Windows UIPI blocks non-elevated input into elevated/Administrator windows)",
+				int(r), len(inputs), lastErr)
+		}
+	}
 }
 
 func mouseInput(dx, dy int32, mouseData, flags uint32) winInput {

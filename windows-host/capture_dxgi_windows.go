@@ -126,15 +126,14 @@ type DXGICapturer struct {
 	lastPointerVis bool
 	accessLostRuns int
 
-	localCursorMode  bool
-	onCursorUpdate   func(x, y float32, kind LocalCursorKind, visible bool)
-	hasEmittedCur    bool
-	lastEmitX        float32
-	lastEmitY        float32
-	lastEmitKind     LocalCursorKind
-	lastEmitVis      bool
-	lastCursorEmitAt time.Time
-	gpuProc          *DXGIGPUProcessor
+	localCursorMode bool
+	onCursorUpdate  func(x, y float32, kind LocalCursorKind, visible bool)
+	hasEmittedCur   bool
+	lastEmitX       float32
+	lastEmitY       float32
+	lastEmitKind    LocalCursorKind
+	lastEmitVis     bool
+	gpuProc         *DXGIGPUProcessor
 }
 
 func NewDXGICapturer(maxW, maxH int) (*DXGICapturer, error) {
@@ -376,22 +375,14 @@ func (c *DXGICapturer) maybeEmitCursor() {
 	if !ok {
 		return
 	}
-	stateChanged := !c.hasEmittedCur || kind != c.lastEmitKind || vis != c.lastEmitVis
-	posChanged := x != c.lastEmitX || y != c.lastEmitY
-	if !stateChanged && !posChanged {
-		return
+	if !c.hasEmittedCur || x != c.lastEmitX || y != c.lastEmitY || kind != c.lastEmitKind || vis != c.lastEmitVis {
+		c.hasEmittedCur = true
+		c.lastEmitX = x
+		c.lastEmitY = y
+		c.lastEmitKind = kind
+		c.lastEmitVis = vis
+		c.onCursorUpdate(x, y, kind, vis)
 	}
-	now := time.Now()
-	if !stateChanged && now.Sub(c.lastCursorEmitAt) < 16*time.Millisecond {
-		return
-	}
-	c.hasEmittedCur = true
-	c.lastEmitX = x
-	c.lastEmitY = y
-	c.lastEmitKind = kind
-	c.lastEmitVis = vis
-	c.lastCursorEmitAt = now
-	c.onCursorUpdate(x, y, kind, vis)
 }
 
 func (c *DXGICapturer) composeOutputWithCursor() []byte {
@@ -422,7 +413,7 @@ func (c *DXGICapturer) CaptureNextGPU(timeoutMs uint32, forceFrame bool, timesta
 	}
 
 	deadline := time.Now().Add(time.Duration(timeoutMs) * time.Millisecond)
-	const maxDrain = 32
+	const maxDrain = 8
 	cursorDirty := false
 
 	var desktopRes unsafe.Pointer
@@ -431,9 +422,11 @@ func (c *DXGICapturer) CaptureNextGPU(timeoutMs uint32, forceFrame bool, timesta
 	acquired := false
 	for attempt := 0; attempt < maxDrain; attempt++ {
 		var waitMs uint32
-		rem := time.Until(deadline)
-		if rem > 0 {
-			waitMs = uint32((rem + time.Millisecond - 1) / time.Millisecond)
+		if !cursorDirty {
+			rem := time.Until(deadline)
+			if rem > 0 {
+				waitMs = uint32((rem + time.Millisecond - 1) / time.Millisecond)
+			}
 		}
 		frameInfo = dxgiOutduplFrameInfo{}
 		desktopRes = nil
@@ -493,7 +486,7 @@ func (c *DXGICapturer) CaptureNextGPU(timeoutMs uint32, forceFrame bool, timesta
 				desktopRes = nil
 			}
 			_, _, _ = syscall.SyscallN(comSlot(c.dupl, 14), uintptr(c.dupl))
-			if attempt+1 < maxDrain && time.Now().Before(deadline) {
+			if attempt+1 < maxDrain && (cursorDirty || time.Now().Before(deadline)) {
 				continue
 			}
 			if forceFrame && c.hasFrame {
@@ -573,10 +566,7 @@ func (c *DXGICapturer) CaptureNext(timeoutMs uint32, forceFrame bool) ([]byte, i
 	}
 
 	deadline := time.Now().Add(time.Duration(timeoutMs) * time.Millisecond)
-	maxDrain := 8
-	if c.localCursorMode {
-		maxDrain = 32
-	}
+	const maxDrain = 8
 	cursorDirty := false
 
 	var desktopRes unsafe.Pointer
@@ -585,7 +575,7 @@ func (c *DXGICapturer) CaptureNext(timeoutMs uint32, forceFrame bool) ([]byte, i
 	acquired := false
 	for attempt := 0; attempt < maxDrain; attempt++ {
 		var waitMs uint32
-		if !(cursorDirty && !c.localCursorMode) {
+		if !cursorDirty {
 			rem := time.Until(deadline)
 			if rem > 0 {
 				waitMs = uint32((rem + time.Millisecond - 1) / time.Millisecond)
@@ -652,7 +642,7 @@ func (c *DXGICapturer) CaptureNext(timeoutMs uint32, forceFrame bool) ([]byte, i
 				desktopRes = nil
 			}
 			_, _, _ = syscall.SyscallN(comSlot(c.dupl, 14), uintptr(c.dupl)) // ReleaseFrame
-			if attempt+1 < maxDrain && ((cursorDirty && !c.localCursorMode) || time.Now().Before(deadline)) {
+			if attempt+1 < maxDrain && (cursorDirty || time.Now().Before(deadline)) {
 				continue
 			}
 			if cursorDirty && c.localCursorMode {

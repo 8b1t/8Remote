@@ -10,6 +10,7 @@ import (
 	"runtime/debug"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 )
 
@@ -508,6 +509,8 @@ func serveConnection(cfg HostConfig, conn net.Conn, secret []byte, relayPrelude 
 	stopStream := make(chan struct{})
 	var stopOnce sync.Once
 	var mu sync.Mutex
+	var loggedFirstKeyInput atomic.Bool
+	var loggedInputDisabled atomic.Bool
 	var onFeedbackReq func()
 	var onDecodedACK func(uint64)
 	var fbRequested bool
@@ -668,7 +671,13 @@ func serveConnection(cfg HostConfig, conn net.Conn, secret []byte, relayPrelude 
 		},
 		OnInput: func(msg InputMessage) {
 			if !allowCheck() {
+				if (msg.Kind == "keyDown" || msg.Kind == "text") && !loggedInputDisabled.Swap(true) {
+					hostLogf("Keyboard input ignored because Allow remote input is OFF")
+				}
 				return
+			}
+			if (msg.Kind == "keyDown" || msg.Kind == "text") && !loggedFirstKeyInput.Swap(true) {
+				hostLogf("First keyboard input accepted (kind=%s)", msg.Kind)
 			}
 			if !dispatcher.Enqueue(msg) {
 				ch.Close("input queue overflow")

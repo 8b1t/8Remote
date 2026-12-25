@@ -321,6 +321,7 @@ private enum PointerLockSwizzle {
 
 final class RemoteSurfaceViewController: UIViewController {
     let videoView: RemoteVideoView
+    private var forwardingPresses = false
     var pointerLockRequested = false {
         didSet {
             guard oldValue != pointerLockRequested else { return }
@@ -355,6 +356,36 @@ final class RemoteSurfaceViewController: UIViewController {
             current = vc.parent
         }
         view.window?.rootViewController?.setNeedsUpdateOfPrefersPointerLocked()
+    }
+
+    override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        if !forwardingPresses && !videoView.isFirstResponder {
+            forwardingPresses = true
+            defer { forwardingPresses = false }
+            videoView.pressesBegan(presses, with: event)
+            return
+        }
+        super.pressesBegan(presses, with: event)
+    }
+
+    override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        if !forwardingPresses && !videoView.isFirstResponder {
+            forwardingPresses = true
+            defer { forwardingPresses = false }
+            videoView.pressesEnded(presses, with: event)
+            return
+        }
+        super.pressesEnded(presses, with: event)
+    }
+
+    override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        if !forwardingPresses && !videoView.isFirstResponder {
+            forwardingPresses = true
+            defer { forwardingPresses = false }
+            videoView.pressesCancelled(presses, with: event)
+            return
+        }
+        super.pressesCancelled(presses, with: event)
     }
 }
 
@@ -481,6 +512,8 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate {
     private var pointerPress: (button: Int, point: CGPoint, epoch: UInt64)?
     private var scrollAnchors: [ObjectIdentifier: CGPoint] = [:]
     private var heldKeys: [UIKeyboardHIDUsage: UInt16] = [:]
+    private var gcHeldUsages: [Int: (code: UInt16, downAt: CFTimeInterval)] = [:]
+    private var gcKeyboardHooked = false
     private var lastReportedFirstResponder = false
     private var backspaceRepeat = PhysicalBackspaceRepeat()
     private var backspaceRepeatTimer: Timer?
@@ -603,6 +636,10 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate {
                                                name: .GCMouseDidConnect, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(gcMouseDidDisconnect(_:)),
                                                name: .GCMouseDidDisconnect, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(gcKeyboardDidConnect(_:)),
+                                               name: .GCKeyboardDidConnect, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(gcKeyboardDidDisconnect(_:)),
+                                               name: .GCKeyboardDidDisconnect, object: nil)
 
         // Finger touches keep tap-on-release and a drag threshold. Trackpad and
         // mouse buttons use the press recognizers below instead.
@@ -690,6 +727,7 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate {
         if VideoRenderer.usesAVRenderer, !VideoRenderer.allowsAVInput {
             self.panning = panning
             updateGCMouseHandlers()
+            updateGCKeyboardHandler()
             return
         }
         trackpadDragGesture?.isEnabled = !panning && trackpadMode && !relativeMouseMode
@@ -700,6 +738,7 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate {
             for gesture in localGestures { gesture.isEnabled = panning }
         }
         updateGCMouseHandlers()
+        updateGCKeyboardHandler()
     }
 
     func syncPointerLockState() {
@@ -831,12 +870,126 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate {
         }
     }
 
-    private func currentHeldKeyboardModifierFlags() -> UInt64 {
+    @objc private func gcKeyboardDidConnect(_ notification: Notification) {
+        DispatchQueue.main.async { [weak self] in self?.updateGCKeyboardHandler() }
+    }
+
+    @objc private func gcKeyboardDidDisconnect(_ notification: Notification) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.releaseGCHeldKeys()
+            self.updateGCKeyboardHandler()
+        }
+    }
+
+    private func canDeliverGCKeyboardInput() -> Bool {
+        #if DEBUG
+        guard avFocusCheck == nil else { return false }
+        #endif
+        guard !panning,
+              let window, window.isKeyWindow,
+              window.windowScene?.activationState == .foregroundActive,
+              window.rootViewController?.presentedViewController == nil,
+              session?.connected == true,
+              !VideoRenderer.usesAVRenderer || session?.renderer?.isAVInputReady == true,
+              !hasLocalTextResponder(),
+              canApplyKeyboardFocus?() == true,
+              canAutoFocusHardwareKeyboard?() == true else { return false }
+        return true
+    }
+
+    private func syncHardwareKeyboardIndicator() {
+        let active = isFirstResponder || (gcKeyboardHooked && canDeliverGCKeyboardInput())
+        guard active != lastReportedFirstResponder else { return }
+        lastReportedFirstResponder = active
+        DispatchQueue.main.async { [weak self] in
+            self?.onHardwareKeyboardChanged?(active)
+        }
+    }
+
+    private func updateGCKeyboardHandler() {
+        let shouldHook = session?.connected == true && !panning && window != nil
+        if shouldHook, let input = GCKeyboard.coalesced?.keyboardInput {
+            input.keyChangedHandler = { [weak self] _, _, keyCode, pressed in
+                let usage = Int(keyCode.rawValue)
+                DispatchQueue.main.async { [weak self] in
+                    self?.handleGCKey(usage: usage, pressed: pressed)
+                }
+            }
+            gcKeyboardHooked = true
+        } else {
+            GCKeyboard.coalesced?.keyboardInput?.keyChangedHandler = nil
+            gcKeyboardHooked = false
+            releaseGCHeldKeys()
+        }
+        syncHardwareKeyboardIndicator()
+    }
+
+    private func handleGCKey(usage: Int, pressed: Bool) {
+        guard let code = Self.macKeyCode(forHIDUsage: usage) else { return }
+        if pressed {
+            guard canDeliverGCKeyboardInput() else { return }
+            if gcHeldUsages[usage] != nil { return }
+            if let hid = UIKeyboardHIDUsage(rawValue: usage) {
+                heldKeys.removeValue(forKey: hid)
+            }
+            if usage == 0x2a {
+                let modFlags = currentHeldKeyboardModifierFlags()
+                let plain = modFlags == 0 && heldKeys.isEmpty && gcHeldUsages.isEmpty
+                guard backspaceRepeat.begin(at: CACurrentMediaTime(), plain: plain) else { return }
+                guard session?.key(code, down: true, modifiers: modFlags, physicalBackspace: true) == true else {
+                    stopBackspaceRepeat(release: false)
+                    return
+                }
+                gcHeldUsages[usage] = (code, CACurrentMediaTime())
+                backspaceRepeatEpoch = session?.inputReleaseGeneration
+                scheduleBackspaceRepeat()
+                return
+            } else {
+                stopBackspaceRepeat(release: false)
+            }
+            let modFlags = currentHeldKeyboardModifierFlags(includingUsage: usage)
+            if session?.key(code, down: true, modifiers: modFlags) == true {
+                gcHeldUsages[usage] = (code, CACurrentMediaTime())
+            }
+        } else {
+            guard let held = gcHeldUsages.removeValue(forKey: usage) else { return }
+            if usage == 0x2a { stopBackspaceRepeat(release: true) }
+            var modFlags = currentHeldKeyboardModifierFlags()
+            if let own = Self.modifierFlag(forHIDUsage: usage), own != .alphaShift, !hasHeldModifier(matching: own) {
+                modFlags &= ~modifiers(own)
+            }
+            session?.key(held.code, down: false, modifiers: modFlags)
+        }
+    }
+
+    private func releaseGCHeldKeys() {
+        guard !gcHeldUsages.isEmpty else { return }
+        let items = gcHeldUsages
+        gcHeldUsages.removeAll()
+        if items[0x2a] != nil { stopBackspaceRepeat(release: true) }
+        for (usage, held) in items {
+            var flags = currentHeldKeyboardModifierFlags()
+            if let own = Self.modifierFlag(forHIDUsage: usage), own != .alphaShift, !hasHeldModifier(matching: own) {
+                flags &= ~modifiers(own)
+            }
+            session?.key(held.code, down: false, modifiers: flags)
+        }
+    }
+
+    private func currentHeldKeyboardModifierFlags(includingUsage extraUsage: Int? = nil) -> UInt64 {
         var flags: UIKeyModifierFlags = []
-        if heldKeys[.keyboardLeftShift] != nil || heldKeys[.keyboardRightShift] != nil { flags.insert(.shift) }
-        if heldKeys[.keyboardLeftControl] != nil || heldKeys[.keyboardRightControl] != nil { flags.insert(.control) }
-        if heldKeys[.keyboardLeftAlt] != nil || heldKeys[.keyboardRightAlt] != nil { flags.insert(.alternate) }
-        if heldKeys[.keyboardLeftGUI] != nil || heldKeys[.keyboardRightGUI] != nil { flags.insert(.command) }
+        func isDown(_ usage: Int) -> Bool {
+            if extraUsage == usage { return true }
+            if gcHeldUsages[usage] != nil { return true }
+            if let hid = UIKeyboardHIDUsage(rawValue: usage), heldKeys[hid] != nil { return true }
+            return false
+        }
+        if isDown(0xe1) || isDown(0xe5) { flags.insert(.shift) }
+        if isDown(0xe0) || isDown(0xe4) { flags.insert(.control) }
+        if isDown(0xe2) || isDown(0xe6) { flags.insert(.alternate) }
+        if isDown(0xe3) || isDown(0xe7) { flags.insert(.command) }
+        if isDown(0x39) { flags.insert(.alphaShift) }
         return modifiers(flags)
     }
 
@@ -928,6 +1081,7 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate {
         } else {
             applyPendingKeyboardFocus()
         }
+        updateGCKeyboardHandler()
         updateRefreshRate(window?.windowScene?.screen.maximumFramesPerSecond, session: session)
         if VideoRenderer.usesAVRenderer {
             updateAVSurface()
@@ -971,8 +1125,13 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate {
             pinchZoomGesture?.isEnabled = false
         }
         let experiment = AVVideoSurface(renderer: renderer, viewID: viewID) { [weak self] ready in
-            if ready { self?.applyPendingKeyboardFocus() }
-            else { self?.releaseInput() }
+            if ready {
+                self?.applyPendingKeyboardFocus()
+                self?.reclaimHardwareKeyboardIfEligible()
+            } else {
+                self?.releaseInput()
+            }
+            self?.updateGCKeyboardHandler()
         }
         #if DEBUG
         if ViewerSession.scrollDisplayTraceEnabled || ViewerSession.typingDisplayTraceEnabled {
@@ -1728,7 +1887,12 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate {
         // Send modifier transitions before a key delivered in the same batch.
         for press in supported.sorted(by: { isModifier($0) && !isModifier($1) }) {
             guard let key = press.key, let code = Self.macKeyCode(forHIDUsage: key.keyCode.rawValue) else { continue }
-            if key.keyCode.rawValue == 0x2a {
+            let usage = key.keyCode.rawValue
+            if let gc = gcHeldUsages[usage],
+               isModifier(press) || usage == 0x2a || CACurrentMediaTime() - gc.downAt < 0.25 {
+                continue
+            }
+            if usage == 0x2a {
                 // UIKit can deliver duplicate/repeated pressesBegan callbacks.
                 // Own Backspace cadence so those never multiply deletion.
                 let plain = key.modifierFlags.intersection([.shift, .control, .alternate, .command]).isEmpty
@@ -1791,28 +1955,14 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate {
     @discardableResult
     override func becomeFirstResponder() -> Bool {
         let became = super.becomeFirstResponder()
-        let active = isFirstResponder
-        if became && active != lastReportedFirstResponder {
-            lastReportedFirstResponder = active
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                self.onHardwareKeyboardChanged?(active)
-            }
-        }
+        syncHardwareKeyboardIndicator()
         return became
     }
 
     override func resignFirstResponder() -> Bool {
         guard super.resignFirstResponder() else { return false }
         releaseInput()
-        let active = isFirstResponder
-        if active != lastReportedFirstResponder {
-            lastReportedFirstResponder = active
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                self.onHardwareKeyboardChanged?(active)
-            }
-        }
+        syncHardwareKeyboardIndicator()
         return true
     }
 
@@ -1821,6 +1971,8 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate {
             releaseInput()
             pointerLockActive = false
             updateGCMouseHandlers()
+            GCKeyboard.coalesced?.keyboardInput?.keyChangedHandler = nil
+            gcKeyboardHooked = false
         }
         super.willMove(toWindow: newWindow)
     }
@@ -1828,6 +1980,7 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate {
     private func releaseInput() {
         stopBackspaceRepeat(release: true)
         heldKeys.removeAll()
+        gcHeldUsages.removeAll()
         gcHeldButtons.removeAll()
         gcDeltaLock.lock()
         gcPendingDX = 0
@@ -1847,18 +2000,28 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate {
     @objc private func keyboardSceneWillDeactivate(_ notification: Notification) {
         guard let scene = notification.object as? UIScene, scene === window?.windowScene else { return }
         releaseInput()
+        updateGCKeyboardHandler()
     }
 
-    @objc private func keyboardAppWillDeactivate() { releaseInput() }
+    @objc private func keyboardAppWillDeactivate() {
+        releaseInput()
+        updateGCKeyboardHandler()
+    }
 
     @objc private func keyboardSceneDidActivate(_ notification: Notification) {
         guard let scene = notification.object as? UIScene, scene === window?.windowScene else { return }
-        DispatchQueue.main.async { [weak self] in self?.reclaimHardwareKeyboardIfEligible() }
+        DispatchQueue.main.async { [weak self] in
+            self?.reclaimHardwareKeyboardIfEligible()
+            self?.updateGCKeyboardHandler()
+        }
     }
 
     @objc private func keyboardWindowDidBecomeKey(_ notification: Notification) {
         guard let target = notification.object as? UIWindow, target === window else { return }
-        DispatchQueue.main.async { [weak self] in self?.reclaimHardwareKeyboardIfEligible() }
+        DispatchQueue.main.async { [weak self] in
+            self?.reclaimHardwareKeyboardIfEligible()
+            self?.updateGCKeyboardHandler()
+        }
     }
 
     private func reclaimHardwareKeyboardIfEligible() {
@@ -1907,7 +2070,7 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate {
             scrollAnchors.removeAll()
             return
         }
-        guard window != nil, isFirstResponder, !hasLocalTextResponder(), !panning,
+        guard window != nil, (isFirstResponder || gcHeldUsages[0x2a] != nil), !hasLocalTextResponder(), !panning,
               window?.windowScene?.activationState == .foregroundActive,
               session?.connected == true,
               !VideoRenderer.usesAVRenderer || session?.renderer?.isAVInputReady == true else {
@@ -1925,7 +2088,9 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate {
         for press in presses.sorted(by: { !isModifier($0) && isModifier($1) }) {
             guard let key = press.key, Self.macKeyCode(forHIDUsage: key.keyCode.rawValue) != nil else { continue }
             remaining.remove(press)
-            if key.keyCode.rawValue == 0x2a { stopBackspaceRepeat(release: true) }
+            let usage = key.keyCode.rawValue
+            if gcHeldUsages[usage] != nil { continue }
+            if usage == 0x2a { stopBackspaceRepeat(release: true) }
             if let code = heldKeys.removeValue(forKey: key.keyCode) {
                 var flags = key.modifierFlags
                 if let own = Self.modifierFlag(forHIDUsage: key.keyCode.rawValue),
@@ -1951,10 +2116,10 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate {
 
     private func hasHeldModifier(matching flag: UIKeyModifierFlags) -> Bool {
         switch flag {
-        case .control: return heldKeys[.keyboardLeftControl] != nil || heldKeys[.keyboardRightControl] != nil
-        case .shift: return heldKeys[.keyboardLeftShift] != nil || heldKeys[.keyboardRightShift] != nil
-        case .alternate: return heldKeys[.keyboardLeftAlt] != nil || heldKeys[.keyboardRightAlt] != nil
-        case .command: return heldKeys[.keyboardLeftGUI] != nil || heldKeys[.keyboardRightGUI] != nil
+        case .control: return heldKeys[.keyboardLeftControl] != nil || heldKeys[.keyboardRightControl] != nil || gcHeldUsages[0xe0] != nil || gcHeldUsages[0xe4] != nil
+        case .shift: return heldKeys[.keyboardLeftShift] != nil || heldKeys[.keyboardRightShift] != nil || gcHeldUsages[0xe1] != nil || gcHeldUsages[0xe5] != nil
+        case .alternate: return heldKeys[.keyboardLeftAlt] != nil || heldKeys[.keyboardRightAlt] != nil || gcHeldUsages[0xe2] != nil || gcHeldUsages[0xe6] != nil
+        case .command: return heldKeys[.keyboardLeftGUI] != nil || heldKeys[.keyboardRightGUI] != nil || gcHeldUsages[0xe3] != nil || gcHeldUsages[0xe7] != nil
         default: return false
         }
     }
@@ -2665,12 +2830,22 @@ private final class AVVideoSurface: NSObject, @unchecked Sendable {
         lastEnqueueTime = pts
         let surfaceID = CVPixelBufferGetIOSurface(pixels).map { IOSurfaceGetID($0.takeUnretainedValue()) }
         if let surfaceID {
-            // Keep buffers alive while IDs are matchable. Remove duplicate IDs
-            // rather than attributing an observation to a reused surface.
+            // Keep buffers alive while IDs are matchable. In diagnostics mode, remove
+            // duplicate IDs so benchmark attribution never matches a reused surface.
             if queued.contains(where: { $0.surfaceID == surfaceID }) {
                 queued.removeAll { $0.surfaceID == surfaceID }
                 #if DEBUG
-                unbackedEnqueues += 1
+                if Self.diagnosticsEnabled {
+                    unbackedEnqueues += 1
+                } else {
+                    if queued.count == 8 { queued.removeFirst() }
+                    queued.append(Queued(surfaceID: surfaceID, pixels: pixels, ordinal: enqueued, fullFrameGeometry: geometry,
+                                         queuedAt: now, readyAt: input.readyAt))
+                    if Self.secondReadDelayMs > 0 { noteDisplayEnqueue(readyAt: input.readyAt, queuedAt: now) }
+                }
+                #else
+                if queued.count == 8 { queued.removeFirst() }
+                queued.append(Queued(surfaceID: surfaceID, pixels: pixels, ordinal: enqueued, fullFrameGeometry: geometry))
                 #endif
             } else {
                 if queued.count == 8 { queued.removeFirst() }

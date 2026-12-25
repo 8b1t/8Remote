@@ -775,9 +775,7 @@ final class ViewerSession: ObservableObject {
             guard nowNs - hybridUDP.lastKeyframeReqNs >= 250_000_000 else { return }
             hybridUDP.lastKeyframeReqNs = nowNs
             hybridUDP.consecutiveUDPFailures += 1
-            hybridUDP.recentRecoveryTimestampsNs.removeAll { nowNs - $0 > 8_000_000_000 }
-            hybridUDP.recentRecoveryTimestampsNs.append(nowNs)
-            if hybridUDP.consecutiveUDPFailures >= 4 || hybridUDP.recentRecoveryTimestampsNs.count >= 3 {
+            if hybridUDP.consecutiveUDPFailures >= 4 {
                 downgradeUDPToTCP()
                 return
             }
@@ -3824,7 +3822,6 @@ private struct HybridUDPDecodeState {
     var needsDecoderReset = false
     var lastKeyframeReqNs: UInt64 = 0
     var consecutiveUDPFailures = 0
-    var recentRecoveryTimestampsNs: [UInt64] = []
     var pendingOrderedPackets: [UInt32: (packet: VideoPacket, byteCount: Int)] = [:]
     var decodedUDPFrames = 0
     var downgradedToTCP = false
@@ -3990,7 +3987,7 @@ private final class UDPMediaReceiver {
         sealer = try UDPMediaCodec.Sealer(secret: secret, sessionID: sessionID, direction: .viewerToHost)
         opener = try UDPMediaCodec.Opener(secret: secret, sessionID: sessionID, direction: .hostToViewer, permitsParity: true)
         let params = NWParameters.udp
-        params.serviceClass = .bestEffort
+        params.serviceClass = .interactiveVideo
         connection = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: params)
     }
 
