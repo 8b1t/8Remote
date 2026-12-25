@@ -66,6 +66,26 @@ func testSnapshots() map[string]HostStatusSnapshot {
 			EncoderSummary:  "H.264 High · Hardware MFT",
 			FramesSent:      1420,
 		},
+		"public_waiting": {
+			Phase:        PhaseWaiting,
+			Title:        "Waiting for viewer",
+			Subtitle:     "TCP 48732 · UDP 48733 · Reusable · Public",
+			AddressLabel: "Public IP",
+			AddressValue: "203.0.113.10",
+			AllowPublic:  true,
+			PublicHost:   "203.0.113.10",
+			TCPPort:      48732,
+			UDPPort:      48733,
+			Quality:      "1080p",
+			FPS:          60,
+			Codec:        "auto",
+			BitrateMbps:  12,
+			AllowInput:   true,
+			KeepAwake:    true,
+			Reusable:     true,
+			InviteURL:    directURL,
+			QRMatrix:     qr,
+		},
 		"error": {
 			Phase:        PhaseError,
 			Title:        "Sharing stopped",
@@ -107,6 +127,9 @@ func TestUILayoutDPIAndBounds(t *testing.T) {
 				{"ReusableRow", l.ReusableRow},
 				{"ReusableToggle", l.ReusableToggle},
 				{"ResetPairingBtn", l.ResetPairingBtn},
+				{"PublicRow", l.PublicRow},
+				{"PublicToggle", l.PublicToggle},
+				{"PastePublicBtn", l.PastePublicBtn},
 				{"QualityTrack", l.QualityTrack},
 				{"FPSTrack", l.FPSTrack},
 				{"CodecTrack", l.CodecTrack},
@@ -122,8 +145,11 @@ func TestUILayoutDPIAndBounds(t *testing.T) {
 			if l.LeftCard.Overlaps(l.RightCard) {
 				t.Fatalf("dpi=%d cards overlap", dpi)
 			}
-			if l.InputRow.Overlaps(l.AwakeRow) || l.AwakeRow.Overlaps(l.ReusableRow) || l.ReusableRow.Overlaps(l.QualityTrack) || l.QualityTrack.Overlaps(l.FPSTrack) || l.FPSTrack.Overlaps(l.CodecTrack) {
+			if l.InputRow.Overlaps(l.AwakeRow) || l.AwakeRow.Overlaps(l.ReusableRow) || l.ReusableRow.Overlaps(l.PublicRow) || l.PublicRow.Overlaps(l.QualityTrack) || l.QualityTrack.Overlaps(l.FPSTrack) || l.FPSTrack.Overlaps(l.CodecTrack) {
 				t.Fatalf("dpi=%d left card rows overlap", dpi)
+			}
+			if l.PastePublicBtn.Overlaps(l.PublicToggle) {
+				t.Fatalf("dpi=%d PastePublicBtn overlaps PublicToggle", dpi)
 			}
 			if l.CodecTrack.X < l.LeftCard.X || l.CodecTrack.Y < l.LeftCard.Y ||
 				l.CodecTrack.X+l.CodecTrack.W > l.LeftCard.X+l.LeftCard.W ||
@@ -175,6 +201,18 @@ func TestUIHitTestControls(t *testing.T) {
 	if got := hit(l, l.ResetPairingBtn, idle); got != ctlResetPairing {
 		t.Fatalf("ResetPairingBtn hit=%v", got)
 	}
+	if got := hit(l, l.PublicToggle, idle); got != ctlTogglePublic {
+		t.Fatalf("PublicToggle hit=%v", got)
+	}
+	if got := hit(l, l.PastePublicBtn, idle); got != ctlPastePublicIP {
+		t.Fatalf("PastePublicBtn hit=%v", got)
+	}
+	unsetPublic := idle
+	unsetPublic.AllowPublic = true
+	unsetPublic.AddressValue = publicHostPlaceholder
+	if got := hit(computeUILayout(uiLogicalW, uiLogicalH, 96, unsetPublic), l.CopyAddrBtn, unsetPublic); got != ctlNone {
+		t.Fatalf("CopyAddrBtn must be disabled for placeholder public host, got=%v", got)
+	}
 	if got := hit(l, l.CopyInvite, idle); got != ctlNone {
 		t.Fatalf("CopyInvite must be inactive while idle, got=%v", got)
 	}
@@ -216,6 +254,12 @@ func TestUIHitTestControls(t *testing.T) {
 	}
 	if got := hit(lw, lw.ResetPairingBtn, waiting); got != ctlNone {
 		t.Fatalf("ResetPairingBtn must be locked while sharing, got=%v", got)
+	}
+	if got := hit(lw, lw.PublicToggle, waiting); got != ctlNone {
+		t.Fatalf("PublicToggle must be locked while sharing, got=%v", got)
+	}
+	if got := hit(lw, lw.PastePublicBtn, waiting); got != ctlNone {
+		t.Fatalf("PastePublicBtn must be locked while sharing, got=%v", got)
 	}
 }
 
@@ -499,15 +543,94 @@ func TestCodecNormalizationAndPrefsRoundTrip(t *testing.T) {
 	tmp := t.TempDir()
 	t.Setenv("LOCALAPPDATA", tmp)
 	want := HostPreferences{
-		Reusable:  true,
-		KeepAwake: true,
-		Quality:   "1440p",
-		FPS:       120,
-		Codec:     "h265",
+		Reusable:    true,
+		KeepAwake:   true,
+		AllowPublic: true,
+		PublicHost:  "203.0.113.10",
+		UDPPort:     48733,
+		Quality:     "1440p",
+		FPS:         120,
+		Codec:       "h265",
 	}
 	SaveHostPreferences(want)
 	got := LoadHostPreferences()
-	if got.Codec != "hevc" || got.Quality != "1440p" || got.FPS != 120 || !got.Reusable || !got.KeepAwake {
+	if got.Codec != "hevc" || got.Quality != "1440p" || got.FPS != 120 || !got.Reusable || !got.KeepAwake || !got.AllowPublic || got.PublicHost != "203.0.113.10" || got.UDPPort != 48733 {
 		t.Fatalf("prefs round-trip mismatch: got=%+v", got)
 	}
+
+	// Verify invalid persisted public host and port are sanitized.
+	SaveHostPreferences(HostPreferences{AllowPublic: true, PublicHost: "http://bad", UDPPort: 70000})
+	sanitized := LoadHostPreferences()
+	if sanitized.PublicHost != "" || sanitized.UDPPort != 0 {
+		t.Fatalf("expected invalid prefs sanitized, got=%+v", sanitized)
+	}
+}
+
+func TestHostControllerPublicDirectAndAuthBan(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("LOCALAPPDATA", tmp)
+
+	ctrl := NewHostController(HostConfig{
+		Port:      0,
+		MaxWidth:  1920,
+		MaxHeight: 1080,
+		FPS:       60,
+		Bitrate:   12_000_000,
+	}, nil)
+	defer ctrl.Shutdown()
+
+	// Enabling public mode without setting a public IP must refuse to start.
+	ctrl.SetAllowPublic(true)
+	if s := ctrl.Snapshot(); !s.AllowPublic || s.AddressValue != publicHostPlaceholder {
+		t.Fatalf("expected placeholder address when public host unset, got %+v", s)
+	}
+	ctrl.Start()
+	if s := ctrl.Snapshot(); s.Phase != PhaseError || !strings.Contains(s.ErrorMessage, "Paste IP") {
+		t.Fatalf("expected PhaseError requiring Paste IP, got %+v", s)
+	}
+
+	// Invalid public host is rejected.
+	if ctrl.SetPublicHost("http://not-valid") {
+		t.Fatal("expected invalid public host rejected")
+	}
+	// Valid static IP sets host and allows starting.
+	if !ctrl.SetPublicHost("203.0.113.10") {
+		t.Fatal("expected valid RFC 5737 public host accepted")
+	}
+	ctrl.Start()
+	deadline := time.Now().Add(3 * time.Second)
+	var waiting HostStatusSnapshot
+	for time.Now().Before(deadline) {
+		waiting = ctrl.Snapshot()
+		if waiting.Phase == PhaseWaiting && waiting.InviteURL != "" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if waiting.Phase != PhaseWaiting || waiting.TCPPort <= 0 || waiting.UDPPort != waiting.TCPPort+1 {
+		t.Fatalf("unexpected public waiting snapshot: %+v", waiting)
+	}
+	inv, err := ParseConnectionInvite(waiting.InviteURL)
+	if err != nil || inv.Host != "203.0.113.10" {
+		t.Fatalf("unexpected public invite: inv=%+v err=%v", inv, err)
+	}
+
+	// Five failed handshakes on the live loopback listener must keep PhaseWaiting
+	// and ban the source IP from further attempts.
+	wrongKey := bytes.Repeat([]byte{0xee}, 32)
+	addr := "127.0.0.1:" + itoaPort(inv.Port)
+	for i := 0; i < authGuardMaxFailures; i++ {
+		if err := testViewerHandshake(t, addr, wrongKey, false); err == nil {
+			t.Fatalf("wrong key handshake %d unexpectedly succeeded", i+1)
+		}
+	}
+	time.Sleep(50 * time.Millisecond)
+	if s := ctrl.Snapshot(); s.Phase != PhaseWaiting {
+		t.Fatalf("expected one-shot public listener to remain PhaseWaiting after failed handshakes, got %+v", s)
+	}
+	loopAddr := &net.TCPAddr{IP: net.ParseIP("127.0.0.1").To4(), Port: 50000}
+	if allowed, banned := ctrl.authGuard.AllowAttempt(loopAddr, time.Now()); allowed || !banned {
+		t.Fatalf("expected loopback source banned after %d failures, got allowed=%v banned=%v", authGuardMaxFailures, allowed, banned)
+	}
+	ctrl.Stop()
 }

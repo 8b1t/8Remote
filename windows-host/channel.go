@@ -37,11 +37,12 @@ type HostChannel struct {
 	secret []byte
 	cb     SessionCallbacks
 
-	writeMu  sync.Mutex
-	sendDir  *CipherDirection
-	closed   bool
-	pongCh   chan []byte
-	pongStop chan struct{}
+	writeMu          sync.Mutex
+	sendDir          *CipherDirection
+	closed           bool
+	pongCh           chan []byte
+	pongStop         chan struct{}
+	handshakeTimeout time.Duration
 
 	lastInputSeq uint64
 }
@@ -52,12 +53,31 @@ func NewHostChannel(conn net.Conn, secret []byte, cb SessionCallbacks) *HostChan
 		_ = tcp.SetWriteBuffer(256 * 1024)
 	}
 	return &HostChannel{
-		conn:     conn,
-		secret:   append([]byte(nil), secret...),
-		cb:       cb,
-		pongCh:   make(chan []byte, 16),
-		pongStop: make(chan struct{}),
+		conn:             conn,
+		secret:           append([]byte(nil), secret...),
+		cb:               cb,
+		pongCh:           make(chan []byte, 16),
+		pongStop:         make(chan struct{}),
+		handshakeTimeout: 8 * time.Second,
 	}
+}
+
+func (c *HostChannel) SetHandshakeTimeout(d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	c.writeMu.Lock()
+	c.handshakeTimeout = d
+	c.writeMu.Unlock()
+}
+
+func (c *HostChannel) getHandshakeTimeout() time.Duration {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if c.handshakeTimeout <= 0 {
+		return 8 * time.Second
+	}
+	return c.handshakeTimeout
 }
 
 func (c *HostChannel) RemoteIP() net.IP {
@@ -126,7 +146,7 @@ func (c *HostChannel) Run(relayPrelude string) {
 		}
 	}
 
-	_ = c.conn.SetReadDeadline(time.Now().Add(8 * time.Second))
+	_ = c.conn.SetReadDeadline(time.Now().Add(c.getHandshakeTimeout()))
 	helloBytes, err := readFramed(c.conn, MaxHandshakeBytes)
 	if err != nil {
 		c.Close("authentication timed out or failed")
@@ -221,7 +241,7 @@ func (c *HostChannel) Run(relayPrelude string) {
 	admittedGamepadReq := false
 	for {
 		if !readyReceived {
-			_ = c.conn.SetReadDeadline(time.Now().Add(8 * time.Second))
+			_ = c.conn.SetReadDeadline(time.Now().Add(c.getHandshakeTimeout()))
 		} else {
 			_ = c.conn.SetReadDeadline(time.Time{})
 		}

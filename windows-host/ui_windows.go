@@ -37,6 +37,7 @@ var (
 	procKillTimer               = modUser32.NewProc("KillTimer")
 	procOpenClipboard           = modUser32.NewProc("OpenClipboard")
 	procEmptyClipboard          = modUser32.NewProc("EmptyClipboard")
+	procGetClipboardData        = modUser32.NewProc("GetClipboardData")
 	procSetClipboardData        = modUser32.NewProc("SetClipboardData")
 	procCloseClipboard          = modUser32.NewProc("CloseClipboard")
 	procCreateIconIndirect      = modUser32.NewProc("CreateIconIndirect")
@@ -58,6 +59,7 @@ var (
 
 	procGetModuleHandleW = modKernel32.NewProc("GetModuleHandleW")
 	procGlobalAlloc      = modKernel32.NewProc("GlobalAlloc")
+	procGlobalSize       = modKernel32.NewProc("GlobalSize")
 	procGlobalLock       = modKernel32.NewProc("GlobalLock")
 	procGlobalUnlock     = modKernel32.NewProc("GlobalUnlock")
 	procGlobalFree       = modKernel32.NewProc("GlobalFree")
@@ -128,9 +130,10 @@ const (
 	dwmWindowCornerPreference  = 33
 	dwmCornerRound             = 2
 
-	timerAddrCopied   = 1
-	timerInviteCopied = 2
-	timerPairingReset = 3
+	timerAddrCopied     = 1
+	timerInviteCopied   = 2
+	timerPairingReset   = 3
+	timerPublicFeedback = 4
 )
 
 type winPoint struct {
@@ -442,7 +445,7 @@ func (a *guiApp) handleClick(hwnd uintptr, ctl uiControlID) {
 		}
 	case ctlCopyAddr:
 		addr := a.ctrl.Snapshot().AddressValue
-		if addr != "" && copyTextToClipboard(hwnd, addr) {
+		if addr != "" && addr != publicHostPlaceholder && copyTextToClipboard(hwnd, addr) {
 			a.uiState.AddrCopied = true
 			_, _, _ = procSetTimer.Call(hwnd, timerAddrCopied, 2000, 0)
 			a.invalidate(hwnd)
@@ -461,6 +464,19 @@ func (a *guiApp) handleClick(hwnd uintptr, ctl uiControlID) {
 			a.uiState.PairingReset = true
 			_, _, _ = procSetTimer.Call(hwnd, timerPairingReset, 2000, 0)
 		}
+		a.invalidate(hwnd)
+	case ctlTogglePublic:
+		a.ctrl.SetAllowPublic(!a.ctrl.Snapshot().AllowPublic)
+	case ctlPastePublicIP:
+		raw := getTextFromClipboard(hwnd)
+		if a.ctrl.SetPublicHost(raw) {
+			a.uiState.PublicSaved = true
+			a.uiState.PublicInvalid = false
+		} else {
+			a.uiState.PublicSaved = false
+			a.uiState.PublicInvalid = true
+		}
+		_, _, _ = procSetTimer.Call(hwnd, timerPublicFeedback, 2000, 0)
 		a.invalidate(hwnd)
 	case ctlCopyInvite:
 		url := a.ctrl.Snapshot().InviteURL
@@ -584,6 +600,11 @@ func wndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 			_, _, _ = procKillTimer.Call(hwnd, timerPairingReset)
 			a.uiState.PairingReset = false
 			a.invalidate(hwnd)
+		case timerPublicFeedback:
+			_, _, _ = procKillTimer.Call(hwnd, timerPublicFeedback)
+			a.uiState.PublicSaved = false
+			a.uiState.PublicInvalid = false
+			a.invalidate(hwnd)
 		}
 		return 0
 	case wmDpiChanged:
@@ -697,6 +718,46 @@ func copyTextToClipboard(hwnd uintptr, text string) bool {
 		return false
 	}
 	return true
+}
+
+func getTextFromClipboard(hwnd uintptr) string {
+	opened, _, _ := procOpenClipboard.Call(hwnd)
+	if opened == 0 {
+		return ""
+	}
+	defer procCloseClipboard.Call()
+	hMem, _, _ := procGetClipboardData.Call(cfUnicodeText)
+	if hMem == 0 {
+		return ""
+	}
+	byteSize, _, _ := procGlobalSize.Call(hMem)
+	if byteSize < 2 {
+		return ""
+	}
+	const maxBytes = 512 * 2
+	if byteSize > maxBytes {
+		byteSize = maxBytes
+	}
+	byteSize &^= 1
+	ptr, _, _ := procGlobalLock.Call(hMem)
+	if ptr == 0 {
+		return ""
+	}
+	defer procGlobalUnlock.Call(hMem)
+	raw := make([]byte, byteSize)
+	_, _, _ = procRtlMoveMemory.Call(uintptr(unsafe.Pointer(&raw[0])), ptr, byteSize)
+	units := make([]uint16, 0, byteSize/2)
+	for i := 0; i+1 < len(raw); i += 2 {
+		u := uint16(raw[i]) | (uint16(raw[i+1]) << 8)
+		if u == 0 {
+			break
+		}
+		units = append(units, u)
+	}
+	if len(units) == 0 {
+		return ""
+	}
+	return string(utf16.Decode(units))
 }
 
 func runPlatformUI(cfg HostConfig) bool {

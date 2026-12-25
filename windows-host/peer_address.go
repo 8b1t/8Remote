@@ -3,6 +3,7 @@ package main
 import (
 	"net"
 	"net/netip"
+	"time"
 )
 
 // allowsPeerAddress reports whether a Viewer may connect directly from addr. It is the
@@ -73,6 +74,43 @@ func acceptPrivateViewer(ln net.Listener) (net.Conn, error) {
 			hostLogf("Refused a TCP connection from a non-private address; still waiting")
 		case refused == maxLoggedRefusals:
 			hostLogf("Refused a TCP connection from a non-private address; still waiting, and further refusals are not logged")
+		}
+	}
+}
+
+// acceptPublicViewer waits on the direct listener when opt-in public direct access is
+// enabled. Every incoming TCP connection is checked against guard before a byte of the
+// handshake is read; throttled or banned sources are closed unread. Logs never record
+// source IP addresses or ports.
+func acceptPublicViewer(ln net.Listener, guard *AuthRateLimiter) (net.Conn, error) {
+	refused := 0
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			return nil, err
+		}
+		var allowed, banned bool
+		if guard != nil {
+			allowed, banned = guard.AllowAttempt(conn.RemoteAddr(), time.Now())
+		} else {
+			_, ok := normalizedSourceIP(conn.RemoteAddr())
+			allowed = ok
+		}
+		if allowed {
+			hostLogf("Accepted a TCP connection (public direct enabled)")
+			return conn, nil
+		}
+		_ = conn.Close()
+		refused++
+		reason := "rate limit"
+		if banned {
+			reason = "temporary ban"
+		}
+		switch {
+		case refused < maxLoggedRefusals:
+			hostLogf("Refused a TCP connection (%s); still waiting", reason)
+		case refused == maxLoggedRefusals:
+			hostLogf("Refused a TCP connection (%s); still waiting, and further refusals are not logged", reason)
 		}
 	}
 }

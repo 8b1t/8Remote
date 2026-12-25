@@ -266,6 +266,57 @@ func TestUDPMediaSenderPingEcho(t *testing.T) {
 	}
 }
 
+func TestUDPMediaSenderFixedPort(t *testing.T) {
+	// Reserve and release a free local UDP port to test binding a specific non-zero port.
+	probeSock, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantPort := uint16(probeSock.LocalAddr().(*net.UDPAddr).Port)
+	_ = probeSock.Close()
+
+	secret := bytes.Repeat([]byte{0x55}, 32)
+	sessionID := bytes.Repeat([]byte{0xef}, 16)
+	confirmedCh := make(chan uint16, 1)
+
+	sender, gotPort, err := NewUDPMediaSenderOnPort(secret, sessionID, net.ParseIP("127.0.0.1"), wantPort, func(peerPort uint16) {
+		select {
+		case confirmedCh <- peerPort:
+		default:
+		}
+	})
+	if err != nil {
+		t.Fatalf("NewUDPMediaSenderOnPort(%d): %v", wantPort, err)
+	}
+	defer sender.Close()
+	if gotPort != wantPort {
+		t.Fatalf("bound port = %d, want %d", gotPort, wantPort)
+	}
+
+	client, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	sealer, _ := NewUDPMediaSealer(secret, sessionID, UDPMediaDirViewToHost)
+	probes, err := sealer.Seal(UDPMediaProbeFrameID, sessionID, false)
+	if err != nil || len(probes) != 1 {
+		t.Fatalf("seal probe: %v", err)
+	}
+	if _, err := client.WriteToUDP(probes[0], &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(gotPort)}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-confirmedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("fixed-port UDP sender did not confirm probe")
+	}
+	if n, err := sender.SendPFrame(1, 1, bytes.Repeat([]byte{0x99}, 1400)); err != nil || n != 3 {
+		t.Fatalf("expected 3 datagrams on fixed port, got n=%d err=%v", n, err)
+	}
+}
+
 type recordingWriter struct {
 	writes [][]byte
 }

@@ -9,7 +9,7 @@ import (
 
 const (
 	uiLogicalW = 740
-	uiLogicalH = 592
+	uiLogicalH = 648
 )
 
 var (
@@ -31,6 +31,8 @@ const (
 	ctlToggleAwake
 	ctlToggleReusable
 	ctlResetPairing
+	ctlTogglePublic
+	ctlPastePublicIP
 	ctlCopyInvite
 	ctlQuality0
 	ctlQuality1
@@ -93,9 +95,11 @@ type uiTextCmd struct {
 type uiInteractionState struct {
 	Hovered      uiControlID
 	Pressed      uiControlID
-	AddrCopied   bool
-	InviteCopied bool
-	PairingReset bool
+	AddrCopied    bool
+	InviteCopied  bool
+	PairingReset  bool
+	PublicSaved   bool
+	PublicInvalid bool
 }
 
 type uiLayout struct {
@@ -123,6 +127,9 @@ type uiLayout struct {
 	ReusableRow     uiRect
 	ReusableToggle  uiRect
 	ResetPairingBtn uiRect
+	PublicRow       uiRect
+	PublicToggle    uiRect
+	PastePublicBtn  uiRect
 
 	QualityLabel uiRect
 	QualityTrack uiRect
@@ -169,8 +176,8 @@ func computeUILayout(w, h, dpi int, snap HostStatusSnapshot) uiLayout {
 		BadgeBox:  r(152, 18, 96, 20),
 		StatusBox: r(516, 14, 204, 28),
 
-		LeftCard:  r(20, 62, 384, 492),
-		RightCard: r(420, 62, 300, 492),
+		LeftCard:  r(20, 62, 384, 548),
+		RightCard: r(420, 62, 300, 548),
 
 		// Left card internal layout (x: 38..386, width 348)
 		StartStopBtn: r(38, 80, 348, 42),
@@ -186,31 +193,35 @@ func computeUILayout(w, h, dpi int, snap HostStatusSnapshot) uiLayout {
 		ReusableToggle:  r(342, 309, 44, 24),
 		ResetPairingBtn: r(276, 308, 58, 26),
 
-		QualityLabel: r(38, 360, 348, 18),
-		QualityTrack: r(38, 380, 348, 34),
+		PublicRow:      r(38, 354, 348, 46),
+		PublicToggle:   r(342, 365, 44, 24),
+		PastePublicBtn: r(264, 364, 70, 26),
 
-		FPSLabel: r(38, 424, 348, 18),
-		FPSTrack: r(38, 444, 348, 30),
+		QualityLabel: r(38, 416, 348, 18),
+		QualityTrack: r(38, 436, 348, 34),
 
-		CodecLabel: r(38, 484, 348, 18),
-		CodecTrack: r(38, 504, 348, 30),
+		FPSLabel: r(38, 480, 348, 18),
+		FPSTrack: r(38, 500, 348, 30),
+
+		CodecLabel: r(38, 540, 348, 18),
+		CodecTrack: r(38, 560, 348, 30),
 
 		// Right card internal layout (x: 438..702, width 264)
 		RightTitle: r(438, 82, 264, 26),
-		QRCard:     r(458, 134, 224, 224),
-		CopyInvite: r(458, 380, 224, 38),
-		RightNote:  r(438, 444, 264, 28),
-		EmblemBox:  r(480, 164, 180, 140),
+		QRCard:     r(458, 146, 224, 224),
+		CopyInvite: r(458, 392, 224, 38),
+		RightNote:  r(438, 456, 264, 28),
+		EmblemBox:  r(480, 178, 180, 140),
 
 		Metrics: [4]uiRect{
-			r(438, 150, 126, 76),
-			r(576, 150, 126, 76),
-			r(438, 236, 126, 76),
-			r(576, 236, 126, 76),
+			r(438, 162, 126, 76),
+			r(576, 162, 126, 76),
+			r(438, 248, 126, 76),
+			r(576, 248, 126, 76),
 		},
 
-		FooterLeft:  r(22, 562, 420, 22),
-		FooterRight: r(450, 562, 268, 22),
+		FooterLeft:  r(22, 618, 420, 22),
+		FooterRight: r(450, 618, 268, 22),
 	}
 
 	// Address row segments.
@@ -260,7 +271,7 @@ func (l uiLayout) HitTest(x, y int, snap HostStatusSnapshot) uiControlID {
 	if l.StartStopBtn.Contains(x, y) {
 		return ctlStartStop
 	}
-	if l.CopyAddrBtn.Contains(x, y) {
+	if snap.AddressValue != "" && snap.AddressValue != publicHostPlaceholder && l.CopyAddrBtn.Contains(x, y) {
 		return ctlCopyAddr
 	}
 	if snap.CanSwitchAddress && !snap.IsSharing() && l.SwitchBtn.Contains(x, y) {
@@ -278,6 +289,12 @@ func (l uiLayout) HitTest(x, y int, snap HostStatusSnapshot) uiControlID {
 		}
 		if l.ReusableRow.Contains(x, y) {
 			return ctlToggleReusable
+		}
+		if l.PastePublicBtn.Contains(x, y) {
+			return ctlPastePublicIP
+		}
+		if l.PublicRow.Contains(x, y) {
+			return ctlTogglePublic
 		}
 	}
 	if snap.InviteURL != "" && l.CopyInvite.Contains(x, y) {
@@ -498,6 +515,69 @@ func renderUI(canvas *uiCanvas, l uiLayout, snap HostStatusSnapshot, ui uiIntera
 	}
 	canvas.DrawToggle(l.ReusableToggle.X, l.ReusableToggle.Y, l.ReusableToggle.W, l.ReusableToggle.H, snap.Reusable && !snap.RelayMode, !snap.IsSharing() && !snap.RelayMode && ui.Hovered == ctlToggleReusable)
 
+	canvas.FillRect(l.LeftCard.X+p(18), l.PublicRow.Y-p(5), l.LeftCard.W-p(36), 1, colDivider)
+
+	// Toggle 4: Public direct IP (with Paste IP button when idle)
+	publicTextRight := l.PublicToggle.X - p(10)
+	if !snap.IsSharing() && !snap.RelayMode {
+		publicTextRight = l.PastePublicBtn.X - p(8)
+	}
+	publicTitleRect := uiRect{X: l.PublicRow.X, Y: l.PublicRow.Y + p(4), W: publicTextRight - l.PublicRow.X, H: p(20)}
+	publicSubRect := uiRect{X: l.PublicRow.X, Y: l.PublicRow.Y + p(24), W: publicTextRight - l.PublicRow.X, H: p(18)}
+	publicSub := "Private network only (LAN / Tailscale)"
+	publicSubCol := colTextSecondary
+	tcpPort := snap.TCPPort
+	if tcpPort <= 0 {
+		tcpPort = 48732
+	}
+	udpPort := snap.UDPPort
+	if udpPort <= 0 && snap.AllowPublic {
+		udpPort = int(effectiveUDPPort(true, tcpPort, 0))
+	}
+	if snap.RelayMode {
+		publicSub = "Unavailable in relay mode"
+		publicSubCol = colTextMuted
+	} else if snap.AllowPublic {
+		if snap.AddressValue != "" && snap.AddressValue != publicHostPlaceholder {
+			publicSub = fmt.Sprintf("Forward TCP %d + UDP %d · Rate-limited", tcpPort, udpPort)
+			if snap.IsSharing() {
+				publicSubCol = colLive
+			} else {
+				publicSubCol = colAccentTint
+			}
+		} else {
+			publicSub = "Copy your static IP, then click Paste IP"
+			publicSubCol = colAttention
+		}
+	}
+	publicTitleCol := colTextPrimary
+	if snap.RelayMode {
+		publicTitleCol = colTextMuted
+	}
+	addText(publicTitleRect, "Public direct IP", fontLabel, publicTitleCol, alignLeft, true)
+	addText(publicSubRect, publicSub, fontCaption, publicSubCol, alignLeft, true)
+	if !snap.IsSharing() && !snap.RelayMode {
+		pasteBg := colInset
+		pasteCol := colTextSecondary
+		pasteLabel := "Paste IP"
+		if ui.PublicSaved {
+			pasteBg = rgb(20, 42, 28)
+			pasteCol = colLive
+			pasteLabel = "Saved!"
+		} else if ui.PublicInvalid {
+			pasteBg = rgb(42, 28, 16)
+			pasteCol = colAttention
+			pasteLabel = "Invalid"
+		} else if ui.Hovered == ctlPastePublicIP || ui.Pressed == ctlPastePublicIP {
+			pasteBg = colInsetHover
+			pasteCol = colTextPrimary
+		}
+		canvas.FillRoundedRect(l.PastePublicBtn.X, l.PastePublicBtn.Y, l.PastePublicBtn.W, l.PastePublicBtn.H, p(7), pasteBg)
+		canvas.StrokeRoundedRect(l.PastePublicBtn.X, l.PastePublicBtn.Y, l.PastePublicBtn.W, l.PastePublicBtn.H, p(7), colCardBorder)
+		addText(l.PastePublicBtn, pasteLabel, fontPill, pasteCol, alignCenter, true)
+	}
+	canvas.DrawToggle(l.PublicToggle.X, l.PublicToggle.Y, l.PublicToggle.W, l.PublicToggle.H, snap.AllowPublic && !snap.RelayMode, !snap.IsSharing() && !snap.RelayMode && ui.Hovered == ctlTogglePublic)
+
 	canvas.FillRect(l.LeftCard.X+p(18), l.QualityLabel.Y-p(8), l.LeftCard.W-p(36), 1, colDivider)
 
 	// Segmented Quality selector
@@ -699,13 +779,19 @@ func renderUI(canvas *uiCanvas, l uiLayout, snap HostStatusSnapshot, ui uiIntera
 		canvas.DrawPlaceholderQREmblem(l.EmblemBox.X+l.EmblemBox.W/2, l.EmblemBox.Y+l.EmblemBox.H/2, p(74))
 		desc := uiRect{X: l.RightCard.X + p(24), Y: l.EmblemBox.Y + l.EmblemBox.H + p(22), W: l.RightCard.W - p(48), H: p(52)}
 		addText(desc, "Press Start Sharing to create a fresh encrypted pairing QR code.", fontCaption, colTextSecondary, alignCenter, false)
-		addText(l.RightNote, "Private network only · Encrypted TCP", fontCaption, colTextMuted, alignCenter, true)
+		idleNote := "Private network only · Encrypted TCP"
+		if snap.AllowPublic && !snap.RelayMode {
+			idleNote = "Public direct · Forward TCP & UDP"
+		}
+		addText(l.RightNote, idleNote, fontCaption, colTextMuted, alignCenter, true)
 	}
 
 	// Footer
 	footLeft := "Encrypted TCP · Private addresses only"
 	if snap.RelayMode {
 		footLeft = "Encrypted TCP · Relay mode"
+	} else if snap.AllowPublic {
+		footLeft = "Encrypted TCP · Public direct (rate-limited)"
 	}
 	addText(l.FooterLeft, footLeft, fontCaption, colTextMuted, alignLeft, true)
 	footRight := "Log: 8RemoteHost.log"

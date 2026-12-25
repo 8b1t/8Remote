@@ -9,11 +9,14 @@ import (
 // HostPreferences holds non-secret GUI preferences only.
 // Credentials, pairing keys, invites, and AllowInput are never stored here.
 type HostPreferences struct {
-	Reusable  bool   `json:"reusable"`
-	KeepAwake bool   `json:"keepAwake"`
-	Quality   string `json:"quality,omitempty"`
-	FPS       int    `json:"fps,omitempty"`
-	Codec     string `json:"codec,omitempty"`
+	Reusable    bool   `json:"reusable"`
+	KeepAwake   bool   `json:"keepAwake"`
+	AllowPublic bool   `json:"allowPublic,omitempty"`
+	PublicHost  string `json:"publicHost,omitempty"`
+	UDPPort     int    `json:"udpPort,omitempty"`
+	Quality     string `json:"quality,omitempty"`
+	FPS         int    `json:"fps,omitempty"`
+	Codec       string `json:"codec,omitempty"`
 }
 
 func hostPreferencesPath() string {
@@ -42,6 +45,16 @@ func LoadHostPreferences() HostPreferences {
 	if err := json.Unmarshal(data, &loaded); err != nil {
 		return p
 	}
+	if loaded.PublicHost != "" {
+		if norm, ok := normalizePublicHost(loaded.PublicHost); ok {
+			loaded.PublicHost = norm
+		} else {
+			loaded.PublicHost = ""
+		}
+	}
+	if loaded.UDPPort < 0 || loaded.UDPPort > 65535 {
+		loaded.UDPPort = 0
+	}
 	if loaded.Quality != "" {
 		loaded.Quality = normalizeQualityKey(loaded.Quality)
 	}
@@ -58,6 +71,16 @@ func SaveHostPreferences(p HostPreferences) {
 	path := hostPreferencesPath()
 	if path == "" {
 		return
+	}
+	if p.PublicHost != "" {
+		if norm, ok := normalizePublicHost(p.PublicHost); ok {
+			p.PublicHost = norm
+		} else {
+			p.PublicHost = ""
+		}
+	}
+	if p.UDPPort < 0 || p.UDPPort > 65535 {
+		p.UDPPort = 0
 	}
 	if p.Quality != "" {
 		p.Quality = normalizeQualityKey(p.Quality)

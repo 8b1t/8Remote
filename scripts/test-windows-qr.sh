@@ -8,7 +8,7 @@ rm -rf "$build_dir"
 mkdir -p "$build_dir/go" "$build_dir/png" "$build_dir/module-cache"
 trap 'rm -rf "$build_dir"' EXIT
 
-cp windows-host/qr.go windows-host/ui_canvas.go windows-host/ui_layout.go windows-host/session_controller.go "$build_dir/go/"
+cp windows-host/qr.go windows-host/ui_canvas.go windows-host/ui_layout.go windows-host/session_controller.go windows-host/auth_guard.go "$build_dir/go/"
 cat > "$build_dir/go/main.go" <<'GO'
 package main
 
@@ -27,12 +27,15 @@ func presetDimensionsAndBitrate(string, int) (int, int, int, error) { return 192
 func detectLocalIPv4Candidates() ([]string, []string) { return nil, nil }
 func randomBytes(int) ([]byte, error)       { return nil, nil }
 func acceptPrivateViewer(net.Listener) (net.Conn, error) { return nil, nil }
+func acceptPublicViewer(net.Listener, *AuthRateLimiter) (net.Conn, error) { return nil, nil }
 func serveConnection(HostConfig, net.Conn, []byte, string, *WindowsInput, func()) {}
+func serveConnectionWithAuth(HostConfig, net.Conn, []byte, string, *WindowsInput, func()) bool { return false }
 func newPlatformKeepAwake(bool) (*KeepAwake, error) { return &KeepAwake{}, nil }
 type HostConfig struct {
-	HostAddress, RelayAddress, Codec string
-	Port, MaxWidth, MaxHeight, FPS, Bitrate int
-	AllowInput, KeepAwake, Reusable, CLI, ForceH264 bool
+	HostAddress, RelayAddress, Codec, PublicHost string
+	Port, UDPPort, MaxWidth, MaxHeight, FPS, Bitrate int
+	AllowInput, AllowPublic, KeepAwake, Reusable, CLI, ForceH264 bool
+	AuthGuard *AuthRateLimiter
 	AllowInputCheck func() bool
 	OnStreamInfo func(int, int, string)
 	OnFramesSent func(uint64)
@@ -49,11 +52,14 @@ func (m *HostIdentityManager) LoadOrCreate() (PersistentHostIdentity, error) { r
 func (m *HostIdentityManager) Reset() (PersistentHostIdentity, error)        { return PersistentHostIdentity{}, nil }
 func defaultHostIdentityManager() *HostIdentityManager                       { return &HostIdentityManager{} }
 type HostPreferences struct {
-	Reusable  bool
-	KeepAwake bool
-	Quality   string
-	FPS       int
-	Codec     string
+	Reusable    bool
+	KeepAwake   bool
+	AllowPublic bool
+	PublicHost  string
+	UDPPort     int
+	Quality     string
+	FPS         int
+	Codec       string
 }
 func SaveHostPreferences(HostPreferences) {}
 type HostChannel struct{}
@@ -242,10 +248,37 @@ func main() {
 		panic(err)
 	}
 	fmt.Fprintf(manifest, "ui-waiting-reusable\t1\t%s\n", reusablePayload)
+
+	// Verify public direct reusable invite QR from the full Windows GUI waiting screen (RFC 5737 fixture IP).
+	publicPayload := "eightremote://connect?v=1&host=203.0.113.10&port=48732&key=qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqo&persist=12345678-ABCD-4EF0-9123-456789ABCDEF"
+	qrPublic, err := encodeQRMatrix(publicPayload)
+	if err != nil {
+		panic(err)
+	}
+	snapPublic := snapReusable
+	snapPublic.AddressLabel = "Public IP"
+	snapPublic.AddressValue = "203.0.113.10"
+	snapPublic.AllowPublic = true
+	snapPublic.PublicHost = "203.0.113.10"
+	snapPublic.TCPPort = 48732
+	snapPublic.UDPPort = 48733
+	snapPublic.InviteURL = publicPayload
+	snapPublic.QRMatrix = qrPublic
+	canvasP := newUICanvas(uiLogicalW, uiLogicalH)
+	layoutP := computeUILayout(uiLogicalW, uiLogicalH, 96, snapPublic)
+	_ = renderUI(canvasP, layoutP, snapPublic, uiInteractionState{}, 96)
+	pngBytesP, err := canvasP.EncodePNG()
+	if err != nil {
+		panic(err)
+	}
+	if err := os.WriteFile(filepath.Join(outDir, "ui-waiting-public.png"), pngBytesP, 0o600); err != nil {
+		panic(err)
+	}
+	fmt.Fprintf(manifest, "ui-waiting-public\t1\t%s\n", publicPayload)
 }
 GO
 
-(cd "$build_dir/go" && go run main.go qr.go ui_canvas.go ui_layout.go session_controller.go "$build_dir/png")
+(cd "$build_dir/go" && go run main.go qr.go ui_canvas.go ui_layout.go session_controller.go auth_guard.go "$build_dir/png")
 for pbm in "$build_dir/png"/*.pbm; do
     name="$(basename "$pbm" .pbm)"
     sips -s format png "$pbm" --out "$build_dir/png/$name.png" >/dev/null
@@ -292,9 +325,9 @@ struct VerifyWindowsQR {
             }
             if parseInvite {
                 let parsed = try ConnectionInvite.parse(got)
-                if name == "ui-waiting-reusable" {
+                if name == "ui-waiting-reusable" || name == "ui-waiting-public" {
                     guard parsed.persistentID?.uuidString == "12345678-ABCD-4EF0-9123-456789ABCDEF" else {
-                        fputs("FAIL: ui-waiting-reusable missing persistentID\n", stderr)
+                        fputs("FAIL: \(name) missing persistentID\n", stderr)
                         exit(1)
                     }
                 }

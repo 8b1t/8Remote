@@ -286,17 +286,28 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 			udpSenderMu.Unlock()
 			return
 		}
-		sender, port, err := NewUDPMediaSender(cfg.SessionSecret, sessID, peerIP, func(peerPort uint16) {
+		desiredPort := effectiveUDPPort(cfg.AllowPublic, cfg.Port, cfg.UDPPort)
+		sender, port, err := NewUDPMediaSenderOnPort(cfg.SessionSecret, sessID, peerIP, desiredPort, func(peerPort uint16) {
 			udpPeerPort.Store(uint32(peerPort))
 			udpReady.Store(true)
 			forceKeyPending.Store(true)
 			hostLogf("8RUD probe confirmed (peerPort=%d); activating on next TCP IDR keyframe", peerPort)
 		})
+		if err != nil && desiredPort > 0 {
+			hostLogf("Fixed UDP port %d unavailable (%v); falling back to ephemeral port", desiredPort, err)
+			sender, port, err = NewUDPMediaSenderOnPort(cfg.SessionSecret, sessID, peerIP, 0, func(peerPort uint16) {
+				udpPeerPort.Store(uint32(peerPort))
+				udpReady.Store(true)
+				forceKeyPending.Store(true)
+				hostLogf("8RUD probe confirmed (peerPort=%d); activating on next TCP IDR keyframe", peerPort)
+			})
+		}
 		if err != nil {
 			udpSenderMu.Unlock()
 			hostLogf("UDP media listener unavailable (%v); keeping TCP video", err)
 			return
 		}
+		hostLogf("8RUD UDP media listener bound on port %d", port)
 		udpSender = sender
 		udpSenderMu.Unlock()
 		if offer, oerr := EncodeUDPMediaOffer(port, sessID); oerr == nil {

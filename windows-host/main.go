@@ -12,11 +12,13 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 )
 
 type HostConfig struct {
 	HostAddress        string
 	Port               int
+	UDPPort            int
 	MaxWidth           int
 	MaxHeight          int
 	FPS                int
@@ -24,6 +26,8 @@ type HostConfig struct {
 	Profile            string
 	Codec              string
 	AllowInput         bool
+	AllowPublic        bool
+	PublicHost         string
 	KeepAwake          bool
 	Reusable           bool
 	ForceSW            bool
@@ -37,6 +41,7 @@ type HostConfig struct {
 	RelayAddress       string
 	NoQR               bool
 	NoPause            bool
+	AuthGuard          *AuthRateLimiter
 	SessionSecret      []byte
 	TestSecretB64URL   string
 	TestAnnexBPath     string
@@ -124,11 +129,13 @@ func detectLocalIPv4Candidates() (lan []string, tailscale []string) {
 func main() {
 	hostFlag := flag.String("host", "", "Advertised IPv4/IPv6 host address for direct invites (auto-detected if empty)")
 	portFlag := flag.Int("port", 48732, "TCP listen port (1..65535)")
+	udpPortFlag := flag.Int("udp-port", 0, "Optional fixed UDP media port (1..65535; defaults to TCP+1 when --allow-public is set)")
 	qualityFlag := flag.String("quality", "1080p", "Stream preset: 720p, 1080p, 1440p, ipad, native")
 	fpsFlag := flag.Int("fps", 60, "Target frame rate: 30, 60, or 120")
 	bitrateFlag := flag.Int("bitrate", 0, "Optional bitrate override in Mbps (2..48)")
 	profileFlag := flag.String("profile", "high", "H.264 profile: high, main, or base")
 	allowInputFlag := flag.Bool("allow-input", false, "Allow remote mouse/keyboard input from authenticated viewer")
+	allowPublicFlag := flag.Bool("allow-public", false, "Allow direct connections from public IP addresses (rate-limited, opt-in)")
 	keepAwakeFlag := flag.Bool("keep-awake", false, "Keep this PC and its display awake while sharing")
 	reusableFlag := flag.Bool("reusable", false, "Use a reusable pairing identity stored in Windows Credential Manager so viewers can save this host")
 	resetPairingFlag := flag.Bool("reset-pairing", false, "Rotate the saved reusable pairing identity and exit")
@@ -172,6 +179,10 @@ func main() {
 
 	if *portFlag < 1 || *portFlag > 65535 {
 		fmt.Fprintln(os.Stderr, "Error: --port must be 1..65535")
+		os.Exit(2)
+	}
+	if *udpPortFlag < 0 || *udpPortFlag > 65535 {
+		fmt.Fprintln(os.Stderr, "Error: --udp-port must be 0..65535")
 		os.Exit(2)
 	}
 	if *fpsFlag != 30 && *fpsFlag != 60 && *fpsFlag != 120 {
@@ -231,9 +242,20 @@ func main() {
 		}
 	}
 
+	publicHost := ""
+	if *allowPublicFlag && strings.TrimSpace(*hostFlag) != "" {
+		norm, ok := normalizePublicHost(*hostFlag)
+		if !ok {
+			fmt.Fprintln(os.Stderr, "Error: invalid public --host value")
+			os.Exit(2)
+		}
+		publicHost = norm
+	}
+
 	cfg := HostConfig{
 		HostAddress:    strings.TrimSpace(*hostFlag),
 		Port:           *portFlag,
+		UDPPort:        *udpPortFlag,
 		MaxWidth:       maxW,
 		MaxHeight:      maxH,
 		FPS:            *fpsFlag,
@@ -241,6 +263,8 @@ func main() {
 		Profile:        prof,
 		Codec:          codec,
 		AllowInput:     *allowInputFlag,
+		AllowPublic:    *allowPublicFlag && strings.TrimSpace(*relayFlag) == "",
+		PublicHost:     publicHost,
 		KeepAwake:      *keepAwakeFlag,
 		Reusable:       *reusableFlag && strings.TrimSpace(*relayFlag) == "",
 		ForceSW:        *swEncoderFlag,
@@ -263,6 +287,15 @@ func main() {
 		prefs := LoadHostPreferences()
 		if !explicitFlags["reusable"] && cfg.RelayAddress == "" {
 			cfg.Reusable = prefs.Reusable
+		}
+		if !explicitFlags["allow-public"] && cfg.RelayAddress == "" {
+			cfg.AllowPublic = prefs.AllowPublic
+		}
+		if prefs.PublicHost != "" && !explicitFlags["host"] {
+			cfg.PublicHost = prefs.PublicHost
+		}
+		if !explicitFlags["udp-port"] && prefs.UDPPort > 0 {
+			cfg.UDPPort = prefs.UDPPort
 		}
 		if !explicitFlags["keep-awake"] {
 			cfg.KeepAwake = prefs.KeepAwake
@@ -337,12 +370,17 @@ func main() {
 	runDirectHost(cfg, secret, input, awake, sigCh)
 }
 
-func printInvite(inviteURL string, allowInput bool, keepAwake bool, reusable bool, noQR bool) {
+func printInvite(inviteURL string, allowInput bool, keepAwake bool, reusable bool, allowPublic bool, tcpPort int, udpPort uint16, noQR bool) {
+	access := "Private only"
+	if allowPublic {
+		access = fmt.Sprintf("PUBLIC DIRECT (TCP %d / UDP %d, rate-limited)", tcpPort, udpPort)
+	}
 	fmt.Println("================================================================")
-	fmt.Printf("  8Remote Host (Windows) | Remote input: %s | Keep awake: %s | Pairing: %s\n",
+	fmt.Printf("  8Remote Host (Windows) | Remote input: %s | Keep awake: %s | Pairing: %s | Access: %s\n",
 		map[bool]string{true: "ENABLED", false: "OFF (view-only)"}[allowInput],
 		map[bool]string{true: "ON", false: "OFF"}[keepAwake],
-		map[bool]string{true: "REUSABLE (saveable in Viewer)", false: "One-time"}[reusable])
+		map[bool]string{true: "REUSABLE (saveable in Viewer)", false: "One-time"}[reusable],
+		access)
 	fmt.Println("================================================================")
 	if !noQR {
 		if qr, err := RenderTerminalQR(inviteURL); err == nil {
@@ -380,22 +418,41 @@ func runDirectHost(cfg HostConfig, secret []byte, input *WindowsInput, awake *Ke
 	defer ln.Close()
 
 	actualPort := ln.Addr().(*net.TCPAddr).Port
+	cfg.Port = actualPort
+	udpPort := effectiveUDPPort(cfg.AllowPublic, actualPort, cfg.UDPPort)
 	advertised := cfg.HostAddress
 	lanIPs, tsIPs := detectLocalIPv4Candidates()
-	if advertised == "" {
-		switch {
-		case len(tsIPs) > 0:
-			advertised = tsIPs[0]
-		case len(lanIPs) > 0:
-			advertised = lanIPs[0]
-		default:
-			advertised = "127.0.0.1"
+	if cfg.AllowPublic {
+		if advertised == "" {
+			advertised = cfg.PublicHost
 		}
-	}
-	if len(lanIPs) > 0 || len(tsIPs) > 0 {
-		hostLogf("Detected addresses | LAN: %v | Tailscale: %v | listening on 0.0.0.0:%d", lanIPs, tsIPs, actualPort)
+		if norm, ok := normalizePublicHost(advertised); ok {
+			advertised = norm
+			cfg.PublicHost = norm
+		} else {
+			hostLogf("Error: --allow-public requires a valid static public IP or hostname via --host")
+			awake.Release()
+			pauseBeforeExitOnWindows(cfg)
+			os.Exit(2)
+		}
+		cfg.AuthGuard = NewAuthRateLimiter()
+		hostLogf("Listening on 0.0.0.0:%d (public direct enabled, udpPort=%d, rate-limited)", actualPort, udpPort)
 	} else {
-		hostLogf("Listening on 0.0.0.0:%d (advertised=%s)", actualPort, advertised)
+		if advertised == "" {
+			switch {
+			case len(tsIPs) > 0:
+				advertised = tsIPs[0]
+			case len(lanIPs) > 0:
+				advertised = lanIPs[0]
+			default:
+				advertised = "127.0.0.1"
+			}
+		}
+		if len(lanIPs) > 0 || len(tsIPs) > 0 {
+			hostLogf("Detected addresses | LAN: %v | Tailscale: %v | listening on 0.0.0.0:%d", lanIPs, tsIPs, actualPort)
+		} else {
+			hostLogf("Listening on 0.0.0.0:%d (advertised=%s)", actualPort, advertised)
+		}
 	}
 	inv := ConnectionInvite{Host: advertised, Port: uint16(actualPort), Key: secret, PersistentID: persistentID}
 	invURL, err := inv.URL()
@@ -405,7 +462,7 @@ func runDirectHost(cfg HostConfig, secret []byte, input *WindowsInput, awake *Ke
 		pauseBeforeExitOnWindows(cfg)
 		os.Exit(1)
 	}
-	printInvite(invURL, cfg.AllowInput, awake.Active(), cfg.Reusable, cfg.NoQR)
+	printInvite(invURL, cfg.AllowInput, awake.Active(), cfg.Reusable, cfg.AllowPublic, actualPort, udpPort, cfg.NoQR)
 
 	go func() {
 		<-sigCh
@@ -417,22 +474,52 @@ func runDirectHost(cfg HostConfig, secret []byte, input *WindowsInput, awake *Ke
 	}()
 
 	if !cfg.Reusable {
-		conn, err := acceptPrivateViewer(ln)
-		if err != nil {
-			hostLogf("Accept failed: %v", err)
+		if !cfg.AllowPublic {
+			conn, err := acceptPrivateViewer(ln)
+			if err != nil {
+				hostLogf("Accept failed: %v", err)
+				awake.Release()
+				pauseBeforeExitOnWindows(cfg)
+				return
+			}
+			_ = ln.Close() // Accept one viewer for this single-use invite.
+			serveConnection(cfg, conn, secret, "", input, nil)
 			awake.Release()
 			pauseBeforeExitOnWindows(cfg)
 			return
 		}
-		_ = ln.Close() // Accept one viewer for this single-use invite.
-		serveConnection(cfg, conn, secret, "", input, nil)
+		var closeOnce sync.Once
+		for {
+			conn, err := acceptPublicViewer(ln, cfg.AuthGuard)
+			if err != nil {
+				hostLogf("Accept failed: %v", err)
+				break
+			}
+			cfgCopy := cfg
+			origReady := cfg.OnSessionReady
+			cfgCopy.OnSessionReady = func() {
+				closeOnce.Do(func() { _ = ln.Close() })
+				if origReady != nil {
+					origReady()
+				}
+			}
+			if serveConnectionWithAuth(cfgCopy, conn, secret, "", input, nil) {
+				break
+			}
+			input.ReleaseAll()
+		}
 		awake.Release()
 		pauseBeforeExitOnWindows(cfg)
 		return
 	}
 
 	for {
-		conn, err := acceptPrivateViewer(ln)
+		var conn net.Conn
+		if cfg.AllowPublic {
+			conn, err = acceptPublicViewer(ln, cfg.AuthGuard)
+		} else {
+			conn, err = acceptPrivateViewer(ln)
+		}
 		if err != nil {
 			hostLogf("Accept failed: %v", err)
 			break
@@ -517,7 +604,7 @@ func runRelayHost(cfg HostConfig, secret []byte, input *WindowsInput, awake *Kee
 	serveConnection(cfg, conn, secret, prelude, input, func() {
 		if !printed {
 			printed = true
-			printInvite(invURL, cfg.AllowInput, awake.Active(), false, cfg.NoQR)
+			printInvite(invURL, cfg.AllowInput, awake.Active(), false, false, int(relayPort), 0, cfg.NoQR)
 		}
 	})
 	awake.Release()
@@ -525,6 +612,11 @@ func runRelayHost(cfg HostConfig, secret []byte, input *WindowsInput, awake *Kee
 }
 
 func serveConnection(cfg HostConfig, conn net.Conn, secret []byte, relayPrelude string, input *WindowsInput, onRelayWait func()) {
+	_ = serveConnectionWithAuth(cfg, conn, secret, relayPrelude, input, onRelayWait)
+}
+
+func serveConnectionWithAuth(cfg HostConfig, conn net.Conn, secret []byte, relayPrelude string, input *WindowsInput, onRelayWait func()) bool {
+	var authenticated atomic.Bool
 	stopStream := make(chan struct{})
 	var stopOnce sync.Once
 	var mu sync.Mutex
@@ -586,6 +678,10 @@ func serveConnection(cfg HostConfig, conn net.Conn, secret []byte, relayPrelude 
 	ch = NewHostChannel(conn, secret, SessionCallbacks{
 		OnRelayWait: onRelayWait,
 		OnReady: func() {
+			authenticated.Store(true)
+			if cfg.AuthGuard != nil {
+				cfg.AuthGuard.RecordSuccess(conn.RemoteAddr())
+			}
 			hostLogf("Viewer authenticated")
 			if cfg.OnSessionReady != nil {
 				cfg.OnSessionReady()
@@ -722,8 +818,18 @@ func serveConnection(cfg HostConfig, conn net.Conn, secret []byte, relayPrelude 
 			}
 		},
 	})
+	if cfg.AllowPublic {
+		ch.SetHandshakeTimeout(4 * time.Second)
+	}
 	if cfg.OnChannelReady != nil {
 		cfg.OnChannelReady(ch)
 	}
 	ch.Run(relayPrelude)
+	authed := authenticated.Load()
+	if !authed && cfg.AuthGuard != nil {
+		if cfg.AuthGuard.RecordFailure(conn.RemoteAddr(), time.Now()) {
+			hostLogf("Temporarily blocked a source for 15m after repeated authentication failures")
+		}
+	}
+	return authed
 }

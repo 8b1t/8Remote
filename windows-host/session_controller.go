@@ -18,6 +18,8 @@ const (
 	PhaseError
 )
 
+const publicHostPlaceholder = "Not set — click Paste IP"
+
 type HostStatusSnapshot struct {
 	Phase            HostPhase
 	Title            string
@@ -26,6 +28,10 @@ type HostStatusSnapshot struct {
 	AddressValue     string
 	CanSwitchAddress bool
 	UseTailscale     bool
+	AllowPublic      bool
+	PublicHost       string
+	TCPPort          int
+	UDPPort          int
 	RelayMode        bool
 	Quality          string
 	FPS              int
@@ -67,6 +73,10 @@ type HostController struct {
 	lanIPs       []string
 	tailscaleIPs []string
 	useTailscale bool
+	allowPublic  bool
+	publicHost   string
+	udpPort      int
+	authGuard    *AuthRateLimiter
 	explicitHost string
 
 	snap HostStatusSnapshot
@@ -130,6 +140,19 @@ func NewHostController(cfg HostConfig, onChange func()) *HostController {
 	if bitrate <= 0 {
 		_, _, bitrate, _ = presetDimensionsAndBitrate(qKey, fps)
 	}
+	initPublicHost := strings.TrimSpace(cfg.PublicHost)
+	if initPublicHost != "" {
+		if norm, ok := normalizePublicHost(initPublicHost); ok {
+			initPublicHost = norm
+		} else {
+			initPublicHost = ""
+		}
+	}
+	initAllowPublic := cfg.AllowPublic && cfg.RelayAddress == ""
+	initTCPPort := cfg.Port
+	if initTCPPort <= 0 {
+		initTCPPort = 48732
+	}
 	c := &HostController{
 		baseCfg:      cfg,
 		onChange:     onChange,
@@ -138,11 +161,19 @@ func NewHostController(cfg HostConfig, onChange func()) *HostController {
 		lanIPs:       lanIPs,
 		tailscaleIPs: tsIPs,
 		useTailscale: len(tsIPs) > 0,
+		allowPublic:  initAllowPublic,
+		publicHost:   initPublicHost,
+		udpPort:      cfg.UDPPort,
+		authGuard:    NewAuthRateLimiter(),
 		explicitHost: strings.TrimSpace(cfg.HostAddress),
 		snap: HostStatusSnapshot{
 			Phase:       PhaseIdle,
 			Title:       "Ready to share",
 			Subtitle:    "No peer connected",
+			AllowPublic: initAllowPublic,
+			PublicHost:  initPublicHost,
+			TCPPort:     initTCPPort,
+			UDPPort:     int(effectiveUDPPort(initAllowPublic, initTCPPort, cfg.UDPPort)),
 			RelayMode:   cfg.RelayAddress != "",
 			Quality:     qKey,
 			FPS:         fps,
@@ -173,14 +204,40 @@ func (c *HostController) notify() {
 }
 
 func (c *HostController) refreshAddressLocked() {
+	displayTCPPort := c.baseCfg.Port
+	if displayTCPPort <= 0 {
+		displayTCPPort = 48732
+	}
+	c.snap.TCPPort = displayTCPPort
 	if c.baseCfg.RelayAddress != "" {
 		c.snap.RelayMode = true
+		c.snap.AllowPublic = false
+		c.snap.UDPPort = 0
 		c.snap.AddressLabel = "Relay"
 		c.snap.AddressValue = c.baseCfg.RelayAddress
 		c.snap.CanSwitchAddress = false
 		return
 	}
 	c.snap.RelayMode = false
+	if c.allowPublic {
+		c.snap.AllowPublic = true
+		c.snap.PublicHost = c.publicHost
+		c.snap.UDPPort = int(effectiveUDPPort(true, displayTCPPort, c.udpPort))
+		c.snap.CanSwitchAddress = false
+		c.snap.AddressLabel = "Public IP"
+		switch {
+		case c.publicHost != "":
+			c.snap.AddressValue = c.publicHost
+		case c.explicitHost != "":
+			c.snap.AddressValue = c.explicitHost
+		default:
+			c.snap.AddressValue = publicHostPlaceholder
+		}
+		return
+	}
+	c.snap.AllowPublic = false
+	c.snap.PublicHost = c.publicHost
+	c.snap.UDPPort = c.udpPort
 	if c.explicitHost != "" {
 		c.snap.AddressLabel = "Address"
 		c.snap.AddressValue = c.explicitHost
@@ -232,13 +289,48 @@ func (c *HostController) persistPrefsLocked() {
 		return
 	}
 	p := HostPreferences{
-		Reusable:  c.snap.Reusable,
-		KeepAwake: c.snap.KeepAwake,
-		Quality:   c.snap.Quality,
-		FPS:       c.snap.FPS,
-		Codec:     c.snap.Codec,
+		Reusable:    c.snap.Reusable,
+		KeepAwake:   c.snap.KeepAwake,
+		AllowPublic: c.allowPublic,
+		PublicHost:  c.publicHost,
+		UDPPort:     c.udpPort,
+		Quality:     c.snap.Quality,
+		FPS:         c.snap.FPS,
+		Codec:       c.snap.Codec,
 	}
 	go SaveHostPreferences(p)
+}
+
+func (c *HostController) SetAllowPublic(enabled bool) {
+	c.mu.Lock()
+	if c.snap.IsSharing() || c.snap.RelayMode {
+		c.mu.Unlock()
+		return
+	}
+	c.allowPublic = enabled
+	c.refreshAddressLocked()
+	c.persistPrefsLocked()
+	c.mu.Unlock()
+	c.notify()
+}
+
+func (c *HostController) SetPublicHost(raw string) bool {
+	norm, ok := normalizePublicHost(raw)
+	if !ok {
+		return false
+	}
+	c.mu.Lock()
+	if c.snap.IsSharing() || c.snap.RelayMode {
+		c.mu.Unlock()
+		return false
+	}
+	c.publicHost = norm
+	c.allowPublic = true
+	c.refreshAddressLocked()
+	c.persistPrefsLocked()
+	c.mu.Unlock()
+	c.notify()
+	return true
 }
 
 func isReusableFatalReason(reason string) bool {
@@ -454,6 +546,27 @@ func (c *HostController) Start() {
 		bitrate = c.baseCfg.Bitrate
 	}
 	cfg.Bitrate = bitrate
+	cfg.AllowPublic = c.allowPublic && c.baseCfg.RelayAddress == ""
+	cfg.UDPPort = c.udpPort
+	if cfg.AllowPublic {
+		candidate := c.publicHost
+		if candidate == "" {
+			candidate = c.explicitHost
+		}
+		norm, ok := normalizePublicHost(candidate)
+		if !ok {
+			c.snap.Phase = PhaseError
+			c.snap.Title = "Public IP required"
+			c.snap.Subtitle = "Paste your static public IP"
+			c.snap.ErrorMessage = "Copy your static public IP and click Paste IP (or pass --host)."
+			c.mu.Unlock()
+			c.notify()
+			return
+		}
+		advertised = norm
+		cfg.PublicHost = norm
+		cfg.AuthGuard = c.authGuard
+	}
 	cfg.HostAddress = advertised
 	cfg.Reusable = c.snap.Reusable && c.baseCfg.RelayAddress == ""
 	cfg.AllowInputCheck = func() bool { return c.allowInput.Load() }
@@ -592,6 +705,8 @@ func (c *HostController) runDirectSession(gen uint64, cfg HostConfig, secret []b
 	defer func() { _ = ln.Close() }()
 
 	actualPort := ln.Addr().(*net.TCPAddr).Port
+	cfg.Port = actualPort
+	udpPort := effectiveUDPPort(cfg.AllowPublic, actualPort, cfg.UDPPort)
 	inv := ConnectionInvite{Host: advertised, Port: uint16(actualPort), Key: secret, PersistentID: persistentID}
 	invURL, err := inv.URL()
 	if err != nil {
@@ -603,11 +718,17 @@ func (c *HostController) runDirectSession(gen uint64, cfg HostConfig, secret []b
 		hostLogf("QR encode error: %v", err)
 	}
 	subtitle := fmt.Sprintf("Port %d · Private addresses only", actualPort)
-	if cfg.Reusable {
+	if cfg.AllowPublic {
+		if cfg.Reusable {
+			subtitle = fmt.Sprintf("TCP %d · UDP %d · Reusable · Public", actualPort, udpPort)
+		} else {
+			subtitle = fmt.Sprintf("TCP %d · UDP %d · Public direct", actualPort, udpPort)
+		}
+	} else if cfg.Reusable {
 		subtitle = fmt.Sprintf("Port %d · Reusable · Private only", actualPort)
 	}
-	hostLogf("GUI listening on 0.0.0.0:%d (quality=%dx%d fps=%d codec=%s bitrate=%dMbps keepAwake=%v reusable=%v)",
-		actualPort, cfg.MaxWidth, cfg.MaxHeight, cfg.FPS, cfg.Codec, cfg.Bitrate/1_000_000, c.Snapshot().KeepAwakeActive, cfg.Reusable)
+	hostLogf("GUI listening on 0.0.0.0:%d (quality=%dx%d fps=%d codec=%s bitrate=%dMbps keepAwake=%v reusable=%v allowPublic=%v udpPort=%d)",
+		actualPort, cfg.MaxWidth, cfg.MaxHeight, cfg.FPS, cfg.Codec, cfg.Bitrate/1_000_000, c.Snapshot().KeepAwakeActive, cfg.Reusable, cfg.AllowPublic, udpPort)
 
 	c.mu.Lock()
 	if c.runGen != gen {
@@ -617,35 +738,74 @@ func (c *HostController) runDirectSession(gen uint64, cfg HostConfig, secret []b
 	c.snap.Phase = PhaseWaiting
 	c.snap.Title = "Waiting for viewer"
 	c.snap.Subtitle = subtitle
+	c.snap.TCPPort = actualPort
+	c.snap.UDPPort = int(udpPort)
 	c.snap.InviteURL = invURL
 	c.snap.QRMatrix = qrMatrix
 	c.mu.Unlock()
 	c.notify()
 
 	if !cfg.Reusable {
-		conn, err := acceptPrivateViewer(ln)
-		if err != nil {
-			c.mu.Lock()
-			stopped := c.runGen != gen
-			c.mu.Unlock()
-			if stopped {
+		if !cfg.AllowPublic {
+			conn, err := acceptPrivateViewer(ln)
+			if err != nil {
+				c.mu.Lock()
+				stopped := c.runGen != gen
+				c.mu.Unlock()
+				if stopped {
+					return
+				}
+				c.finishError(gen, "Listener closed: "+err.Error())
 				return
 			}
-			c.finishError(gen, "Listener closed: "+err.Error())
-			return
-		}
-		_ = ln.Close()
-		c.mu.Lock()
-		if c.runGen != gen {
+			_ = ln.Close()
+			c.mu.Lock()
+			if c.runGen != gen {
+				c.mu.Unlock()
+				_ = conn.Close()
+				return
+			}
+			c.activeLn = nil
 			c.mu.Unlock()
-			_ = conn.Close()
+
+			c.serveGUI(gen, cfg, conn, secret, "", nil, false, "", nil, "")
 			return
 		}
-		c.activeLn = nil
-		c.mu.Unlock()
+		var closeOnce sync.Once
+		for {
+			conn, err := acceptPublicViewer(ln, c.authGuard)
+			if err != nil {
+				c.mu.Lock()
+				stopped := c.runGen != gen
+				c.mu.Unlock()
+				if stopped {
+					return
+				}
+				c.finishError(gen, "Listener closed: "+err.Error())
+				return
+			}
+			c.mu.Lock()
+			if c.runGen != gen {
+				c.mu.Unlock()
+				_ = conn.Close()
+				return
+			}
+			c.mu.Unlock()
 
-		c.serveGUI(gen, cfg, conn, secret, "", nil, false, "", nil, "")
-		return
+			fatal := c.serveGUIWithListenerClose(gen, cfg, conn, secret, "", nil, false, invURL, qrMatrix, subtitle, func() {
+				closeOnce.Do(func() {
+					_ = ln.Close()
+					c.mu.Lock()
+					if c.runGen == gen {
+						c.activeLn = nil
+					}
+					c.mu.Unlock()
+				})
+			})
+			if fatal {
+				return
+			}
+		}
 	}
 
 	var busy atomic.Bool
@@ -656,7 +816,13 @@ func (c *HostController) runDirectSession(gen uint64, cfg HostConfig, secret []b
 
 	go func() {
 		for {
-			conn, err := acceptPrivateViewer(ln)
+			var conn net.Conn
+			var err error
+			if cfg.AllowPublic {
+				conn, err = acceptPublicViewer(ln, c.authGuard)
+			} else {
+				conn, err = acceptPrivateViewer(ln)
+			}
 			if err != nil {
 				acceptErrCh <- err
 				return
@@ -788,6 +954,10 @@ func (c *HostController) runRelaySession(gen uint64, cfg HostConfig, secret []by
 }
 
 func (c *HostController) serveGUI(gen uint64, cfg HostConfig, conn net.Conn, secret []byte, relayPrelude string, onRelayWait func(), reusable bool, waitInviteURL string, waitQR [][]bool, waitSubtitle string) bool {
+	return c.serveGUIWithListenerClose(gen, cfg, conn, secret, relayPrelude, onRelayWait, reusable, waitInviteURL, waitQR, waitSubtitle, nil)
+}
+
+func (c *HostController) serveGUIWithListenerClose(gen uint64, cfg HostConfig, conn net.Conn, secret []byte, relayPrelude string, onRelayWait func(), reusable bool, waitInviteURL string, waitQR [][]bool, waitSubtitle string, onAuthenticated func()) bool {
 	c.mu.Lock()
 	if c.runGen != gen {
 		c.mu.Unlock()
@@ -798,6 +968,9 @@ func (c *HostController) serveGUI(gen uint64, cfg HostConfig, conn net.Conn, sec
 
 	var closeReason string
 	cfg.OnSessionReady = func() {
+		if onAuthenticated != nil {
+			onAuthenticated()
+		}
 		c.mu.Lock()
 		if c.runGen != gen {
 			c.mu.Unlock()
@@ -815,7 +988,7 @@ func (c *HostController) serveGUI(gen uint64, cfg HostConfig, conn net.Conn, sec
 		closeReason = reason
 	}
 
-	serveConnection(cfg, conn, secret, relayPrelude, c.input, onRelayWait)
+	authenticated := serveConnectionWithAuth(cfg, conn, secret, relayPrelude, c.input, onRelayWait)
 	c.input.ReleaseAll()
 
 	c.mu.Lock()
@@ -829,10 +1002,15 @@ func (c *HostController) serveGUI(gen uint64, cfg HostConfig, conn net.Conn, sec
 	c.snap.StreamHeight = 0
 	c.snap.EncoderSummary = ""
 	c.snap.FramesSent = 0
-	fatal := !reusable || isReusableFatalReason(closeReason)
-	if reusable && !fatal {
+	keepWaiting := reusable || (cfg.AllowPublic && !authenticated)
+	fatal := !keepWaiting || isReusableFatalReason(closeReason)
+	if keepWaiting && !fatal {
 		if closeReason != "" {
-			hostLogf("Reusable session ended (%s)", closeReason)
+			if reusable {
+				hostLogf("Reusable session ended (%s)", closeReason)
+			} else {
+				hostLogf("Unauthenticated public attempt ended (%s); continuing to wait", closeReason)
+			}
 		}
 		c.snap.Phase = PhaseWaiting
 		c.snap.Title = "Waiting for viewer"

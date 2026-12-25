@@ -239,6 +239,10 @@ type UDPMediaSender struct {
 }
 
 func NewUDPMediaSender(secret, sessionID []byte, expectedPeerIP net.IP, onConfirmed func(peerPort uint16)) (*UDPMediaSender, uint16, error) {
+	return NewUDPMediaSenderOnPort(secret, sessionID, expectedPeerIP, 0, onConfirmed)
+}
+
+func NewUDPMediaSenderOnPort(secret, sessionID []byte, expectedPeerIP net.IP, bindPort uint16, onConfirmed func(peerPort uint16)) (*UDPMediaSender, uint16, error) {
 	if expectedPeerIP == nil || len(sessionID) != 16 {
 		return nil, 0, errors.New("invalid UDP sender parameters")
 	}
@@ -260,7 +264,7 @@ func NewUDPMediaSender(secret, sessionID []byte, expectedPeerIP net.IP, onConfir
 		network = "udp6"
 		bindIP = net.IPv6zero
 	}
-	conn, err := net.ListenUDP(network, &net.UDPAddr{IP: bindIP, Port: 0})
+	conn, err := net.ListenUDP(network, &net.UDPAddr{IP: bindIP, Port: int(bindPort)})
 	if err != nil {
 		return nil, 0, err
 	}

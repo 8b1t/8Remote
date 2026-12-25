@@ -311,6 +311,52 @@ func TestWrappedSocketErrorLosesItsAddresses(t *testing.T) {
 	}
 }
 
+func TestPublicAcceptAllowsPublicAndRefusesBannedOrThrottledWithoutLoggingIP(t *testing.T) {
+	readLog := captureHostLog(t)
+	guard := NewAuthRateLimiter()
+	now := time.Now()
+	bannedAddr := tcpSource(t, "203.0.113.50", 62001)
+	for i := 0; i < authGuardMaxFailures; i++ {
+		guard.RecordFailure(bannedAddr, now)
+	}
+	bannedConn := &sourceConn{remote: bannedAddr}
+	allowedConn := &sourceConn{remote: tcpSource(t, "203.0.113.10", 62002)}
+	ln := &scriptedListener{conns: []net.Conn{bannedConn, allowedConn}}
+
+	conn, err := acceptPublicViewer(ln, guard)
+	if err != nil {
+		t.Fatalf("acceptPublicViewer stopped waiting: %v", err)
+	}
+	if conn != allowedConn {
+		t.Fatalf("unexpected accepted connection: %v", conn.RemoteAddr())
+	}
+	if !bannedConn.closed || bannedConn.used != 0 {
+		t.Fatalf("banned connection should be closed unread: closed=%v used=%d", bannedConn.closed, bannedConn.used)
+	}
+	if allowedConn.closed || allowedConn.used != 0 {
+		t.Fatalf("allowed connection should remain open and unread")
+	}
+
+	// Verify refusal logs are bounded and contain no IP or port.
+	conns := make([]net.Conn, 0, 51)
+	for i := 0; i < 50; i++ {
+		conns = append(conns, &sourceConn{remote: tcpSource(t, "203.0.113.50", 63000+i)})
+	}
+	conns = append(conns, &sourceConn{remote: tcpSource(t, "198.51.100.77", 64000)})
+	if _, err := acceptPublicViewer(&scriptedListener{conns: conns}, guard); err != nil {
+		t.Fatalf("acceptPublicViewer failed after refusals: %v", err)
+	}
+	log := readLog()
+	if got := strings.Count(strings.ToLower(log), "refused"); got != maxLoggedRefusals+1 {
+		t.Errorf("expected %d logged refusals across both waits, got %d:\n%s", maxLoggedRefusals+1, got, log)
+	}
+	for _, secretText := range []string{"203.0.113.50", "203.0.113.10", "198.51.100.77", "6200", "6300", "6400"} {
+		if strings.Contains(log, secretText) {
+			t.Errorf("public accept log leaked %q:\n%s", secretText, log)
+		}
+	}
+}
+
 // runTestViewer connects as a Viewer, completes the handshake, sends Ready and then
 // Disconnect, and reads until the host closes the connection.
 func runTestViewer(hostAddr string, secret []byte, localAddr chan<- net.Addr) error {
