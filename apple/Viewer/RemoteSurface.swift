@@ -606,12 +606,14 @@ final class PointerButtonGestureRecognizer: UIGestureRecognizer {
 struct GCScrollAxisNormalizer {
     private var sawZero = true
     private var lastNonZeroAt: CFTimeInterval = 0
+    private var lastNotchAt: CFTimeInterval = 0
     private var accum: Double = 0
     private var lastSign: Int = 0
 
     mutating func reset() {
         sawZero = true
         lastNonZeroAt = 0
+        lastNotchAt = 0
         accum = 0
         lastSign = 0
     }
@@ -630,24 +632,27 @@ struct GCScrollAxisNormalizer {
         if sign != lastSign {
             accum = 0
             sawZero = true
+            lastNotchAt = 0
             lastSign = sign
         }
         let mag = abs(v)
-        if mag >= 1.0 {
+        if sawZero || dt > 0.070 {
             sawZero = false
             accum = 0
-            return Double(sign) * max(1.0, mag.rounded()) * 10.0
-        }
-        if sawZero || dt > 0.030 || mag >= 0.10 {
-            sawZero = false
-            accum = 0
+            lastNotchAt = now
             return Double(sign) * 10.0
         }
         accum += mag
-        let notches = floor((accum + 1e-6) / 0.08)
-        if notches >= 1.0 {
-            accum = max(0, accum - notches * 0.08)
-            return Double(sign) * notches * 10.0
+        let sinceNotch = lastNotchAt > 0 ? max(0, now - lastNotchAt) : 1.0
+        if sinceNotch >= 0.045 && accum >= 20.0 {
+            accum = 0
+            lastNotchAt = now
+            return Double(sign) * 10.0
+        }
+        if sinceNotch >= 0.050 && mag >= 0.5 && mag <= 5.0 {
+            accum = 0
+            lastNotchAt = now
+            return Double(sign) * 10.0
         }
         return 0
     }
@@ -655,7 +660,7 @@ struct GCScrollAxisNormalizer {
     static func scaleDiscretePanDelta(_ raw: CGFloat) -> Double {
         let v = Double(raw)
         guard v.isFinite, v != 0 else { return 0 }
-        let notches = max(1.0, (abs(v) / 10.0).rounded())
+        let notches = min(6.0, max(1.0, (abs(v) / 5.0).rounded()))
         return (v > 0 ? 10.0 : -10.0) * notches
     }
 }
@@ -1029,9 +1034,8 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate, UIPointerInte
     }
 
     private func updateGCMouseHandlers() {
-        let scrollActive = !panning && window != nil && session?.connected == true
-        let moveActive = relativeMouseMode && scrollActive
-        let buttonActive = moveActive && pointerLockActive
+        let moveActive = relativeMouseMode && !panning && window != nil && session?.connected == true
+        let lockedActive = moveActive && pointerLockActive
         var mice: [GCMouse] = []
         var seenMice: Set<ObjectIdentifier> = []
         for mouse in GCMouse.mice() {
@@ -1042,7 +1046,7 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate, UIPointerInte
         }
         let mouseCountChanged = diagLastGCMouseCount != mice.count
         diagLastGCMouseCount = mice.count
-        if !scrollActive {
+        if !moveActive {
             for mouse in mice {
                 mouse.mouseInput?.mouseMovedHandler = nil
                 mouse.mouseInput?.leftButton.pressedChangedHandler = nil
@@ -1062,76 +1066,80 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate, UIPointerInte
             gcLastScrollEventAt = 0
             gcDeltaLock.unlock()
             releaseGCHeldButtons()
+            if mouseCountChanged {
+                publishScrollDiagnostic()
+            }
             return
         }
-        if !moveActive {
+        if !lockedActive {
             gcDeltaLock.lock()
-            gcPendingDX = 0
-            gcPendingDY = 0
-            gcDrainScheduled = false
+            gcScrollNormX.reset()
+            gcScrollNormY.reset()
+            gcPendingScrollDX = 0
+            gcPendingScrollDY = 0
+            gcScrollDrainScheduled = false
+            gcLastScrollEventAt = 0
             gcDeltaLock.unlock()
         }
         for mouse in mice {
             guard let input = mouse.mouseInput else { continue }
-            if moveActive {
-                input.mouseMovedHandler = { [weak self] _, deltaX, deltaY in
-                    guard let self else { return }
-                    let schedule: Bool
-                    self.gcDeltaLock.lock()
-                    self.gcPendingDX += Double(deltaX)
-                    // GameController reports +Y up; Win32 SendInput relative mouse uses +Y down.
-                    self.gcPendingDY += Double(-deltaY)
-                    if !self.gcDrainScheduled {
-                        self.gcDrainScheduled = true
-                        schedule = true
-                    } else {
-                        schedule = false
-                    }
-                    self.gcDeltaLock.unlock()
-                    if schedule {
-                        DispatchQueue.main.async { [weak self] in self?.drainGCMouseDeltas() }
-                    }
-                }
-            } else {
-                input.mouseMovedHandler = nil
-            }
-            input.scroll.valueChangedHandler = { [weak self] _, xValue, yValue in
+            input.mouseMovedHandler = { [weak self] _, deltaX, deltaY in
                 guard let self else { return }
-                let now = CACurrentMediaTime()
                 let schedule: Bool
                 self.gcDeltaLock.lock()
-                if xValue != 0 || yValue != 0 {
-                    self.diagGCScrollCount += 1
-                    self.diagLastGCX = xValue
-                    self.diagLastGCY = yValue
-                }
-                let dx = self.gcScrollNormX.process(xValue, at: now)
-                let dy = self.gcScrollNormY.process(yValue, at: now)
-                if dx != 0 || dy != 0 {
-                    self.gcPendingScrollDX += dx
-                    self.gcPendingScrollDY += dy
-                    if !self.gcScrollDrainScheduled {
-                        self.gcScrollDrainScheduled = true
-                        schedule = true
-                    } else {
-                        schedule = false
-                    }
-                } else if xValue != 0 || yValue != 0 {
-                    if !self.gcScrollDrainScheduled {
-                        self.gcScrollDrainScheduled = true
-                        schedule = true
-                    } else {
-                        schedule = false
-                    }
+                self.gcPendingDX += Double(deltaX)
+                // GameController reports +Y up; Win32 SendInput relative mouse uses +Y down.
+                self.gcPendingDY += Double(-deltaY)
+                if !self.gcDrainScheduled {
+                    self.gcDrainScheduled = true
+                    schedule = true
                 } else {
                     schedule = false
                 }
                 self.gcDeltaLock.unlock()
                 if schedule {
-                    DispatchQueue.main.async { [weak self] in self?.drainGCMouseScroll() }
+                    DispatchQueue.main.async { [weak self] in self?.drainGCMouseDeltas() }
                 }
             }
-            if buttonActive {
+            if lockedActive {
+                input.scroll.valueChangedHandler = { [weak self] _, xValue, yValue in
+                    guard let self else { return }
+                    let now = CACurrentMediaTime()
+                    let schedule: Bool
+                    self.gcDeltaLock.lock()
+                    if xValue != 0 || yValue != 0 {
+                        self.diagGCScrollCount += 1
+                        self.diagLastGCX = xValue
+                        self.diagLastGCY = yValue
+                    }
+                    // On iPadOS GameController, GCMouseInput.scroll reports vertical wheel movement on xValue
+                    // and horizontal wheel movement on yValue.
+                    let dx = self.gcScrollNormX.process(yValue, at: now)
+                    let dy = self.gcScrollNormY.process(xValue, at: now)
+                    if dx != 0 || dy != 0 {
+                        self.gcPendingScrollDX += dx
+                        self.gcPendingScrollDY += dy
+                        if !self.gcScrollDrainScheduled {
+                            self.gcScrollDrainScheduled = true
+                            schedule = true
+                        } else {
+                            schedule = false
+                        }
+                    } else if xValue != 0 || yValue != 0 {
+                        if !self.gcScrollDrainScheduled {
+                            self.gcScrollDrainScheduled = true
+                            schedule = true
+                        } else {
+                            schedule = false
+                        }
+                    } else {
+                        schedule = false
+                    }
+                    self.gcDeltaLock.unlock()
+                    if schedule {
+                        DispatchQueue.main.async { [weak self] in self?.drainGCMouseScroll() }
+                    }
+                }
                 input.leftButton.pressedChangedHandler = { [weak self] _, _, pressed in
                     DispatchQueue.main.async { self?.handleGCMouseButton(0, pressed: pressed) }
                 }
@@ -1142,6 +1150,7 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate, UIPointerInte
                     DispatchQueue.main.async { self?.handleGCMouseButton(2, pressed: pressed) }
                 }
             } else {
+                input.scroll.valueChangedHandler = nil
                 input.leftButton.pressedChangedHandler = nil
                 input.rightButton?.pressedChangedHandler = nil
                 input.middleButton?.pressedChangedHandler = nil
@@ -1171,7 +1180,8 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate, UIPointerInte
         gcPendingScrollDY = 0
         gcScrollDrainScheduled = false
         gcDeltaLock.unlock()
-        guard !panning, session?.connected == true, window != nil, !hasLocalTextResponder(),
+        guard relativeMouseMode, pointerLockActive, !panning, session?.connected == true,
+              window != nil, !hasLocalTextResponder(),
               dx != 0 || dy != 0 else {
             publishScrollDiagnostic()
             return
@@ -1179,13 +1189,7 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate, UIPointerInte
         gcDeltaLock.lock()
         gcLastScrollEventAt = CACurrentMediaTime()
         gcDeltaLock.unlock()
-        let sent: Bool
-        if relativeMouseMode {
-            sent = session?.relativeScroll(dx: dx, dy: dy, modifiers: currentHeldKeyboardModifierFlags()) == true
-        } else {
-            sent = session?.scroll(dx: dx, dy: dy, at: trackpadCursor, modifiers: currentHeldKeyboardModifierFlags()) == true
-        }
-        if sent {
+        if session?.relativeScroll(dx: dx, dy: dy, modifiers: currentHeldKeyboardModifierFlags()) == true {
             diagScrollSentCount += 1
         }
         publishScrollDiagnostic()
