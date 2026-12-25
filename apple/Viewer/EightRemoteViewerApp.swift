@@ -2670,6 +2670,7 @@ private struct ViewerSessionView: View {
                     }
                 }
                 #endif
+                .persistentSystemOverlays(platform.relativeMouseMode ? .hidden : .automatic)
                 #else
                 RemoteSurface(session: session, renderer: renderer, panning: panning)
                 #endif

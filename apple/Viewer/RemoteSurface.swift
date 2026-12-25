@@ -284,12 +284,16 @@ private let usesOpaqueRendering = ProcessInfo.processInfo.environment["EIGHTREMO
 private enum PointerLockSwizzle {
     weak static var activeRemoteVC: RemoteSurfaceViewController?
     private static var swizzledClasses: Set<ObjectIdentifier> = []
+    private static var swizzledPrefersClasses: Set<ObjectIdentifier> = []
 
     static func installIfNeeded(for vc: UIViewController? = nil) {
         swizzle(UIViewController.self)
+        swizzlePrefersPointerLocked(UIViewController.self)
         var current = vc
         while let node = current {
-            swizzle(type(of: node))
+            let cls: AnyClass = type(of: node)
+            swizzle(cls)
+            swizzlePrefersPointerLocked(cls)
             current = node.parent
         }
     }
@@ -321,6 +325,37 @@ private enum PointerLockSwizzle {
                     }
                 }
                 typealias Fn = @convention(c) (UIViewController, Selector) -> UIViewController?
+                let fn = unsafeBitCast(existingIMP, to: Fn.self)
+                return fn(vc, selector)
+            }
+        }
+        method_setImplementation(method, imp_implementationWithBlock(block))
+    }
+
+    private static func swizzlePrefersPointerLocked(_ cls: AnyClass) {
+        if cls === RemoteSurfaceViewController.self { return }
+        let classID = ObjectIdentifier(cls)
+        guard !swizzledPrefersClasses.contains(classID) else { return }
+        let selector = #selector(getter: UIViewController.prefersPointerLocked)
+        guard let method = class_getInstanceMethod(cls, selector) else { return }
+        let existingIMP = method_getImplementation(method)
+        if let superCls = class_getSuperclass(cls),
+           let superMethod = class_getInstanceMethod(superCls, selector),
+           method_getImplementation(superMethod) == existingIMP {
+            swizzledPrefersClasses.insert(classID)
+            return
+        }
+        swizzledPrefersClasses.insert(classID)
+        let block: @convention(block) (UIViewController) -> Bool = { vc in
+            MainActor.assumeIsolated {
+                if !(vc is RemoteSurfaceViewController),
+                   let active = Self.activeRemoteVC,
+                   active.pointerLockRequested,
+                   let window = active.viewIfLoaded?.window,
+                   window === vc.viewIfLoaded?.window {
+                    return true
+                }
+                typealias Fn = @convention(c) (UIViewController, Selector) -> Bool
                 let fn = unsafeBitCast(existingIMP, to: Fn.self)
                 return fn(vc, selector)
             }
@@ -395,7 +430,7 @@ final class RemoteSurfaceViewController: UIViewController {
         pointerLockRequested
     }
 
-    func refreshPointerLock() {
+    private func applyNeedsPointerLockUpdate() {
         PointerLockSwizzle.installIfNeeded(for: view.window?.rootViewController)
         PointerLockSwizzle.installIfNeeded(for: self)
         setNeedsUpdateOfPrefersPointerLocked()
@@ -405,7 +440,17 @@ final class RemoteSurfaceViewController: UIViewController {
             current = vc.parent
         }
         view.window?.rootViewController?.setNeedsUpdateOfPrefersPointerLocked()
+    }
+
+    func refreshPointerLock() {
+        applyNeedsPointerLockUpdate()
+        DispatchQueue.main.async { [weak self] in
+            self?.applyNeedsPointerLockUpdate()
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self] in
+            self?.videoView.syncPointerLockState()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.20) { [weak self] in
             self?.videoView.syncPointerLockState()
         }
     }
@@ -495,6 +540,7 @@ struct RemoteSurface: UIViewControllerRepresentable {
         view.resignKeyboardFocus(keyboardResignRequest)
         view.requestKeyboardFocus(keyboardFocusRequest)
         controller.pointerLockRequested = pointerLockRequested
+        view.invalidatePointerStyleIfNeeded()
         view.syncPointerLockState()
     }
 }
@@ -556,7 +602,7 @@ final class PointerButtonGestureRecognizer: UIGestureRecognizer {
     }
 }
 
-final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate {
+final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate, UIPointerInteractionDelegate {
     private weak var session: ViewerSession?
     private var drag: (button: Int, point: CGPoint)?
     /// A trackpad or mouse button held since its physical press, bound to the
@@ -575,6 +621,8 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate {
     private var trackpadMode = false
     private var relativeMouseMode = false
     private var pointerLockActive = false
+    private var pointerInteraction: UIPointerInteraction?
+    private var lastHiddenPointerStyle = false
     private var isHoveringVideo = false
     private var lastGCMouseMoveAt: CFTimeInterval = 0
     private var lastGCMouseScrollAt: CFTimeInterval = 0
@@ -781,6 +829,33 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate {
         pinchImage.delegate = self
         pinchZoomGesture = pinchImage
         addGestureRecognizer(pinchImage)
+
+        let interaction = UIPointerInteraction(delegate: self)
+        addInteraction(interaction)
+        self.pointerInteraction = interaction
+    }
+
+    private var shouldHideSystemPointer: Bool {
+        !panning && session?.connected == true && (relativeMouseMode || session?.cursorModel.hostHidesCursor == true)
+    }
+
+    func invalidatePointerStyleIfNeeded() {
+        let desired = shouldHideSystemPointer
+        if desired != lastHiddenPointerStyle {
+            lastHiddenPointerStyle = desired
+            pointerInteraction?.invalidate()
+        }
+    }
+
+    func pointerInteraction(_ interaction: UIPointerInteraction,
+                            regionFor request: UIPointerRegionRequest,
+                            defaultRegion: UIPointerRegion) -> UIPointerRegion? {
+        defaultRegion
+    }
+
+    func pointerInteraction(_ interaction: UIPointerInteraction,
+                            styleFor region: UIPointerRegion) -> UIPointerStyle? {
+        shouldHideSystemPointer ? UIPointerStyle.hidden() : nil
     }
 
     func updateControls(panning: Bool, trackpadMode: Bool, relativeMouseMode: Bool, controlsHidden: Bool, zoom: Double) {
@@ -803,6 +878,7 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate {
             gcDeltaLock.unlock()
             releaseGCHeldButtons()
         }
+        let enteredRelative = !self.relativeMouseMode && relativeMouseMode
         self.controlsHidden = controlsHidden
         self.zoom = zoom
         self.trackpadMode = trackpadMode
@@ -810,6 +886,7 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate {
         avSurface?.layout(in: bounds)
         if VideoRenderer.usesAVRenderer, !VideoRenderer.allowsAVInput {
             self.panning = panning
+            invalidatePointerStyleIfNeeded()
             updateGCMouseHandlers()
             updateGCKeyboardHandler()
             return
@@ -820,6 +897,12 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate {
             self.panning = panning
             for gesture in remoteGestures { gesture.isEnabled = !panning }
             for gesture in localGestures { gesture.isEnabled = panning }
+        }
+        invalidatePointerStyleIfNeeded()
+        if enteredRelative {
+            ensureFirstResponder()
+            pointerInteraction?.invalidate()
+            onRequestPointerLockRefresh?()
         }
         updateGCMouseHandlers()
         updateGCKeyboardHandler()
@@ -835,6 +918,7 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate {
             pointerLockActive = locked
             onPointerLockChanged?(locked)
         }
+        pointerInteraction?.invalidate()
         updateGCMouseHandlers()
     }
 
