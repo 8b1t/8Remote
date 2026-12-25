@@ -29,6 +29,7 @@ type SessionCallbacks struct {
 	OnGamepadReq        func()
 	OnGamepadState      func(GamepadState)
 	OnGamepadReleaseAll func()
+	OnTelemetryReq      func()
 	OnDecodedACK        func(timestampUs uint64)
 	OnDisconnect        func(reason string)
 }
@@ -252,6 +253,7 @@ func (c *HostChannel) Run(relayPrelude string) {
 	admittedUDPInputReq := false
 	admittedAudioReq := false
 	admittedGamepadReq := false
+	admittedTelemetryReq := false
 	for {
 		if !readyReceived {
 			_ = c.conn.SetReadDeadline(time.Now().Add(c.getHandshakeTimeout()))
@@ -317,6 +319,9 @@ func (c *HostChannel) Run(relayPrelude string) {
 			} else if !admittedGamepadReq && IsGamepadRequest(body) && c.cb.OnGamepadReq != nil {
 				admittedGamepadReq = true
 				c.cb.OnGamepadReq()
+			} else if !admittedTelemetryReq && IsHostTelemetryRequest(body) && c.cb.OnTelemetryReq != nil {
+				admittedTelemetryReq = true
+				c.cb.OnTelemetryReq()
 			}
 			// Enqueue pong non-blockingly so TCP writes never stall decoded-ACK reads.
 			cp := append([]byte(nil), body...)

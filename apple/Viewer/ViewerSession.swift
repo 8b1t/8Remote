@@ -59,7 +59,12 @@ final class ViewerSession: ObservableObject {
     @Published private(set) var udpDropDecode = 0
     @Published private(set) var udpKeyframeReqCount = 0
     @Published private(set) var tcpKeyframeCount = 0
+    @Published private(set) var hostTelemetry: HostTelemetrySample?
     @Published private(set) var scrollDiag: String = ""
+    private var mouseEventsThisWindow = 0
+    private var lastPipelineCounters = PipelineCounters()
+    private let pipelineRecorder = LivePipelineRecorder()
+    private var pipelineStartUptime: TimeInterval = 0
     let cursorModel = LocalCursorModel()
     var tracksLocalCursor = false
     @Published private(set) var viewportRevision: UInt64 = 0
@@ -572,6 +577,12 @@ final class ViewerSession: ObservableObject {
         self.generation = generation
         hostSupportsUDPInput = false
         udpInputSeq = 1
+        hostTelemetry = nil
+        mouseEventsThisWindow = 0
+        lastPipelineCounters = PipelineCounters()
+        let pipelineStartUptime = ProcessInfo.processInfo.systemUptime
+        self.pipelineStartUptime = pipelineStartUptime
+        pipelineRecorder.beginSession(generation: generation, startedAt: pipelineStartUptime)
         scrollDiag = ""
         cancelUDPRecovery(resetAttempts: true)
         #if DEBUG && os(iOS)
@@ -723,6 +734,9 @@ final class ViewerSession: ObservableObject {
                 if let gpReq = try? GamepadControl.request.encode() {
                     channel?.send(.ping(gpReq))
                 }
+            }
+            if let teleReq = try? HostTelemetryControl.request.encode() {
+                channel?.send(.ping(teleReq))
             }
             DispatchQueue.main.async {
                 guard let self, self.generation == generation, !self.terminating,
@@ -1382,6 +1396,15 @@ final class ViewerSession: ObservableObject {
                 }
                 return
             }
+            if HostTelemetryControl.matches(data) {
+                if let msg = try? HostTelemetryControl.decode(data), case .sample(let sample) = msg {
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.generation == generation, !self.terminating else { return }
+                        self.hostTelemetry = sample
+                    }
+                }
+                return
+            }
             if !acknowledgesVideo.value, case .accepted? = try? VideoFeedback.decode(data) {
                 #if DEBUG
                 guard !Self.liveMediaRequested else { channel?.close(); return }
@@ -1888,6 +1911,51 @@ final class ViewerSession: ObservableObject {
         let updatedRates = current.rates(since: previous.counters, elapsed: elapsed)
         if updatedRates != rates { rates = updatedRates }
         statisticsSample = (now, current)
+        let currentCounters = PipelineCounters(
+            idr: tcpKeyframeCount,
+            kfReq: udpKeyframeReqCount,
+            fec: udpFECRecoveredCount,
+            drop: udpDroppedFrames,
+            exp: udpDropExpired,
+            reo: udpDropReorder,
+            unr: udpDropUnrec,
+            ooo: udpDropOOO,
+            decDrop: udpDropDecode
+        )
+        let mouseCount = mouseEventsThisWindow
+        mouseEventsThisWindow = 0
+        let codecLabel: String = {
+            switch activeCodec {
+            case .hevc: return "HEVC"
+            case .h264: return "H264"
+            case nil: return ""
+            }
+        }()
+        let safeRoute: String = {
+            guard let badge = routeBadge else { return "unknown" }
+            switch badge {
+            case "LAN", "Direct", "Relay", "VPN", "Tailscale", "Local":
+                return badge
+            default:
+                return "other"
+            }
+        }()
+        pipelineRecorder.record(
+            generation: generation,
+            elapsedSeconds: max(0, now - pipelineStartUptime),
+            rates: updatedRates,
+            pingMs: pingMs ?? 0,
+            udp: udpVideoActive,
+            route: safeRoute,
+            codec: codecLabel,
+            width: current.width,
+            height: current.height,
+            deltas: currentCounters.delta(since: lastPipelineCounters),
+            mouseEvents: mouseCount,
+            gameLock: scrollDiag.hasSuffix("lock 1"),
+            host: hostTelemetry
+        )
+        lastPipelineCounters = currentCounters
         #if DEBUG
         performanceReport.append(
             generation: generation, time: now, statistics: current, previous: previous.counters, rates: updatedRates,
@@ -2035,12 +2103,16 @@ final class ViewerSession: ObservableObject {
         udpDropDecode = 0
         udpKeyframeReqCount = 0
         tcpKeyframeCount = 0
+        hostTelemetry = nil
+        mouseEventsThisWindow = 0
+        lastPipelineCounters = PipelineCounters()
         scrollDiag = ""
         cursorModel.reset()
         lastLocalPointerAt = 0
         cancelDeferredMove()
         state = "Disconnecting…"
         renderer?.reset(to: UUID())
+        pipelineRecorder.endSession(generation: generation)
         #if DEBUG
         performanceReport.endSession(generation)
         #endif
@@ -2093,6 +2165,7 @@ final class ViewerSession: ObservableObject {
     @discardableResult
     func scroll(dx: Double, dy: Double, at point: CGPoint, modifiers: UInt64? = nil) -> Bool {
         guard dx.isFinite, dy.isFinite else { return false }
+        mouseEventsThisWindow += 1
         if cursorModel.hostHidesCursor || tracksLocalCursor {
             if cursorModel.point != point { cursorModel.point = point }
             lastLocalPointerAt = ProcessInfo.processInfo.systemUptime
@@ -2510,6 +2583,7 @@ final class ViewerSession: ObservableObject {
     }
 
     private func dispatchMoveOrRelativeMove(_ input: InputMessage) -> Bool {
+        mouseEventsThisWindow += 1
         if hostSupportsUDPInput, udpVideoActive, let udpReceiver {
             guard udpInputSeq < UInt64.max else {
                 failSession("The UDP input sequence reached its limit.")
@@ -2712,6 +2786,9 @@ final class ViewerSession: ObservableObject {
         udpDropDecode = 0
         udpKeyframeReqCount = 0
         tcpKeyframeCount = 0
+        hostTelemetry = nil
+        mouseEventsThisWindow = 0
+        lastPipelineCounters = PipelineCounters()
         scrollDiag = ""
         cursorModel.reset()
         lastLocalPointerAt = 0
@@ -2719,6 +2796,7 @@ final class ViewerSession: ObservableObject {
         state = "Disconnecting…"
         pendingInput.removeAll()
         renderer?.reset(to: UUID())
+        pipelineRecorder.endSession(generation: generation)
         #if DEBUG
         performanceReport.endSession(generation)
         #endif
@@ -2794,6 +2872,10 @@ final class ViewerSession: ObservableObject {
         udpDropDecode = 0
         udpKeyframeReqCount = 0
         tcpKeyframeCount = 0
+        hostTelemetry = nil
+        mouseEventsThisWindow = 0
+        lastPipelineCounters = PipelineCounters()
+        pipelineRecorder.endSession(generation: generation)
         scrollDiag = ""
         cursorModel.reset()
         lastLocalPointerAt = 0
@@ -4775,5 +4857,227 @@ private final class ViewerGamepadBridge {
         }
         slots.removeAll()
         lastSentAt.removeAll()
+    }
+}
+
+private struct PipelineCounters {
+    var idr = 0
+    var kfReq = 0
+    var fec = 0
+    var drop = 0
+    var exp = 0
+    var reo = 0
+    var unr = 0
+    var ooo = 0
+    var decDrop = 0
+
+    func delta(since previous: Self) -> Self {
+        Self(
+            idr: max(0, idr - previous.idr),
+            kfReq: max(0, kfReq - previous.kfReq),
+            fec: max(0, fec - previous.fec),
+            drop: max(0, drop - previous.drop),
+            exp: max(0, exp - previous.exp),
+            reo: max(0, reo - previous.reo),
+            unr: max(0, unr - previous.unr),
+            ooo: max(0, ooo - previous.ooo),
+            decDrop: max(0, decDrop - previous.decDrop)
+        )
+    }
+}
+
+/// Always-on (Release + Debug) bounded 300-entry ring buffer capturing 1 Hz 3-hop telemetry
+/// (PC capture/encode/send + Wi-Fi/UDP transport + iPad decode/display) with zero secrets,
+/// zero IP addresses, and zero input coordinates.
+private final class LivePipelineRecorder: @unchecked Sendable {
+    private static let maximumEntries = 300
+    private static let writeIntervalSeconds: TimeInterval = 2
+
+    private struct Entry: Codable, Sendable {
+        let t: Double
+        let fps: Double
+        let dispFps: Double
+        let mbps: Double
+        let decAvgMs: Double
+        let decMaxMs: Double
+        let gapMaxMs: Double
+        let srcGapMaxMs: Double
+        let transitMaxMs: Double
+        let g40: UInt64
+        let pingMs: Double
+        let udp: Bool
+        let route: String
+        let codec: String
+        let w: Int
+        let h: Int
+        let idrD: Int
+        let kfReqD: Int
+        let fecD: Int
+        let dropD: Int
+        let expD: Int
+        let reoD: Int
+        let unrD: Int
+        let oooD: Int
+        let decDropD: Int
+        let mouseEvents: Int
+        let gameLock: Bool
+        let pc: HostTelemetrySample?
+    }
+
+    private struct Snapshot: Codable, Sendable {
+        let version: Int
+        let platform: String
+        let active: Bool
+        let startedAtISO: String
+        let updatedAtISO: String
+        let sessionElapsedS: Double
+        let entryCount: Int
+        let entries: [Entry]
+    }
+
+    private let queue = DispatchQueue(label: "com.eightremote.pipeline-telemetry", qos: .utility)
+    private var activeGeneration: UUID?
+    private var active = false
+    private var startedAtUptime: TimeInterval = 0
+    private var startedAtISO = ""
+    private var lastWriteUptime: TimeInterval = 0
+    private var entries: [Entry] = []
+
+    private static func round1(_ value: Double) -> Double {
+        guard value.isFinite, value >= 0 else { return 0 }
+        return (value * 10).rounded() / 10
+    }
+
+    private static func platformName() -> String {
+        #if os(iOS)
+        return "iPadOS/iOS"
+        #elseif os(macOS)
+        return "macOS"
+        #else
+        return "Apple"
+        #endif
+    }
+
+    private static func isoString(_ date: Date = Date()) -> String {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        return formatter.string(from: date)
+    }
+
+    private static func fileURL() throws -> URL {
+        let caches = try FileManager.default.url(
+            for: .cachesDirectory,
+            in: .userDomainMask,
+            appropriateFor: nil,
+            create: true
+        )
+        let dir = caches.appendingPathComponent("8Remote", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("live-pipeline-telemetry.json")
+    }
+
+    func beginSession(generation: UUID, startedAt: TimeInterval) {
+        let iso = Self.isoString()
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.activeGeneration = generation
+            self.active = true
+            self.startedAtUptime = startedAt
+            self.startedAtISO = iso
+            self.lastWriteUptime = 0
+            self.entries.removeAll(keepingCapacity: true)
+            self.flushLocked(elapsedSeconds: 0, force: true)
+        }
+    }
+
+    func record(
+        generation: UUID,
+        elapsedSeconds: TimeInterval,
+        rates: VideoRenderer.Rates,
+        pingMs: Double,
+        udp: Bool,
+        route: String,
+        codec: String,
+        width: Int,
+        height: Int,
+        deltas: PipelineCounters,
+        mouseEvents: Int,
+        gameLock: Bool,
+        host: HostTelemetrySample?
+    ) {
+        let entry = Entry(
+            t: Self.round1(elapsedSeconds),
+            fps: Self.round1(rates.decodedFPS),
+            dispFps: Self.round1(rates.displayedFPS),
+            mbps: Self.round1(rates.videoMbps),
+            decAvgMs: Self.round1(rates.meanDecodeMs),
+            decMaxMs: Self.round1(rates.maximumDecodeMs),
+            gapMaxMs: Self.round1(rates.maximumDecodeGapMs),
+            srcGapMaxMs: Self.round1(rates.maximumSourceGapMs),
+            transitMaxMs: Self.round1(rates.maximumTransitDeltaMs),
+            g40: rates.decodeGapsOver40Ms,
+            pingMs: Self.round1(pingMs),
+            udp: udp,
+            route: route,
+            codec: codec,
+            w: width,
+            h: height,
+            idrD: deltas.idr,
+            kfReqD: deltas.kfReq,
+            fecD: deltas.fec,
+            dropD: deltas.drop,
+            expD: deltas.exp,
+            reoD: deltas.reo,
+            unrD: deltas.unr,
+            oooD: deltas.ooo,
+            decDropD: deltas.decDrop,
+            mouseEvents: mouseEvents,
+            gameLock: gameLock,
+            pc: host
+        )
+        queue.async { [weak self] in
+            guard let self, self.activeGeneration == generation, self.active else { return }
+            self.entries.append(entry)
+            if self.entries.count > Self.maximumEntries {
+                self.entries.removeFirst(self.entries.count - Self.maximumEntries)
+            }
+            self.flushLocked(elapsedSeconds: elapsedSeconds, force: false)
+        }
+    }
+
+    func endSession(generation: UUID) {
+        let endedAt = ProcessInfo.processInfo.systemUptime
+        queue.async { [weak self] in
+            guard let self, self.activeGeneration == generation, self.active else { return }
+            self.active = false
+            let elapsed = max(0, endedAt - self.startedAtUptime)
+            self.flushLocked(elapsedSeconds: elapsed, force: true)
+        }
+    }
+
+    private func flushLocked(elapsedSeconds: TimeInterval, force: Bool) {
+        let now = ProcessInfo.processInfo.systemUptime
+        if !force, self.lastWriteUptime > 0, now - self.lastWriteUptime < Self.writeIntervalSeconds {
+            return
+        }
+        self.lastWriteUptime = now
+        let snapshot = Snapshot(
+            version: 1,
+            platform: Self.platformName(),
+            active: self.active,
+            startedAtISO: self.startedAtISO,
+            updatedAtISO: Self.isoString(),
+            sessionElapsedS: Self.round1(elapsedSeconds),
+            entryCount: self.entries.count,
+            entries: self.entries
+        )
+        do {
+            let url = try Self.fileURL()
+            let encoder = JSONEncoder()
+            let data = try encoder.encode(snapshot)
+            try data.write(to: url, options: .atomic)
+        } catch {
+            // Never disrupt an active remote session if telemetry storage is unavailable.
+        }
     }
 }

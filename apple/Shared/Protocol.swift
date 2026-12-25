@@ -1691,3 +1691,84 @@ struct VideoCreditWindow {
         return Double(now - first.sentAt) / 1_000_000
     }
 }
+
+/// 1 Hz non-secret host capture/encode/send telemetry carried inside authenticated status messages (8RTM v1).
+struct HostTelemetrySample: Codable, Equatable, Sendable {
+    let v: Int
+    let seq: UInt32
+    let fps: Double
+    let capAvgMs: Double
+    let capMaxMs: Double
+    let encAvgMs: Double
+    let encMaxMs: Double
+    let sendMaxMs: Double
+    let creditWaitMaxMs: Double
+    let hostGapMaxMs: Double
+    let ackRttMs: Double
+    let out: Int
+    let brMbps: Double
+    let udp: Bool
+    let gpuPrio: Bool
+    let noNew: UInt32
+    let idrSent: UInt32
+    let idrSkip: UInt32
+    let udpPkts: UInt32
+    let udpMaxDg: UInt32
+    let maxKB: UInt32
+
+    fileprivate var isFiniteAndNonNegative: Bool {
+        let values = [fps, capAvgMs, capMaxMs, encAvgMs, encMaxMs, sendMaxMs, creditWaitMaxMs, hostGapMaxMs, ackRttMs, brMbps]
+        return values.allSatisfy { $0.isFinite && $0 >= 0 }
+    }
+}
+
+enum HostTelemetryControl: Equatable, Sendable {
+    case request
+    case sample(HostTelemetrySample)
+
+    static let maximumBytes = 1024
+    private static let magic = Data([0x38, 0x52, 0x54, 0x4d, 1]) // 8RTM v1
+
+    static func matches(_ data: Data) -> Bool { data.starts(with: magic) }
+
+    func encode() throws -> Data {
+        var out = Self.magic
+        switch self {
+        case .request:
+            out.append(1)
+            return out
+        case .sample(let sample):
+            guard sample.v == 1, sample.out >= 0, sample.isFiniteAndNonNegative else {
+                throw RemoteError.invalid("Invalid host telemetry sample.")
+            }
+            out.append(2)
+            let body = try JSONEncoder().encode(sample)
+            guard 6 + body.count <= Self.maximumBytes else {
+                throw RemoteError.invalid("Host telemetry sample too large.")
+            }
+            out.append(body)
+            return out
+        }
+    }
+
+    static func decode(_ data: Data) throws -> Self {
+        guard data.count >= 6, data.count <= maximumBytes, matches(data) else {
+            throw RemoteError.invalid("Invalid host telemetry message.")
+        }
+        let cmd = data[data.index(data.startIndex, offsetBy: 5)]
+        switch cmd {
+        case 1:
+            guard data.count == 6 else { throw RemoteError.invalid("Invalid host telemetry request.") }
+            return .request
+        case 2:
+            guard data.count >= 7 else { throw RemoteError.invalid("Invalid host telemetry sample.") }
+            let sample = try JSONDecoder().decode(HostTelemetrySample.self, from: Data(data.dropFirst(6)))
+            guard sample.v == 1, sample.out >= 0, sample.isFiniteAndNonNegative else {
+                throw RemoteError.invalid("Invalid host telemetry payload.")
+            }
+            return .sample(sample)
+        default:
+            throw RemoteError.invalid("Unknown host telemetry command.")
+        }
+    }
+}

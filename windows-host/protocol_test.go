@@ -619,3 +619,70 @@ func TestHEVCPackerAndV18Protocols(t *testing.T) {
 		t.Fatal("expected strict TCP mode to reject out-of-order ACK")
 	}
 }
+
+func TestHostTelemetryControlRoundTripAndBounds(t *testing.T) {
+	if !IsHostTelemetryRequest([]byte{'8', 'R', 'T', 'M', 1, 1}) {
+		t.Fatal("expected valid 8RTM request to match")
+	}
+	if IsHostTelemetryRequest([]byte{'8', 'R', 'T', 'M', 1, 2}) || IsHostTelemetryRequest([]byte{'8', 'R', 'T', 'M', 2, 1}) || IsHostTelemetryRequest([]byte{'8', 'R', 'T', 'M', 1, 1, 0}) {
+		t.Fatal("accepted invalid 8RTM request")
+	}
+
+	sample := HostTelemetrySample{
+		V:               1,
+		Seq:             7,
+		FPS:             59.8,
+		CapAvgMs:        2.4,
+		CapMaxMs:        8.1,
+		EncAvgMs:        3.2,
+		EncMaxMs:        7.5,
+		SendMaxMs:       4.6,
+		CreditWaitMaxMs: 12.3,
+		HostGapMaxMs:    21.7,
+		AckRttMs:        9.4,
+		Out:             2,
+		BrMbps:          12.0,
+		UDP:             true,
+		GPUPrio:         true,
+		NoNew:           3,
+		IDRSent:         1,
+		IDRSkip:         2,
+		UDPPkts:         140,
+		UDPMaxDg:        18,
+		MaxKB:           64,
+	}
+	wire, err := EncodeHostTelemetrySample(sample)
+	if err != nil {
+		t.Fatalf("EncodeHostTelemetrySample failed: %v", err)
+	}
+	if len(wire) > MaxHostTelemetryBytes {
+		t.Fatalf("encoded telemetry exceeded limit: %d", len(wire))
+	}
+	decoded, err := DecodeHostTelemetrySample(wire)
+	if err != nil {
+		t.Fatalf("DecodeHostTelemetrySample failed: %v", err)
+	}
+	if decoded != sample {
+		t.Fatalf("telemetry round-trip mismatch:\n got %+v\nwant %+v", decoded, sample)
+	}
+
+	badVersion := sample
+	badVersion.V = 2
+	if _, err := EncodeHostTelemetrySample(badVersion); err == nil {
+		t.Fatal("accepted invalid version on encode")
+	}
+	badMetric := sample
+	badMetric.CapMaxMs = -1
+	if _, err := EncodeHostTelemetrySample(badMetric); err == nil {
+		t.Fatal("accepted negative metric on encode")
+	}
+	oversized := make([]byte, MaxHostTelemetryBytes+1)
+	copy(oversized[:6], []byte{'8', 'R', 'T', 'M', 1, 2})
+	if _, err := DecodeHostTelemetrySample(oversized); err == nil {
+		t.Fatal("accepted oversized telemetry payload")
+	}
+	badWire := []byte{'8', 'R', 'T', 'M', 1, 2, '{', '"', 'v', '"', ':', '2', '}'}
+	if _, err := DecodeHostTelemetrySample(badWire); err == nil {
+		t.Fatal("accepted wrong version on decode")
+	}
+}

@@ -74,6 +74,7 @@ type StreamV18Hooks struct {
 	OnUDPDisable     func()
 	OnAudioReq       func()
 	OnAudioMute      func(bool)
+	OnTelemetryReq   func()
 }
 
 func base64RawURL(data []byte) string {
@@ -665,7 +666,7 @@ func serveConnectionWithAuth(cfg HostConfig, conn net.Conn, secret []byte, relay
 	var onDecodedACK func(uint64)
 	var fbRequested bool
 	var v18 StreamV18Hooks
-	var hevcReq, cursorReq, udpReq, udpInputReq, audioReq bool
+	var hevcReq, cursorReq, udpReq, udpInputReq, audioReq, telemetryReq bool
 
 	cfgCopy := cfg
 	cfgCopy.IsRelay = relayPrelude != ""
@@ -683,7 +684,7 @@ func serveConnectionWithAuth(cfg HostConfig, conn net.Conn, secret []byte, relay
 	cfgCopy.HookV18Controls = func(h StreamV18Hooks) {
 		mu.Lock()
 		v18 = h
-		pHEVC, pCur, pUDP, pUDPIn, pAud := hevcReq, cursorReq, udpReq, udpInputReq, audioReq
+		pHEVC, pCur, pUDP, pUDPIn, pAud, pTele := hevcReq, cursorReq, udpReq, udpInputReq, audioReq, telemetryReq
 		mu.Unlock()
 		if pHEVC && h.OnHEVCReq != nil {
 			h.OnHEVCReq()
@@ -699,6 +700,9 @@ func serveConnectionWithAuth(cfg HostConfig, conn net.Conn, secret []byte, relay
 		}
 		if pAud && h.OnAudioReq != nil {
 			h.OnAudioReq()
+		}
+		if pTele && h.OnTelemetryReq != nil {
+			h.OnTelemetryReq()
 		}
 	}
 
@@ -839,6 +843,15 @@ func serveConnectionWithAuth(cfg HostConfig, conn net.Conn, secret []byte, relay
 		},
 		OnGamepadReleaseAll: func() {
 			gamepad.ReleaseAll()
+		},
+		OnTelemetryReq: func() {
+			mu.Lock()
+			telemetryReq = true
+			fn := v18.OnTelemetryReq
+			mu.Unlock()
+			if fn != nil {
+				fn()
+			}
 		},
 		OnDecodedACK: func(ts uint64) {
 			mu.Lock()

@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"runtime"
 	"runtime/debug"
@@ -312,7 +313,7 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 		sideWG.Wait()
 	}()
 
-	var wantHEVC, wantCursor, wantUDP, wantUDPInput, wantAudio atomic.Bool
+	var wantHEVC, wantCursor, wantUDP, wantUDPInput, wantAudio, wantTelemetry atomic.Bool
 	hevcArrivedCh := make(chan struct{}, 1)
 	var audioMuted atomic.Bool
 	var audioAccepted atomic.Bool
@@ -570,6 +571,9 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 			OnAudioMute: func(muted bool) {
 				audioMuted.Store(muted)
 			},
+			OnTelemetryReq: func() {
+				wantTelemetry.Store(true)
+			},
 		})
 	}
 
@@ -696,6 +700,37 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 		)
 	}
 
+	type hostTxWindowStats struct {
+		sendMaxNs     int64
+		idrSent       uint32
+		idrSkip       uint32
+		udpPkts       uint32
+		udpMaxDg      uint32
+		maxFrameBytes uint32
+	}
+	var txStatsMu sync.Mutex
+	var txStats hostTxWindowStats
+	recordTxSend := func(d time.Duration, rawLen int, isKeyframe bool, udpDgrams int) {
+		ns := d.Nanoseconds()
+		txStatsMu.Lock()
+		if ns > txStats.sendMaxNs {
+			txStats.sendMaxNs = ns
+		}
+		if uint32(rawLen) > txStats.maxFrameBytes {
+			txStats.maxFrameBytes = uint32(rawLen)
+		}
+		if isKeyframe {
+			txStats.idrSent++
+		}
+		if udpDgrams > 0 {
+			txStats.udpPkts += uint32(udpDgrams)
+			if uint32(udpDgrams) > txStats.udpMaxDg {
+				txStats.udpMaxDg = uint32(udpDgrams)
+			}
+		}
+		txStatsMu.Unlock()
+	}
+
 	errUDPFallback := errors.New("udp send failed")
 	sendCh := make(chan []VideoPacket, 1)
 	sendErrCh := make(chan error, 1)
@@ -731,6 +766,9 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 							wakeForKeyframe()
 						}
 						if recoverySkipped <= 12 {
+							txStatsMu.Lock()
+							txStats.idrSkip++
+							txStatsMu.Unlock()
 							continue
 						}
 						needRecoveryIDR.Store(false)
@@ -744,9 +782,11 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 							}
 							pIndex = 0
 							needRecoveryIDR.Store(false)
+							tTx := time.Now()
 							if err := ch.SendMessage(MsgTypeVideo, raw); err != nil {
 								return err
 							}
+							recordTxSend(time.Since(tTx), len(raw), true, 0)
 							var activeMsg []byte
 							activated := false
 							udpSenderMu.Lock()
@@ -776,14 +816,21 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 								if pIndex == 0 {
 									pIndex = 1
 								}
-								if _, uerr := s.SendPFrame(gopID, pIndex, raw); uerr == nil {
+								tTx := time.Now()
+								if dg, uerr := s.SendPFrame(gopID, pIndex, raw); uerr == nil {
+									recordTxSend(time.Since(tTx), len(raw), false, dg)
 									return nil
 								}
 								// Return sentinel so disableUDP(true) runs outside gate.sendMu (no deadlock).
 								return errUDPFallback
 							}
 						}
-						return ch.SendMessage(MsgTypeVideo, raw)
+						tTx := time.Now()
+						if err := ch.SendMessage(MsgTypeVideo, raw); err != nil {
+							return err
+						}
+						recordTxSend(time.Since(tTx), len(raw), false, 0)
+						return nil
 					}); err != nil {
 						if errors.Is(err, errUDPFallback) {
 							disableUDP(true)
@@ -852,6 +899,14 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 	appliedBitrate := cfg.Bitrate
 	abrSupported := cfg.AdaptiveBitrate
 	lastHealthLog := time.Now()
+	lastTelemetryEmit := time.Now()
+	var teleSeq uint32
+	var winFrames uint64
+	var winCapNs, winCapMaxNs, winEncNs, winEncMaxNs, winCreditWaitMaxNs int64
+	var winHostGapMaxUs uint64
+	var winNoNew uint32
+	var creditWaitStarted time.Time
+	var prevEncodedTsUs uint64
 	var lastUDPStallRecovery time.Time
 	var lastObservedAcked uint64
 	var consecutiveUDPStalls int
@@ -1062,12 +1117,81 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 			lastHealthLog = now
 		}
 
+		if wantTelemetry.Load() && now.Sub(lastTelemetryEmit) >= time.Second {
+			elapsed := now.Sub(lastTelemetryEmit).Seconds()
+			lastTelemetryEmit = now
+			_, out, _ := gate.Stats()
+			_, _, _, lastAckRttMs, _, _ := abr.Snapshot()
+			cwMaxNs := winCreditWaitMaxNs
+			if !creditWaitStarted.IsZero() {
+				if cur := now.Sub(creditWaitStarted).Nanoseconds(); cur > cwMaxNs {
+					cwMaxNs = cur
+				}
+			}
+			txStatsMu.Lock()
+			tx := txStats
+			txStats = hostTxWindowStats{}
+			txStatsMu.Unlock()
+			capMu.Lock()
+			gpuPrio := isDXGI && dxgiCap != nil && dxgiCap.GPUPriorityRaised()
+			capMu.Unlock()
+
+			round1 := func(v float64) float64 { return math.Round(v*10) / 10 }
+			fps := 0.0
+			if elapsed > 0 {
+				fps = float64(winFrames) / elapsed
+			}
+			capAvgMs, encAvgMs := 0.0, 0.0
+			if winFrames > 0 {
+				inv := 1.0 / (float64(winFrames) * 1e6)
+				capAvgMs = float64(winCapNs) * inv
+				encAvgMs = float64(winEncNs) * inv
+			}
+			teleSeq++
+			sample := HostTelemetrySample{
+				V:               1,
+				Seq:             teleSeq,
+				FPS:             round1(fps),
+				CapAvgMs:        round1(capAvgMs),
+				CapMaxMs:        round1(float64(winCapMaxNs) / 1e6),
+				EncAvgMs:        round1(encAvgMs),
+				EncMaxMs:        round1(float64(winEncMaxNs) / 1e6),
+				SendMaxMs:       round1(float64(tx.sendMaxNs) / 1e6),
+				CreditWaitMaxMs: round1(float64(cwMaxNs) / 1e6),
+				HostGapMaxMs:    round1(float64(winHostGapMaxUs) / 1e3),
+				AckRttMs:        round1(lastAckRttMs),
+				Out:             out,
+				BrMbps:          round1(float64(appliedBitrate) / 1_000_000.0),
+				UDP:             udpEnabled.Load(),
+				GPUPrio:         gpuPrio,
+				NoNew:           winNoNew,
+				IDRSent:         tx.idrSent,
+				IDRSkip:         tx.idrSkip,
+				UDPPkts:         tx.udpPkts,
+				UDPMaxDg:        tx.udpMaxDg,
+				MaxKB:           (tx.maxFrameBytes + 1023) / 1024,
+			}
+			winFrames, winCapNs, winCapMaxNs, winEncNs, winEncMaxNs, winCreditWaitMaxNs, winHostGapMaxUs, winNoNew = 0, 0, 0, 0, 0, 0, 0, 0
+			if payload, terr := EncodeHostTelemetrySample(sample); terr == nil {
+				enqueueSide(payload)
+			}
+		}
+
 		// Drop only unencoded frames when credits or the 1-slot sender handoff are full.
 		if full, wakeCh := gate.IsFullAndWakeCh(); full {
+			if creditWaitStarted.IsZero() {
+				creditWaitStarted = now
+			}
 			if !waitForCredit(wakeCh) {
 				return
 			}
 			continue
+		}
+		if !creditWaitStarted.IsZero() {
+			if cw := now.Sub(creditWaitStarted).Nanoseconds(); cw > winCreditWaitMaxNs {
+				winCreditWaitMaxNs = cw
+			}
+			creditWaitStarted = time.Time{}
 		}
 		if len(sendCh) >= cap(sendCh) {
 			if !waitBriefly(time.Millisecond) {
@@ -1116,6 +1240,7 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 			sample, cns, cerr := dxgiCap.CaptureNextGPU(capTimeoutMs, forceFrame, tsUs, durationUs)
 			if cerr != nil {
 				if cerr == errNoNewFrame {
+					winNoNew++
 					if time.Since(iterStart) < 2*time.Millisecond {
 						if !waitBriefly(4 * time.Millisecond) {
 							return
@@ -1198,6 +1323,7 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 			nv12, capNs, nv12Ns, err = capturer.CaptureNext(capTimeoutMs, forceFrame)
 			if err != nil {
 				if err == errNoNewFrame {
+					winNoNew++
 					if time.Since(iterStart) < 2*time.Millisecond {
 						if !waitBriefly(4 * time.Millisecond) {
 							return
@@ -1277,6 +1403,21 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 		statCapNs += capNs
 		statNV12Ns += nv12Ns
 		statEncNs += encNs
+		winFrames++
+		winCapNs += capNs
+		if capNs > winCapMaxNs {
+			winCapMaxNs = capNs
+		}
+		winEncNs += encNs
+		if encNs > winEncMaxNs {
+			winEncMaxNs = encNs
+		}
+		if prevEncodedTsUs > 0 && tsUs > prevEncodedTsUs {
+			if gapUs := tsUs - prevEncodedTsUs; gapUs > winHostGapMaxUs {
+				winHostGapMaxUs = gapUs
+			}
+		}
+		prevEncodedTsUs = tsUs
 
 		if len(pkts) == 0 {
 			continue

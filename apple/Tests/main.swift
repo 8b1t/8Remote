@@ -1249,6 +1249,23 @@ func testV18ProtocolsAndUDPMediaCodec() throws {
     try rejects("accepts out-of-range gamepad slot") {
         _ = try GamepadControl.state(slot: 4, buttons: 0, leftTrigger: 0, rightTrigger: 0, lx: 0, ly: 0, rx: 0, ry: 0).encode()
     }
+
+    let teleSample = HostTelemetrySample(
+        v: 1, seq: 12, fps: 59.5, capAvgMs: 2.1, capMaxMs: 6.4,
+        encAvgMs: 3.3, encMaxMs: 8.2, sendMaxMs: 4.1, creditWaitMaxMs: 9.0,
+        hostGapMaxMs: 20.5, ackRttMs: 7.2, out: 2, brMbps: 11.5,
+        udp: true, gpuPrio: true, noNew: 1, idrSent: 2, idrSkip: 1,
+        udpPkts: 120, udpMaxDg: 16, maxKB: 48
+    )
+    let teleReq = try HostTelemetryControl.request.encode()
+    try expect(HostTelemetryControl.matches(teleReq) && (try HostTelemetryControl.decode(teleReq)) == .request, "8RTM request round trip differs")
+    let teleEncoded = try HostTelemetryControl.sample(teleSample).encode()
+    try expect(teleEncoded.count <= HostTelemetryControl.maximumBytes, "8RTM sample exceeded bound")
+    try expect(HostTelemetryControl.matches(teleEncoded) && (try HostTelemetryControl.decode(teleEncoded)) == .sample(teleSample), "8RTM sample round trip differs")
+    let badTeleOversized = Data([0x38, 0x52, 0x54, 0x4d, 1, 2]) + Data(repeating: 0x20, count: HostTelemetryControl.maximumBytes)
+    try rejects("accepts oversized 8RTM sample") { _ = try HostTelemetryControl.decode(badTeleOversized) }
+    try rejects("accepts invalid 8RTM version") { _ = try HostTelemetryControl.decode(Data([0x38, 0x52, 0x54, 0x4d, 1, 2]) + Data(#"{"v":2}"#.utf8)) }
+    try rejects("accepts malformed 8RTM request") { _ = try HostTelemetryControl.decode(Data([0x38, 0x52, 0x54, 0x4d, 1, 1, 0])) }
 }
 
 var tests: [(String, () throws -> Void)] = [

@@ -2437,6 +2437,14 @@ private struct ViewerTelemetryFooter: View {
                     let maxDecodeGap = session.rates.maximumDecodeGapMs.formatted(.number.precision(.fractionLength(0)))
                     let maxSrcGap = session.rates.maximumSourceGapMs.formatted(.number.precision(.fractionLength(0)))
                     Text("Decode gap \(maxDecodeGap) ms (src \(maxSrcGap) ms) · \(session.rates.decodeGapsOver40Ms) >40 ms · IDR \(session.tcpKeyframeCount) · kfReq \(session.udpKeyframeReqCount)")
+                    if let pc = session.hostTelemetry {
+                        let pcFps = pc.fps.formatted(.number.precision(.fractionLength(0)))
+                        let pcCap = pc.capMaxMs.formatted(.number.precision(.fractionLength(1)))
+                        let pcEnc = pc.encMaxMs.formatted(.number.precision(.fractionLength(1)))
+                        let pcWait = pc.creditWaitMaxMs.formatted(.number.precision(.fractionLength(1)))
+                        let pcGap = pc.hostGapMaxMs.formatted(.number.precision(.fractionLength(0)))
+                        Text("PC \(pcFps) fps · cap \(pcCap) ms · enc \(pcEnc) ms · wait \(pcWait) ms · gap \(pcGap) ms · prio \(pc.gpuPrio ? 1 : 0)")
+                    }
                     if !session.scrollDiag.isEmpty {
                         Text("Scroll · \(session.scrollDiag)")
                     }

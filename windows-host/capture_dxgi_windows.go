@@ -125,8 +125,9 @@ type DXGICapturer struct {
 	lastPointerX    int32
 	lastPointerY    int32
 	lastPointerVis  bool
-	hasPointerVis   bool
-	accessLostSince time.Time
+	hasPointerVis     bool
+	gpuPriorityRaised bool
+	accessLostSince   time.Time
 
 	localCursorMode bool
 	onCursorUpdate  func(x, y float32, kind LocalCursorKind, visible bool, priority bool)
@@ -212,6 +213,7 @@ func NewDXGICapturer(maxW, maxH int) (*DXGICapturer, error) {
 	// so capture/NVENC is not starved by uncapped 3D games hitting ~98% GPU.
 	hrPrio, _, _ := syscall.SyscallN(comSlot(dxgiDev, 10), uintptr(dxgiDev), uintptr(7))
 	if !hrFailed(hrPrio) {
+		c.gpuPriorityRaised = true
 		hostLogf("DXGI GPU thread priority raised to +7")
 	} else {
 		hostLogf("DXGI GPU thread priority +7 unavailable (hr=0x%08x; using default GPU priority)", uint32(hrPrio))
@@ -353,6 +355,7 @@ func (c *DXGICapturer) ensureStagingTexture(desc d3d11Texture2DDesc) error {
 
 func (c *DXGICapturer) Size() (int, int)       { return c.dstW, c.dstH }
 func (c *DXGICapturer) SourceSize() (int, int) { return c.srcW, c.srcH }
+func (c *DXGICapturer) GPUPriorityRaised() bool { return c.gpuPriorityRaised }
 func (c *DXGICapturer) BackendName() string {
 	if c.gpuProc != nil {
 		return "DXGI Zero-Copy GPU"

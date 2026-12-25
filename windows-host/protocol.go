@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -318,8 +319,83 @@ const (
 	udpInputHeader    = "8RUI\x01"
 	audioControlHeader   = "8RAU\x01"
 	gamepadControlHeader = "8RGP\x01"
+	hostTelemetryHeader  = "8RTM\x01"
 	MaxAudioPCMBytes     = 8192
+	MaxHostTelemetryBytes = 1024
 )
+
+type HostTelemetrySample struct {
+	V               int     `json:"v"`
+	Seq             uint32  `json:"seq"`
+	FPS             float64 `json:"fps"`
+	CapAvgMs        float64 `json:"capAvgMs"`
+	CapMaxMs        float64 `json:"capMaxMs"`
+	EncAvgMs        float64 `json:"encAvgMs"`
+	EncMaxMs        float64 `json:"encMaxMs"`
+	SendMaxMs       float64 `json:"sendMaxMs"`
+	CreditWaitMaxMs float64 `json:"creditWaitMaxMs"`
+	HostGapMaxMs    float64 `json:"hostGapMaxMs"`
+	AckRttMs        float64 `json:"ackRttMs"`
+	Out             int     `json:"out"`
+	BrMbps          float64 `json:"brMbps"`
+	UDP             bool    `json:"udp"`
+	GPUPrio         bool    `json:"gpuPrio"`
+	NoNew           uint32  `json:"noNew"`
+	IDRSent         uint32  `json:"idrSent"`
+	IDRSkip         uint32  `json:"idrSkip"`
+	UDPPkts         uint32  `json:"udpPkts"`
+	UDPMaxDg        uint32  `json:"udpMaxDg"`
+	MaxKB           uint32  `json:"maxKB"`
+}
+
+func IsHostTelemetryRequest(data []byte) bool {
+	return len(data) == 6 && string(data[:5]) == hostTelemetryHeader && data[5] == 1
+}
+
+func EncodeHostTelemetrySample(s HostTelemetrySample) ([]byte, error) {
+	if s.V != 1 {
+		return nil, errors.New("invalid host telemetry version")
+	}
+	for _, f := range []float64{s.FPS, s.CapAvgMs, s.CapMaxMs, s.EncAvgMs, s.EncMaxMs, s.SendMaxMs, s.CreditWaitMaxMs, s.HostGapMaxMs, s.AckRttMs, s.BrMbps} {
+		if math.IsNaN(f) || math.IsInf(f, 0) || f < 0 {
+			return nil, errors.New("invalid host telemetry metric")
+		}
+	}
+	if s.Out < 0 {
+		return nil, errors.New("invalid host telemetry outstanding count")
+	}
+	body, err := json.Marshal(s)
+	if err != nil {
+		return nil, err
+	}
+	if 6+len(body) > MaxHostTelemetryBytes {
+		return nil, errors.New("host telemetry payload too large")
+	}
+	out := make([]byte, 6+len(body))
+	copy(out[:5], hostTelemetryHeader)
+	out[5] = 2
+	copy(out[6:], body)
+	return out, nil
+}
+
+func DecodeHostTelemetrySample(data []byte) (HostTelemetrySample, error) {
+	if len(data) < 7 || len(data) > MaxHostTelemetryBytes || string(data[:5]) != hostTelemetryHeader || data[5] != 2 {
+		return HostTelemetrySample{}, errors.New("invalid host telemetry message")
+	}
+	var s HostTelemetrySample
+	if err := json.Unmarshal(data[6:], &s); err != nil {
+		return HostTelemetrySample{}, err
+	}
+	if s.V != 1 || s.Out < 0 {
+		return HostTelemetrySample{}, errors.New("invalid host telemetry payload")
+	}
+	for _, f := range []float64{s.FPS, s.CapAvgMs, s.CapMaxMs, s.EncAvgMs, s.EncMaxMs, s.SendMaxMs, s.CreditWaitMaxMs, s.HostGapMaxMs, s.AckRttMs, s.BrMbps} {
+		if math.IsNaN(f) || math.IsInf(f, 0) || f < 0 {
+			return HostTelemetrySample{}, errors.New("invalid host telemetry metric")
+		}
+	}
+	return s, nil
+}
 
 type LocalCursorKind uint8
 
