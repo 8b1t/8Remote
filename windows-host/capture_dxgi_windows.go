@@ -127,7 +127,8 @@ type DXGICapturer struct {
 	accessLostRuns int
 
 	localCursorMode bool
-	onCursorUpdate  func(x, y float32, kind LocalCursorKind, visible bool)
+	onCursorUpdate  func(x, y float32, kind LocalCursorKind, visible bool, priority bool)
+	lastCursorPoll  time.Time
 	hasEmittedCur   bool
 	lastEmitX       float32
 	lastEmitY       float32
@@ -344,7 +345,7 @@ func (c *DXGICapturer) SetLocalCursorMode(enabled bool) {
 	c.localCursorMode = enabled
 }
 
-func (c *DXGICapturer) SetOnCursorUpdate(fn func(x, y float32, kind LocalCursorKind, visible bool)) {
+func (c *DXGICapturer) SetOnCursorUpdate(fn func(x, y float32, kind LocalCursorKind, visible bool, priority bool)) {
 	c.onCursorUpdate = fn
 }
 
@@ -371,17 +372,22 @@ func (c *DXGICapturer) maybeEmitCursor() {
 	if !c.localCursorMode || c.onCursorUpdate == nil {
 		return
 	}
+	c.lastCursorPoll = time.Now()
 	x, y, kind, vis, ok := QueryWindowsCursor(c.srcW, c.srcH)
 	if !ok {
 		return
 	}
-	if !c.hasEmittedCur || x != c.lastEmitX || y != c.lastEmitY || kind != c.lastEmitKind || vis != c.lastEmitVis {
+	if c.hasEmittedCur && !c.lastEmitVis && !vis {
+		return
+	}
+	priority := !c.hasEmittedCur || vis != c.lastEmitVis
+	if priority || x != c.lastEmitX || y != c.lastEmitY || kind != c.lastEmitKind {
 		c.hasEmittedCur = true
 		c.lastEmitX = x
 		c.lastEmitY = y
 		c.lastEmitKind = kind
 		c.lastEmitVis = vis
-		c.onCursorUpdate(x, y, kind, vis)
+		c.onCursorUpdate(x, y, kind, vis, priority)
 	}
 }
 
@@ -438,7 +444,7 @@ func (c *DXGICapturer) CaptureNextGPU(timeoutMs uint32, forceFrame bool, timesta
 			uintptr(unsafe.Pointer(&desktopRes)),
 		)
 		if uint32(hr) == dxgiErrorWaitTime {
-			if cursorDirty {
+			if cursorDirty || time.Since(c.lastCursorPoll) >= 50*time.Millisecond {
 				c.maybeEmitCursor()
 			}
 			if forceFrame && c.hasFrame {
@@ -476,6 +482,8 @@ func (c *DXGICapturer) CaptureNextGPU(timeoutMs uint32, forceFrame bool, timesta
 			c.lastPointerX = x
 			c.lastPointerY = y
 			c.lastPointerVis = vis
+			c.maybeEmitCursor()
+		} else if time.Since(c.lastCursorPoll) >= 50*time.Millisecond {
 			c.maybeEmitCursor()
 		}
 
@@ -598,6 +606,9 @@ func (c *DXGICapturer) CaptureNext(timeoutMs uint32, forceFrame bool) ([]byte, i
 				}
 				return nil, 0, 0, errNoNewFrame
 			}
+			if time.Since(c.lastCursorPoll) >= 50*time.Millisecond {
+				c.maybeEmitCursor()
+			}
 			if (cursorDirty || forceFrame) && c.hasFrame {
 				return c.composeOutputWithCursor(), time.Since(t0).Nanoseconds(), 0, nil
 			}
@@ -632,6 +643,8 @@ func (c *DXGICapturer) CaptureNext(timeoutMs uint32, forceFrame bool) ([]byte, i
 			c.lastPointerX = x
 			c.lastPointerY = y
 			c.lastPointerVis = vis
+			c.maybeEmitCursor()
+		} else if time.Since(c.lastCursorPoll) >= 50*time.Millisecond {
 			c.maybeEmitCursor()
 		}
 

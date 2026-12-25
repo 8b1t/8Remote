@@ -15,12 +15,14 @@ import CoreVideo
 @MainActor
 final class LocalCursorModel: ObservableObject {
     @Published var hostHidesCursor = false
+    @Published var hostCursorVisible = true
     @Published var point: CGPoint?
     @Published var kind: LocalCursorKind = .arrow
     @Published var visible = true
 
     func reset() {
         hostHidesCursor = false
+        hostCursorVisible = true
         point = nil
         kind = .arrow
         visible = true
@@ -937,6 +939,7 @@ final class ViewerSession: ObservableObject {
                         DispatchQueue.main.async { [weak self] in
                             guard let self, self.generation == generation, !self.terminating else { return }
                             if self.cursorModel.kind != kind { self.cursorModel.kind = kind }
+                            if self.cursorModel.hostCursorVisible != visible { self.cursorModel.hostCursorVisible = visible }
                             if self.cursorModel.visible != visible { self.cursorModel.visible = visible }
                             let now = ProcessInfo.processInfo.systemUptime
                             if self.cursorModel.point == nil || now - self.lastLocalPointerAt > 0.12 {
@@ -1618,7 +1621,7 @@ final class ViewerSession: ObservableObject {
         if (kind == "move" || kind == "down" || kind == "up"),
            cursorModel.hostHidesCursor || tracksLocalCursor {
             if cursorModel.point != point { cursorModel.point = point }
-            if !cursorModel.visible { cursorModel.visible = true }
+            if !cursorModel.hostHidesCursor && !cursorModel.visible { cursorModel.visible = true }
             lastLocalPointerAt = ProcessInfo.processInfo.systemUptime
         }
         enqueue(InputMessage(kind: kind, seq: 1, x: Double(point.x), y: Double(point.y),

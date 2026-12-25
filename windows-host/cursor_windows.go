@@ -8,7 +8,14 @@ import (
 
 var (
 	procGetCursorInfo = modUser32.NewProc("GetCursorInfo")
+	procGetClipCursor = modUser32.NewProc("GetClipCursor")
 )
+
+type cursorClipRect struct {
+	left, top, right, bottom int32
+}
+
+var _ [16]byte = [unsafe.Sizeof(cursorClipRect{})]byte{}
 
 const (
 	cursorShowing = 0x00000001
@@ -85,7 +92,17 @@ func QueryWindowsCursor(srcW, srcH int) (x, y float32, kind LocalCursorKind, vis
 	if r == 0 {
 		return 0, 0, CursorArrow, false, false
 	}
-	visible = (ci.flags & cursorShowing) != 0
+	var clipW, clipH int32
+	var hasClip bool
+	if procGetClipCursor.Find() == nil {
+		var rc cursorClipRect
+		if okClip, _, _ := procGetClipCursor.Call(uintptr(unsafe.Pointer(&rc))); okClip != 0 {
+			clipW = rc.right - rc.left
+			clipH = rc.bottom - rc.top
+			hasClip = true
+		}
+	}
+	visible = !isCursorLockedByGame(ci.flags, ci.hCursor, clipW, clipH, hasClip)
 	fx := float32(ci.ptX) / float32(srcW)
 	fy := float32(ci.ptY) / float32(srcH)
 	if fx < 0 {

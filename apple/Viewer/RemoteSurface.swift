@@ -282,24 +282,46 @@ private let usesOpaqueRendering = ProcessInfo.processInfo.environment["EIGHTREMO
 
 @MainActor
 private enum PointerLockSwizzle {
-    private static var installed = false
-    nonisolated(unsafe) private static var originalIMP: IMP?
+    weak static var activeRemoteVC: RemoteSurfaceViewController?
+    private static var swizzledClasses: Set<ObjectIdentifier> = []
 
-    static func installIfNeeded() {
-        guard !installed else { return }
-        installed = true
+    static func installIfNeeded(for vc: UIViewController? = nil) {
+        swizzle(UIViewController.self)
+        var current = vc
+        while let node = current {
+            swizzle(type(of: node))
+            current = node.parent
+        }
+    }
+
+    private static func swizzle(_ cls: AnyClass) {
+        let classID = ObjectIdentifier(cls)
+        guard !swizzledClasses.contains(classID) else { return }
         let selector = #selector(getter: UIViewController.childViewControllerForPointerLock)
-        guard let method = class_getInstanceMethod(UIViewController.self, selector) else { return }
-        originalIMP = method_getImplementation(method)
+        guard let method = class_getInstanceMethod(cls, selector) else { return }
+        let existingIMP = method_getImplementation(method)
+        if let superCls = class_getSuperclass(cls),
+           let superMethod = class_getInstanceMethod(superCls, selector),
+           method_getImplementation(superMethod) == existingIMP {
+            swizzledClasses.insert(classID)
+            return
+        }
+        swizzledClasses.insert(classID)
         let block: @convention(block) (UIViewController) -> UIViewController? = { vc in
             MainActor.assumeIsolated {
-                if !(vc is RemoteSurfaceViewController),
-                   let target = Self.findRequestingDescendant(in: vc) {
-                    return target
+                if !(vc is RemoteSurfaceViewController) {
+                    if let target = Self.findRequestingDescendant(in: vc) {
+                        return target
+                    }
+                    if let active = Self.activeRemoteVC,
+                       active.pointerLockRequested,
+                       let window = active.viewIfLoaded?.window,
+                       window === vc.viewIfLoaded?.window {
+                        return active
+                    }
                 }
-                guard let originalIMP = Self.originalIMP else { return nil }
                 typealias Fn = @convention(c) (UIViewController, Selector) -> UIViewController?
-                let fn = unsafeBitCast(originalIMP, to: Fn.self)
+                let fn = unsafeBitCast(existingIMP, to: Fn.self)
                 return fn(vc, selector)
             }
         }
@@ -330,9 +352,10 @@ final class RemoteSurfaceViewController: UIViewController {
     }
 
     init(session: ViewerSession, renderer: VideoRenderer) {
-        PointerLockSwizzle.installIfNeeded()
         self.videoView = RemoteVideoView(session: session, renderer: renderer)
         super.init(nibName: nil, bundle: nil)
+        PointerLockSwizzle.activeRemoteVC = self
+        PointerLockSwizzle.installIfNeeded(for: self)
         self.videoView.onRequestPointerLockRefresh = { [weak self] in
             self?.refreshPointerLock()
         }
@@ -344,11 +367,37 @@ final class RemoteSurfaceViewController: UIViewController {
         view = videoView
     }
 
+    override func didMove(toParent parent: UIViewController?) {
+        super.didMove(toParent: parent)
+        if parent != nil {
+            PointerLockSwizzle.activeRemoteVC = self
+            refreshPointerLock()
+            videoView.syncPointerLockState()
+        }
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        PointerLockSwizzle.activeRemoteVC = self
+        refreshPointerLock()
+        videoView.syncPointerLockState()
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        if (isBeingDismissed || isMovingFromParent || view.window == nil),
+           PointerLockSwizzle.activeRemoteVC === self {
+            PointerLockSwizzle.activeRemoteVC = nil
+        }
+    }
+
     override var prefersPointerLocked: Bool {
         pointerLockRequested
     }
 
     func refreshPointerLock() {
+        PointerLockSwizzle.installIfNeeded(for: view.window?.rootViewController)
+        PointerLockSwizzle.installIfNeeded(for: self)
         setNeedsUpdateOfPrefersPointerLocked()
         var current: UIViewController? = parent
         while let vc = current {
@@ -356,6 +405,9 @@ final class RemoteSurfaceViewController: UIViewController {
             current = vc.parent
         }
         view.window?.rootViewController?.setNeedsUpdateOfPrefersPointerLocked()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self] in
+            self?.videoView.syncPointerLockState()
+        }
     }
 
     override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
@@ -523,6 +575,10 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate {
     private var trackpadMode = false
     private var relativeMouseMode = false
     private var pointerLockActive = false
+    private var isHoveringVideo = false
+    private var lastGCMouseMoveAt: CFTimeInterval = 0
+    private var lastRelativeHoverLocation: CGPoint?
+    private var lastRelativePressLocation: CGPoint?
     private var gcHeldButtons: Set<Int> = []
     private let gcDeltaLock = NSLock()
     private var gcPendingDX: Double = 0
@@ -715,9 +771,21 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate {
         if self.panning != panning && panning {
             clearPendingKeyboardFocus()
         }
-        if self.panning != panning || self.trackpadMode != trackpadMode || self.relativeMouseMode != relativeMouseMode
-            || self.controlsHidden != controlsHidden || (!panning && self.zoom != zoom) {
+        let otherChanged = self.panning != panning || self.trackpadMode != trackpadMode
+            || self.controlsHidden != controlsHidden || (!panning && self.zoom != zoom)
+        if otherChanged {
             releaseInput()
+        } else if self.relativeMouseMode != relativeMouseMode {
+            drag = nil
+            pointerPress = nil
+            lastRelativeHoverLocation = nil
+            lastRelativePressLocation = nil
+            gcDeltaLock.lock()
+            gcPendingDX = 0
+            gcPendingDY = 0
+            gcDrainScheduled = false
+            gcDeltaLock.unlock()
+            releaseGCHeldButtons()
         }
         self.controlsHidden = controlsHidden
         self.zoom = zoom
@@ -776,7 +844,7 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate {
     }
 
     private func updateGCMouseHandlers() {
-        let active = relativeMouseMode && pointerLockActive && !panning && window != nil && session?.connected == true
+        let active = relativeMouseMode && !panning && window != nil && session?.connected == true
         let mice = GCMouse.mice()
         if !active {
             for mouse in mice {
@@ -814,24 +882,32 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate {
                     DispatchQueue.main.async { [weak self] in self?.drainGCMouseDeltas() }
                 }
             }
-            input.leftButton.pressedChangedHandler = { [weak self] _, _, pressed in
-                DispatchQueue.main.async { self?.handleGCMouseButton(0, pressed: pressed) }
-            }
-            input.rightButton?.pressedChangedHandler = { [weak self] _, _, pressed in
-                DispatchQueue.main.async { self?.handleGCMouseButton(1, pressed: pressed) }
-            }
-            input.middleButton?.pressedChangedHandler = { [weak self] _, _, pressed in
-                DispatchQueue.main.async { self?.handleGCMouseButton(2, pressed: pressed) }
-            }
-            input.scroll.valueChangedHandler = { [weak self] _, xValue, yValue in
-                guard xValue != 0 || yValue != 0 else { return }
-                let dx = Double(xValue) * 10.0
-                let dy = Double(yValue) * 10.0
-                DispatchQueue.main.async { [weak self] in
-                    guard let self, self.relativeMouseMode, self.pointerLockActive,
-                          !self.panning, self.session?.connected == true else { return }
-                    self.session?.relativeScroll(dx: dx, dy: dy, modifiers: self.currentHeldKeyboardModifierFlags())
+            if pointerLockActive {
+                input.leftButton.pressedChangedHandler = { [weak self] _, _, pressed in
+                    DispatchQueue.main.async { self?.handleGCMouseButton(0, pressed: pressed) }
                 }
+                input.rightButton?.pressedChangedHandler = { [weak self] _, _, pressed in
+                    DispatchQueue.main.async { self?.handleGCMouseButton(1, pressed: pressed) }
+                }
+                input.middleButton?.pressedChangedHandler = { [weak self] _, _, pressed in
+                    DispatchQueue.main.async { self?.handleGCMouseButton(2, pressed: pressed) }
+                }
+                input.scroll.valueChangedHandler = { [weak self] _, xValue, yValue in
+                    guard xValue != 0 || yValue != 0 else { return }
+                    let dx = Double(xValue) * 10.0
+                    let dy = Double(yValue) * 10.0
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.relativeMouseMode, self.pointerLockActive,
+                              !self.panning, self.session?.connected == true else { return }
+                        self.session?.relativeScroll(dx: dx, dy: dy, modifiers: self.currentHeldKeyboardModifierFlags())
+                    }
+                }
+            } else {
+                input.leftButton.pressedChangedHandler = nil
+                input.rightButton?.pressedChangedHandler = nil
+                input.middleButton?.pressedChangedHandler = nil
+                input.scroll.valueChangedHandler = nil
+                releaseGCHeldButtons()
             }
         }
     }
@@ -844,8 +920,9 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate {
         gcPendingDY = 0
         gcDrainScheduled = false
         gcDeltaLock.unlock()
-        guard relativeMouseMode, pointerLockActive, !panning, session?.connected == true,
+        guard relativeMouseMode, (pointerLockActive || isHoveringVideo), !panning, session?.connected == true,
               dx != 0 || dy != 0 else { return }
+        lastGCMouseMoveAt = CACurrentMediaTime()
         session?.relativeMove(dx: dx, dy: dy, modifiers: currentHeldKeyboardModifierFlags())
     }
 
@@ -1080,6 +1157,8 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate {
             clearPendingKeyboardFocus()
         } else {
             applyPendingKeyboardFocus()
+            onRequestPointerLockRefresh?()
+            syncPointerLockState()
         }
         updateGCKeyboardHandler()
         updateRefreshRate(window?.windowScene?.screen.maximumFramesPerSecond, session: session)
@@ -1987,6 +2066,9 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate {
         gcPendingDY = 0
         gcDrainScheduled = false
         gcDeltaLock.unlock()
+        isHoveringVideo = false
+        lastRelativeHoverLocation = nil
+        lastRelativePressLocation = nil
         drag = nil
         trackpadDrag = nil
         dragIsPencil = false
@@ -2013,6 +2095,8 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate {
         DispatchQueue.main.async { [weak self] in
             self?.reclaimHardwareKeyboardIfEligible()
             self?.updateGCKeyboardHandler()
+            self?.onRequestPointerLockRefresh?()
+            self?.syncPointerLockState()
         }
     }
 
@@ -2021,6 +2105,8 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate {
         DispatchQueue.main.async { [weak self] in
             self?.reclaimHardwareKeyboardIfEligible()
             self?.updateGCKeyboardHandler()
+            self?.onRequestPointerLockRefresh?()
+            self?.syncPointerLockState()
         }
     }
 
@@ -2135,7 +2221,34 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate {
     }
 
     @objc private func hover(_ recognizer: UIHoverGestureRecognizer) {
-        if relativeMouseMode && pointerLockActive { return }
+        isHoveringVideo = (recognizer.state == .began || recognizer.state == .changed)
+        if relativeMouseMode {
+            if pointerLockActive {
+                lastRelativeHoverLocation = nil
+                return
+            }
+            let loc = recognizer.location(in: self)
+            switch recognizer.state {
+            case .began:
+                lastRelativeHoverLocation = loc
+                onRequestPointerLockRefresh?()
+            case .changed:
+                if let prev = lastRelativeHoverLocation {
+                    let dx = loc.x - prev.x
+                    let dy = loc.y - prev.y
+                    lastRelativeHoverLocation = loc
+                    if CACurrentMediaTime() - lastGCMouseMoveAt > 0.25 && (dx != 0 || dy != 0) {
+                        let scale = max(1.0, (session?.videoDimensions?.width ?? bounds.width) / max(1.0, bounds.width))
+                        session?.relativeMove(dx: Double(dx * scale), dy: Double(dy * scale), modifiers: modifiers(recognizer.modifierFlags))
+                    }
+                } else {
+                    lastRelativeHoverLocation = loc
+                }
+            default:
+                lastRelativeHoverLocation = nil
+            }
+            return
+        }
         guard recognizer.state == .began || recognizer.state == .changed,
               drag == nil, pointerPress == nil,
               let point = normalized(recognizer.location(in: self), session: session) else { return }
@@ -2213,14 +2326,29 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate {
         let point = normalized(recognizer.location(in: self), session: session)
         let flags = modifiers(recognizer.modifierFlags)
         if relativeMouseMode {
+            let loc = recognizer.location(in: self)
             switch recognizer.state {
             case .began:
                 guard pointerPress == nil, let button = recognizer.pressedButton, let session else { return }
                 ensureFirstResponder()
                 onRequestPointerLockRefresh?()
+                lastRelativePressLocation = loc
                 pointerPress = (button, point ?? trackpadCursor, session.inputReleaseGeneration)
                 session.relativeButton("down", button: button, modifiers: flags)
+            case .changed:
+                if let prev = lastRelativePressLocation {
+                    let dx = loc.x - prev.x
+                    let dy = loc.y - prev.y
+                    lastRelativePressLocation = loc
+                    if CACurrentMediaTime() - lastGCMouseMoveAt > 0.25 && (dx != 0 || dy != 0) {
+                        let scale = max(1.0, (session?.videoDimensions?.width ?? bounds.width) / max(1.0, bounds.width))
+                        session?.relativeMove(dx: Double(dx * scale), dy: Double(dy * scale), modifiers: flags)
+                    }
+                } else {
+                    lastRelativePressLocation = loc
+                }
             case .ended, .cancelled, .failed:
+                lastRelativePressLocation = nil
                 guard let press = pointerPress else { return }
                 pointerPress = nil
                 guard press.epoch == session?.inputReleaseGeneration else { return }

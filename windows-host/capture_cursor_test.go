@@ -29,3 +29,32 @@ func TestCursorStateChanged(t *testing.T) {
 		})
 	}
 }
+
+func TestIsCursorLockedByGame(t *testing.T) {
+	cases := []struct {
+		name         string
+		flags        uint32
+		hCursor      uintptr
+		clipW, clipH int32
+		hasClip      bool
+		want         bool
+	}{
+		{"visible-desktop-menu", winCursorShowing, 123, 1920, 1080, true, false},
+		{"hidden-show-cursor-false", 0, 123, 1920, 1080, true, true},
+		{"null-cursor-shape", winCursorShowing, 0, 1920, 1080, true, true},
+		{"touch-suppressed", winCursorSuppressed, 123, 1920, 1080, true, false},
+		{"tiny-clip-1x1", winCursorShowing, 123, 1, 1, true, true},
+		{"tiny-clip-16x16", winCursorShowing, 123, 16, 16, true, true},
+		{"fullscreen-clip-visible", winCursorShowing, 123, 1920, 1080, true, false},
+		{"no-clip-visible", winCursorShowing, 123, 0, 0, false, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := isCursorLockedByGame(tc.flags, tc.hCursor, tc.clipW, tc.clipH, tc.hasClip)
+			if got != tc.want {
+				t.Fatalf("isCursorLockedByGame(flags=%#x, h=%d, clip=%dx%d, hasClip=%v) = %v, want %v",
+					tc.flags, tc.hCursor, tc.clipW, tc.clipH, tc.hasClip, got, tc.want)
+			}
+		})
+	}
+}

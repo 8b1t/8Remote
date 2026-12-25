@@ -401,6 +401,9 @@ struct ViewerWindow: View {
     @State private var hardwareKeyboardActive = false
     @State private var hardwareKeyboardUserDisabled = false
     @State private var relativeMouseMode = false
+    @State private var autoGameMouseSuppressed = false
+    @State private var hostHidesCursor = false
+    @State private var hostCursorVisible = true
     @State private var pointerLockActive = false
     #endif
 
@@ -418,6 +421,43 @@ struct ViewerWindow: View {
     #else
     init(sessionActive: Binding<Bool> = .constant(false)) {
         _sessionActive = sessionActive
+    }
+    #endif
+
+    #if os(iOS)
+    private var autoGameMouseActive: Bool {
+        session.connected
+            && session.hostSupportsRelativeMouse
+            && hostHidesCursor
+            && !hostCursorVisible
+            && !autoGameMouseSuppressed
+            && !panning && !showingNameEdit && !keyboardPanelShown
+            && !textFocused && !inviteFocused
+    }
+
+    private var effectiveRelativeMouseMode: Bool {
+        (relativeMouseMode || autoGameMouseActive) && session.hostSupportsRelativeMouse && !panning
+    }
+
+    private var gameMouseBinding: Binding<Bool> {
+        Binding(
+            get: { effectiveRelativeMouseMode },
+            set: { enabled in
+                if enabled {
+                    autoGameMouseSuppressed = false
+                    relativeMouseMode = true
+                    trackpadMode = false
+                    autoRequestHardwareKeyboard()
+                } else {
+                    relativeMouseMode = false
+                    pointerLockActive = false
+                    if !hostCursorVisible {
+                        autoGameMouseSuppressed = true
+                    }
+                }
+                syncTracksLocalCursor()
+            }
+        )
     }
     #endif
 
@@ -569,6 +609,10 @@ struct ViewerWindow: View {
     }
 
     private func withSessionHandlers<Content: View>(_ content: Content) -> some View {
+        withConnectionHandlers(withPointerHandlers(content))
+    }
+
+    private func withPointerHandlers<Content: View>(_ content: Content) -> some View {
         content
             .onChange(of: panning) { _, panning in
                 if panning {
@@ -597,9 +641,27 @@ struct ViewerWindow: View {
                 }
                 syncTracksLocalCursor()
             }
+            .onReceive(session.cursorModel.$hostHidesCursor) { hides in
+                if hostHidesCursor != hides { hostHidesCursor = hides }
+                syncTracksLocalCursor()
+            }
+            .onReceive(session.cursorModel.$hostCursorVisible) { visible in
+                if hostCursorVisible != visible { hostCursorVisible = visible }
+                if visible { autoGameMouseSuppressed = false }
+                syncTracksLocalCursor()
+            }
+            .onChange(of: effectiveRelativeMouseMode) { _, enabled in
+                if enabled {
+                    autoRequestHardwareKeyboard()
+                } else {
+                    pointerLockActive = false
+                }
+                syncTracksLocalCursor()
+            }
             .onChange(of: session.hostSupportsRelativeMouse) { _, supported in
                 if !supported {
                     relativeMouseMode = false
+                    autoGameMouseSuppressed = false
                     pointerLockActive = false
                 }
             }
@@ -608,6 +670,10 @@ struct ViewerWindow: View {
                 if !showing { autoRequestHardwareKeyboard() }
             }
             #endif
+    }
+
+    private func withConnectionHandlers<Content: View>(_ content: Content) -> some View {
+        content
             .onChange(of: session.connected) { _, connected in
                 #if DEBUG
                 updateDiagnosticWake()
@@ -625,6 +691,9 @@ struct ViewerWindow: View {
                     hardwareKeyboardUserDisabled = false
                     keyboardResignRequest = nil
                     relativeMouseMode = false
+                    autoGameMouseSuppressed = false
+                    hostHidesCursor = false
+                    hostCursorVisible = true
                     pointerLockActive = false
                     #endif
                     panning = false
@@ -722,7 +791,7 @@ struct ViewerWindow: View {
         #if os(iOS)
         let platform = ViewerSessionPlatform(
             trackpadMode: $trackpadMode,
-            relativeMouseMode: $relativeMouseMode,
+            relativeMouseMode: gameMouseBinding,
             pointerLockActive: $pointerLockActive,
             keyboardFocusRequest: keyboardFocusRequest,
             keyboardResignRequest: keyboardResignRequest,
@@ -968,7 +1037,7 @@ struct ViewerWindow: View {
 
     #if os(iOS)
     private func syncTracksLocalCursor() {
-        session.tracksLocalCursor = trackpadMode && !panning && !relativeMouseMode
+        session.tracksLocalCursor = trackpadMode && !panning && !effectiveRelativeMouseMode
     }
 
     private func autoRequestHardwareKeyboard() {
@@ -2613,9 +2682,11 @@ private struct ViewerSessionView: View {
                 .allowsHitTesting(false)
             }
             #if os(iOS)
-            LocalCursorOverlay(session: session, cursor: session.cursorModel,
-                               showFallbackCursor: platform.trackpadMode && !panning && !platform.relativeMouseMode)
-                .allowsHitTesting(false)
+            if !platform.relativeMouseMode {
+                LocalCursorOverlay(session: session, cursor: session.cursorModel,
+                                   showFallbackCursor: platform.trackpadMode && !panning)
+                    .allowsHitTesting(false)
+            }
             #endif
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -2696,10 +2767,16 @@ private struct ViewerSessionView: View {
                     .allowsHitTesting(false)
             } else {
                 #if os(iOS)
-                if platform.relativeMouseMode && !controlsHidden {
-                    Text(platform.pointerLockActive
-                         ? "Game Mouse locked · ⌘Tab or tap Game Mouse to unlock"
-                         : "Game Mouse · tap screen to lock pointer (full screen) · drag to look")
+                if platform.relativeMouseMode && !platform.pointerLockActive {
+                    Text("Game Mouse · tap screen or use Full Screen (not Stage Manager) for 360° lock")
+                        .font(.caption)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .eightRemoteFloatingPanel(radius: 12)
+                        .padding(16)
+                        .allowsHitTesting(false)
+                } else if platform.relativeMouseMode && platform.pointerLockActive && !controlsHidden {
+                    Text("Game Mouse locked (360°) · Esc for menu · tap Game Mouse to unlock")
                         .font(.caption)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 6)

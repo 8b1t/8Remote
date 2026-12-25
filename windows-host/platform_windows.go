@@ -325,9 +325,14 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 				wantCursor.Store(true)
 				if isDXGI {
 					dxgiCap.SetLocalCursorMode(true)
-					dxgiCap.SetOnCursorUpdate(func(x, y float32, kind LocalCursorKind, visible bool) {
+					dxgiCap.SetOnCursorUpdate(func(x, y float32, kind LocalCursorKind, visible bool, priority bool) {
 						if msg, err := EncodeLocalCursorState(x, y, kind, visible); err == nil {
-							enqueueSide(msg)
+							if priority {
+								sendControl(msg)
+								hostLogf("Windows cursor state: visible=%v", visible)
+							} else {
+								enqueueSide(msg)
+							}
 						}
 					})
 					sendControl(EncodeLocalCursorAccepted())

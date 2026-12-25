@@ -529,6 +529,7 @@ func serveConnection(cfg HostConfig, conn net.Conn, secret []byte, relayPrelude 
 	var stopOnce sync.Once
 	var mu sync.Mutex
 	var loggedFirstKeyInput atomic.Bool
+	var loggedFirstRelMouse atomic.Bool
 	var loggedInputDisabled atomic.Bool
 	var onFeedbackReq func()
 	var onDecodedACK func(uint64)
@@ -697,6 +698,9 @@ func serveConnection(cfg HostConfig, conn net.Conn, secret []byte, relayPrelude 
 			}
 			if (msg.Kind == "keyDown" || msg.Kind == "text") && !loggedFirstKeyInput.Swap(true) {
 				hostLogf("First keyboard input accepted (kind=%s)", msg.Kind)
+			}
+			if msg.Kind == "relativeMove" && msg.Dx != nil && msg.Dy != nil && !loggedFirstRelMouse.Swap(true) {
+				hostLogf("First relative mouse input accepted (dx=%.1f dy=%.1f)", *msg.Dx, *msg.Dy)
 			}
 			if !dispatcher.Enqueue(msg) {
 				ch.Close("input queue overflow")
