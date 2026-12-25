@@ -473,6 +473,8 @@ func (a *guiApp) handleClick(hwnd uintptr, ctl uiControlID) {
 		a.ctrl.SetQuality(uiQualities[ctl-ctlQuality0])
 	case ctlFPS0, ctlFPS1, ctlFPS2:
 		a.ctrl.SetFPS(uiFPSOptions[ctl-ctlFPS0])
+	case ctlCodec0, ctlCodec1, ctlCodec2:
+		a.ctrl.SetCodec(uiCodecKeys[ctl-ctlCodec0])
 	}
 }
 

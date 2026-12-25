@@ -192,6 +192,7 @@ type MFH264Encoder struct {
 	fps              int
 	bitrate          int
 	codec            VideoCodec
+	strictHEVC       bool
 	dxgiManager      unsafe.Pointer
 	zeroCopyGPU      bool
 	profileName      string
@@ -219,20 +220,21 @@ type MFH264Encoder struct {
 }
 
 func NewMFH264Encoder(width, height, fps, bitrate int, profile string) (*MFH264Encoder, error) {
-	return NewMFEncoder(width, height, fps, bitrate, CodecH264, profile, nil, false)
+	return NewMFEncoder(width, height, fps, bitrate, CodecH264, profile, nil, false, true)
 }
 
 func NewMFH264EncoderWithOptions(width, height, fps, bitrate int, profile string, forceSW bool) (*MFH264Encoder, error) {
-	return NewMFEncoder(width, height, fps, bitrate, CodecH264, profile, nil, forceSW)
+	return NewMFEncoder(width, height, fps, bitrate, CodecH264, profile, nil, forceSW, true)
 }
 
-func NewMFEncoder(width, height, fps, bitrate int, codec VideoCodec, profile string, dxgiManager unsafe.Pointer, forceSW bool) (*MFH264Encoder, error) {
+func NewMFEncoder(width, height, fps, bitrate int, codec VideoCodec, profile string, dxgiManager unsafe.Pointer, forceSW bool, strictHEVC bool) (*MFH264Encoder, error) {
 	e := &MFH264Encoder{
 		width:       width,
 		height:      height,
 		fps:         fps,
 		bitrate:     bitrate,
 		codec:       codec,
+		strictHEVC:  strictHEVC,
 		dxgiManager: dxgiManager,
 	}
 	cleanup := func() { e.Close() }
@@ -563,8 +565,11 @@ func (e *MFH264Encoder) configureAndStartMFT(profile string) error {
 
 	// Re-apply ICodecAPI settings AFTER type negotiation so they stick for active encoding.
 	e.applyCodecAPISettings()
-	if e.codec == CodecHEVC && (!e.lowLatencyOK || !e.zeroBFramesOK) {
-		return fmt.Errorf("HEVC MFT rejected low-latency/zero-B-frame config (lowLatency=%v zeroB=%v)", e.lowLatencyOK, e.zeroBFramesOK)
+	if e.codec == CodecHEVC && !e.lowLatencyOK && !e.zeroBFramesOK {
+		if e.strictHEVC {
+			return fmt.Errorf("HEVC MFT rejected both low-latency and zero-B-frame config")
+		}
+		hostLogf("Warning: HEVC MFT %q did not confirm lowLatency or zeroB; continuing because HEVC was explicitly selected", e.friendlyName)
 	}
 	e.refreshOutputStreamInfo()
 
@@ -617,23 +622,26 @@ func (e *MFH264Encoder) Summary() string {
 }
 
 func (e *MFH264Encoder) ShortSummary() string {
-	codecName := "H.264"
-	if e.codec == CodecHEVC {
-		codecName = "HEVC"
-	}
-	name := e.friendlyName
-	if name == "" {
-		if e.isHardware {
-			name = "HW " + codecName
-		} else {
-			name = "SW " + codecName
-		}
+	lower := strings.ToLower(e.friendlyName)
+	vendor := "SW"
+	switch {
+	case strings.Contains(lower, "nvidia"):
+		vendor = "NVIDIA"
+	case strings.Contains(lower, "intel"):
+		vendor = "Intel"
+	case strings.Contains(lower, "amd") || strings.Contains(lower, "radeon"):
+		vendor = "AMD"
+	case e.isHardware:
+		vendor = "HW"
 	}
 	path := "CPU"
 	if e.zeroCopyGPU {
 		path = "GPU"
 	}
-	return fmt.Sprintf("%s %s/%s (%s)", name, codecName, path, e.profileName)
+	if e.codec == CodecHEVC {
+		return fmt.Sprintf("HEVC (H.265) · %s %s", vendor, path)
+	}
+	return fmt.Sprintf("H.264 · %s %s (%s)", vendor, path, e.profileName)
 }
 
 func (e *MFH264Encoder) refreshOutputStreamInfo() {

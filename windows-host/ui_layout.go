@@ -9,13 +9,15 @@ import (
 
 const (
 	uiLogicalW = 740
-	uiLogicalH = 536
+	uiLogicalH = 592
 )
 
 var (
 	uiQualities     = []string{"720p", "1080p", "1440p", "ipad", "native"}
 	uiQualityLabels = []string{"720p", "1080p", "1440p", "iPad", "Native"}
 	uiFPSOptions    = []int{30, 60, 120}
+	uiCodecKeys     = []string{"auto", "hevc", "h264"}
+	uiCodecLabels   = []string{"Auto", "HEVC (H.265)", "H.264"}
 )
 
 type uiControlID int
@@ -38,6 +40,9 @@ const (
 	ctlFPS0
 	ctlFPS1
 	ctlFPS2
+	ctlCodec0
+	ctlCodec1
+	ctlCodec2
 )
 
 type uiRect struct {
@@ -127,6 +132,10 @@ type uiLayout struct {
 	FPSTrack uiRect
 	FPSBtns  [3]uiRect
 
+	CodecLabel uiRect
+	CodecTrack uiRect
+	CodecBtns  [3]uiRect
+
 	RightTitle   uiRect
 	QRCard       uiRect
 	CopyInvite   uiRect
@@ -160,8 +169,8 @@ func computeUILayout(w, h, dpi int, snap HostStatusSnapshot) uiLayout {
 		BadgeBox:  r(152, 18, 96, 20),
 		StatusBox: r(516, 14, 204, 28),
 
-		LeftCard:  r(20, 62, 384, 438),
-		RightCard: r(420, 62, 300, 438),
+		LeftCard:  r(20, 62, 384, 492),
+		RightCard: r(420, 62, 300, 492),
 
 		// Left card internal layout (x: 38..386, width 348)
 		StartStopBtn: r(38, 80, 348, 42),
@@ -183,22 +192,25 @@ func computeUILayout(w, h, dpi int, snap HostStatusSnapshot) uiLayout {
 		FPSLabel: r(38, 424, 348, 18),
 		FPSTrack: r(38, 444, 348, 30),
 
+		CodecLabel: r(38, 484, 348, 18),
+		CodecTrack: r(38, 504, 348, 30),
+
 		// Right card internal layout (x: 438..702, width 264)
-		RightTitle: r(438, 80, 264, 26),
-		QRCard:     r(458, 124, 224, 224),
-		CopyInvite: r(458, 366, 224, 38),
-		RightNote:  r(438, 422, 264, 28),
-		EmblemBox:  r(480, 146, 180, 140),
+		RightTitle: r(438, 82, 264, 26),
+		QRCard:     r(458, 134, 224, 224),
+		CopyInvite: r(458, 380, 224, 38),
+		RightNote:  r(438, 444, 264, 28),
+		EmblemBox:  r(480, 164, 180, 140),
 
 		Metrics: [4]uiRect{
-			r(438, 142, 126, 76),
-			r(576, 142, 126, 76),
-			r(438, 228, 126, 76),
-			r(576, 228, 126, 76),
+			r(438, 150, 126, 76),
+			r(576, 150, 126, 76),
+			r(438, 236, 126, 76),
+			r(576, 236, 126, 76),
 		},
 
-		FooterLeft:  r(22, 507, 420, 22),
-		FooterRight: r(450, 507, 268, 22),
+		FooterLeft:  r(22, 562, 420, 22),
+		FooterRight: r(450, 562, 268, 22),
 	}
 
 	// Address row segments.
@@ -229,6 +241,16 @@ func computeUILayout(w, h, dpi int, snap HostStatusSnapshot) uiLayout {
 		bx0 := l.FPSTrack.X + fPad + (fInnerW*i)/3
 		bx1 := l.FPSTrack.X + fPad + (fInnerW*(i+1))/3
 		l.FPSBtns[i] = uiRect{X: bx0, Y: l.FPSTrack.Y + fPad, W: bx1 - bx0, H: fBtnH}
+	}
+
+	// Codec segmented buttons inside track.
+	cPad := p(3)
+	cInnerW := l.CodecTrack.W - cPad*2
+	cBtnH := l.CodecTrack.H - cPad*2
+	for i := 0; i < 3; i++ {
+		bx0 := l.CodecTrack.X + cPad + (cInnerW*i)/3
+		bx1 := l.CodecTrack.X + cPad + (cInnerW*(i+1))/3
+		l.CodecBtns[i] = uiRect{X: bx0, Y: l.CodecTrack.Y + cPad, W: bx1 - bx0, H: cBtnH}
 	}
 
 	return l
@@ -270,6 +292,11 @@ func (l uiLayout) HitTest(x, y int, snap HostStatusSnapshot) uiControlID {
 		for i, btn := range l.FPSBtns {
 			if btn.Contains(x, y) {
 				return ctlFPS0 + uiControlID(i)
+			}
+		}
+		for i, btn := range l.CodecBtns {
+			if btn.Contains(x, y) {
+				return ctlCodec0 + uiControlID(i)
 			}
 		}
 	}
@@ -537,6 +564,37 @@ func renderUI(canvas *uiCanvas, l uiLayout, snap HostStatusSnapshot, ui uiIntera
 		addText(btn, fmt.Sprintf("%d fps", fps), fontPill, col, alignCenter, true)
 	}
 
+	// Segmented Codec selector
+	addText(l.CodecLabel, "Video codec", fontCaption, colTextSecondary, alignLeft, true)
+	canvas.FillRoundedRect(l.CodecTrack.X, l.CodecTrack.Y, l.CodecTrack.W, l.CodecTrack.H, p(9), colWell)
+	canvas.StrokeRoundedRect(l.CodecTrack.X, l.CodecTrack.Y, l.CodecTrack.W, l.CodecTrack.H, p(9), colCardBorder)
+	activeCodec := normalizeCodecKey(snap.Codec)
+	for i, key := range uiCodecKeys {
+		btn := l.CodecBtns[i]
+		selected := activeCodec == key
+		hovered := !snap.IsSharing() && ui.Hovered == ctlCodec0+uiControlID(i)
+		if selected {
+			selCol := colInsetHover
+			if snap.IsSharing() {
+				selCol = colInset
+			}
+			canvas.FillRoundedRect(btn.X, btn.Y, btn.W, btn.H, p(6), selCol)
+			canvas.StrokeRoundedRect(btn.X, btn.Y, btn.W, btn.H, p(6), colStopBorder)
+		} else if hovered {
+			canvas.FillRoundedRect(btn.X, btn.Y, btn.W, btn.H, p(6), rgba(255, 255, 255, 10))
+		}
+		col := colTextSecondary
+		if selected {
+			col = colTextPrimary
+			if snap.IsSharing() {
+				col = colTextSecondary
+			}
+		} else if snap.IsSharing() {
+			col = colTextMuted
+		}
+		addText(btn, uiCodecLabels[i], fontPill, col, alignCenter, true)
+	}
+
 	// Right card content by state
 	switch {
 	case snap.Phase == PhaseWaiting && snap.InviteURL != "":
@@ -596,7 +654,7 @@ func renderUI(canvas *uiCanvas, l uiLayout, snap HostStatusSnapshot, ui uiIntera
 			addText(lr, labels[i], fontCaption, colTextSecondary, alignLeft, true)
 			addText(vr, values[i], fontMetricVal, valCols[i], alignLeft, true)
 		}
-		awakePill := uiRect{X: l.RightCard.X + p(24), Y: l.RightCard.Y + p(264), W: l.RightCard.W - p(48), H: p(34)}
+		awakePill := uiRect{X: l.RightCard.X + p(24), Y: l.RightCard.Y + p(272), W: l.RightCard.W - p(48), H: p(34)}
 		pBg, pBorder, pCol, pText := colWell, colCardBorder, colTextSecondary, "Idle sleep: system default"
 		if snap.KeepAwakeActive {
 			pBg, pBorder, pCol, pText = rgb(16, 28, 22), rgb(31, 66, 46), colLive, "Keep awake: active"
@@ -605,7 +663,7 @@ func renderUI(canvas *uiCanvas, l uiLayout, snap HostStatusSnapshot, ui uiIntera
 		canvas.StrokeRoundedRect(awakePill.X, awakePill.Y, awakePill.W, awakePill.H, p(9), pBorder)
 		addText(awakePill, pText, fontCaption, pCol, alignCenter, true)
 		if snap.Reusable {
-			reusablePill := uiRect{X: l.RightCard.X + p(24), Y: l.RightCard.Y + p(308), W: l.RightCard.W - p(48), H: p(34)}
+			reusablePill := uiRect{X: l.RightCard.X + p(24), Y: l.RightCard.Y + p(316), W: l.RightCard.W - p(48), H: p(34)}
 			canvas.FillRoundedRect(reusablePill.X, reusablePill.Y, reusablePill.W, reusablePill.H, p(9), rgb(18, 24, 38))
 			canvas.StrokeRoundedRect(reusablePill.X, reusablePill.Y, reusablePill.W, reusablePill.H, p(9), rgb(36, 56, 98))
 			addText(reusablePill, "Reusable · stays ready on disconnect", fontCaption, colAccentTint, alignCenter, true)
@@ -614,7 +672,7 @@ func renderUI(canvas *uiCanvas, l uiLayout, snap HostStatusSnapshot, ui uiIntera
 
 	case snap.Phase == PhaseError:
 		addText(l.RightTitle, "Session stopped", fontSection, colAttention, alignCenter, true)
-		box := uiRect{X: l.RightCard.X + p(20), Y: l.RightCard.Y + p(68), W: l.RightCard.W - p(40), H: p(170)}
+		box := uiRect{X: l.RightCard.X + p(20), Y: l.RightCard.Y + p(76), W: l.RightCard.W - p(40), H: p(180)}
 		canvas.FillRoundedRect(box.X, box.Y, box.W, box.H, p(12), colWell)
 		canvas.StrokeRoundedRect(box.X, box.Y, box.W, box.H, p(12), rgb(78, 54, 24))
 		canvas.DrawStatusDot(float64(box.X+box.W/2), float64(box.Y+p(38)), float64(p(24)), PhaseError)

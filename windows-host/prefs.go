@@ -13,6 +13,7 @@ type HostPreferences struct {
 	KeepAwake bool   `json:"keepAwake"`
 	Quality   string `json:"quality,omitempty"`
 	FPS       int    `json:"fps,omitempty"`
+	Codec     string `json:"codec,omitempty"`
 }
 
 func hostPreferencesPath() string {
@@ -47,6 +48,9 @@ func LoadHostPreferences() HostPreferences {
 	if loaded.FPS != 30 && loaded.FPS != 60 && loaded.FPS != 120 {
 		loaded.FPS = 0
 	}
+	if loaded.Codec != "" {
+		loaded.Codec = normalizeCodecKey(loaded.Codec)
+	}
 	return loaded
 }
 
@@ -60,6 +64,9 @@ func SaveHostPreferences(p HostPreferences) {
 	}
 	if p.FPS != 30 && p.FPS != 60 && p.FPS != 120 {
 		p.FPS = 0
+	}
+	if p.Codec != "" {
+		p.Codec = normalizeCodecKey(p.Codec)
 	}
 	data, err := json.Marshal(p)
 	if err != nil {

@@ -22,6 +22,7 @@ type HostConfig struct {
 	FPS                int
 	Bitrate            int
 	Profile            string
+	Codec              string
 	AllowInput         bool
 	KeepAwake          bool
 	Reusable           bool
@@ -134,6 +135,7 @@ func main() {
 	swEncoderFlag := flag.Bool("sw-encoder", false, "Force software H.264 encoder instead of hardware MFT")
 	gdiFlag := flag.Bool("gdi", false, "Force GDI BitBlt capture instead of DXGI Desktop Duplication")
 	h264Flag := flag.Bool("h264", false, "Disable HEVC negotiation and force H.264 video")
+	codecFlag := flag.String("codec", "auto", "Video codec preference: auto, hevc (h265), or h264")
 	cpuNV12Flag := flag.Bool("cpu-nv12", false, "Disable D3D11 zero-copy GPU NV12 path and use CPU conversion")
 	noUDPFlag := flag.Bool("no-udp", false, "Disable hybrid UDP + XOR FEC P-frames and keep all video on TCP")
 	noAudioFlag := flag.Bool("no-audio", false, "Disable WASAPI loopback PCM audio forwarding")
@@ -199,6 +201,18 @@ func main() {
 		os.Exit(2)
 	}
 
+	rawCodec := strings.ToLower(strings.TrimSpace(*codecFlag))
+	switch rawCodec {
+	case "auto", "hevc", "h265", "h.265", "265", "h264", "h.264", "264":
+	default:
+		fmt.Fprintf(os.Stderr, "Error: unsupported --codec %q (use auto, hevc/h265, or h264)\n", *codecFlag)
+		os.Exit(2)
+	}
+	codec := normalizeCodecKey(rawCodec)
+	if *h264Flag {
+		codec = "h264"
+	}
+
 	var testW, testH int
 	_, _ = fmt.Sscanf(*testSizeFlag, "%dx%d", &testW, &testH)
 
@@ -225,12 +239,13 @@ func main() {
 		FPS:            *fpsFlag,
 		Bitrate:        bitrate,
 		Profile:        prof,
+		Codec:          codec,
 		AllowInput:     *allowInputFlag,
 		KeepAwake:      *keepAwakeFlag,
 		Reusable:       *reusableFlag && strings.TrimSpace(*relayFlag) == "",
 		ForceSW:        *swEncoderFlag,
 		ForceGDI:       *gdiFlag,
-		ForceH264:      *h264Flag,
+		ForceH264:      codec == "h264",
 		ForceCPUNV12:   *cpuNV12Flag,
 		DisableUDP:     *noUDPFlag,
 		DisableAudio:   *noAudioFlag,
@@ -267,6 +282,10 @@ func main() {
 					cfg.Bitrate = qbr
 				}
 			}
+		}
+		if !explicitFlags["codec"] && !explicitFlags["h264"] && prefs.Codec != "" {
+			cfg.Codec = normalizeCodecKey(prefs.Codec)
+			cfg.ForceH264 = (cfg.Codec == "h264")
 		}
 	}
 
@@ -305,8 +324,8 @@ func main() {
 		}
 	}()
 
-	hostLogf("Config: quality=%s max=%dx%d fps=%d bitrate=%dMbps profile=%s allowInput=%v keepAwake=%v reusable=%v forceSW=%v forceGDI=%v port=%d",
-		*qualityFlag, cfg.MaxWidth, cfg.MaxHeight, cfg.FPS, cfg.Bitrate/1_000_000, cfg.Profile, cfg.AllowInput, awake.Active(), cfg.Reusable, cfg.ForceSW, cfg.ForceGDI, cfg.Port)
+	hostLogf("Config: quality=%s max=%dx%d fps=%d codec=%s bitrate=%dMbps profile=%s allowInput=%v keepAwake=%v reusable=%v forceSW=%v forceGDI=%v port=%d",
+		*qualityFlag, cfg.MaxWidth, cfg.MaxHeight, cfg.FPS, cfg.Codec, cfg.Bitrate/1_000_000, cfg.Profile, cfg.AllowInput, awake.Active(), cfg.Reusable, cfg.ForceSW, cfg.ForceGDI, cfg.Port)
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)

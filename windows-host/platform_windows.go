@@ -186,6 +186,7 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 	}()
 
 	var wantHEVC, wantCursor, wantUDP, wantAudio atomic.Bool
+	hevcArrivedCh := make(chan struct{}, 1)
 	var audioMuted atomic.Bool
 	var audioAccepted atomic.Bool
 	var firstKeyframeSent atomic.Bool
@@ -315,6 +316,10 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 		cfg.HookV18Controls(StreamV18Hooks{
 			OnHEVCReq: func() {
 				wantHEVC.Store(true)
+				select {
+				case hevcArrivedCh <- struct{}{}:
+				default:
+				}
 			},
 			OnLocalCursorReq: func() {
 				wantCursor.Store(true)
@@ -353,8 +358,11 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 		})
 	}
 
-	// Brief 50 ms wait so initial viewer capability pings (8RVC/8RCU/8RUD/8RAU) arrive before encoder init.
-	if !waitCapPing(stopCh, 50*time.Millisecond) {
+	codecMode := normalizeCodecKey(cfg.Codec)
+	if cfg.ForceH264 {
+		codecMode = "h264"
+	}
+	if !waitCapPings(stopCh, hevcArrivedCh, &wantHEVC, codecMode, cfg.ForceSW) {
 		return
 	}
 
@@ -369,7 +377,13 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 		}
 	}
 
-	tryHEVC := wantHEVC.Load() && !cfg.ForceH264 && !cfg.ForceSW
+	tryHEVC := wantHEVC.Load() && codecMode != "h264" && !cfg.ForceSW
+	strictHEVC := codecMode != "hevc"
+	if codecMode == "hevc" && !wantHEVC.Load() {
+		hostLogf("Codec preference is HEVC (H.265), but viewer did not advertise HEVC support (8RVC); falling back to H.264")
+	} else if codecMode == "hevc" && cfg.ForceSW {
+		hostLogf("Codec preference is HEVC (H.265), but --sw-encoder is enabled; falling back to software H.264")
+	}
 	type encAttempt struct {
 		codec VideoCodec
 		mgr   unsafe.Pointer
@@ -390,7 +404,7 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 
 	var initErr error
 	for _, att := range attempts {
-		candidate, cerr := NewMFEncoder(w, h, cfg.FPS, cfg.Bitrate, att.codec, cfg.Profile, att.mgr, att.sw)
+		candidate, cerr := NewMFEncoder(w, h, cfg.FPS, cfg.Bitrate, att.codec, cfg.Profile, att.mgr, att.sw, strictHEVC)
 		if cerr == nil {
 			enc = candidate
 			if att.mgr == nil && isDXGI {
@@ -427,7 +441,7 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 	}
 
 	hostLogf("Screen capture ready (%s): %dx%d -> %dx%d", capturer.BackendName(), srcW, srcH, w, h)
-	streamInfo := capturer.BackendName() + " · " + enc.ShortSummary()
+	streamInfo := enc.ShortSummary() + " · " + capturer.BackendName()
 	hostLogf("Media Foundation encoder ready: %s | capture=%s | streaming %dx%d @ %d fps (%d Mbps)",
 		enc.Summary(), capturer.BackendName(), w, h, cfg.FPS, cfg.Bitrate/1_000_000)
 	if cfg.OnStreamInfo != nil {
@@ -720,14 +734,26 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 			comRelease(sample)
 			encNs = time.Since(tEnc).Nanoseconds()
 			if err != nil && !gotFirstPacket {
-				hostLogf("GPU zero-copy encoder failed before first frame (%v); falling back to CPU NV12 H.264", err)
+				failedHEVC := enc.Codec() == CodecHEVC
 				encMu.Lock()
 				enc.Close()
 				enc = nil
 				encMu.Unlock()
 				dxgiCap.DisableGPUZeroCopy()
 				useGPUZeroCopy = false
-				newEnc, nerr := NewMFH264EncoderWithOptions(w, h, cfg.FPS, cfg.Bitrate, cfg.Profile, false)
+				var newEnc *MFH264Encoder
+				var nerr error
+				if failedHEVC {
+					hostLogf("GPU zero-copy HEVC encoder failed before first frame (%v); trying CPU NV12 HW HEVC", err)
+					newEnc, nerr = NewMFEncoder(w, h, cfg.FPS, cfg.Bitrate, CodecHEVC, cfg.Profile, nil, false, strictHEVC)
+					if nerr != nil {
+						hostLogf("CPU NV12 HW HEVC fallback failed (%v); falling back to CPU NV12 H.264", nerr)
+						newEnc, nerr = NewMFH264EncoderWithOptions(w, h, cfg.FPS, cfg.Bitrate, cfg.Profile, false)
+					}
+				} else {
+					hostLogf("GPU zero-copy encoder failed before first frame (%v); falling back to CPU NV12 H.264", err)
+					newEnc, nerr = NewMFH264EncoderWithOptions(w, h, cfg.FPS, cfg.Bitrate, cfg.Profile, false)
+				}
 				if nerr != nil {
 					hostLogf("CPU NV12 fallback encoder init failed: %v", nerr)
 					ch.Close("video encoder failed: " + nerr.Error())
@@ -736,7 +762,7 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 				encMu.Lock()
 				enc = newEnc
 				encMu.Unlock()
-				streamInfo = capturer.BackendName() + " · " + enc.ShortSummary()
+				streamInfo = enc.ShortSummary() + " · " + capturer.BackendName()
 				if cfg.OnStreamInfo != nil {
 					cfg.OnStreamInfo(w, h, streamInfo)
 				}
@@ -781,7 +807,7 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 				encMu.Lock()
 				enc = newEnc
 				encMu.Unlock()
-				streamInfo = capturer.BackendName() + " · " + enc.ShortSummary()
+				streamInfo = enc.ShortSummary() + " · " + capturer.BackendName()
 				if cfg.OnStreamInfo != nil {
 					cfg.OnStreamInfo(w, h, streamInfo)
 				}
@@ -821,12 +847,27 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 	}
 }
 
-func waitCapPing(stopCh <-chan struct{}, d time.Duration) bool {
-	t := time.NewTimer(d)
+func waitCapPings(stopCh <-chan struct{}, hevcArrivedCh <-chan struct{}, wantHEVC *atomic.Bool, codecMode string, forceSW bool) bool {
+	if codecMode == "h264" || forceSW {
+		t := time.NewTimer(50 * time.Millisecond)
+		defer t.Stop()
+		select {
+		case <-stopCh:
+			return false
+		case <-t.C:
+			return true
+		}
+	}
+	if wantHEVC.Load() {
+		return true
+	}
+	t := time.NewTimer(200 * time.Millisecond)
 	defer t.Stop()
 	select {
 	case <-stopCh:
 		return false
+	case <-hevcArrivedCh:
+		return true
 	case <-t.C:
 		return true
 	}

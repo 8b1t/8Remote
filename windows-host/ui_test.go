@@ -24,6 +24,7 @@ func testSnapshots() map[string]HostStatusSnapshot {
 			UseTailscale:     true,
 			Quality:          "1080p",
 			FPS:              60,
+			Codec:            "auto",
 			BitrateMbps:      12,
 			AllowInput:       false,
 			KeepAwake:        true,
@@ -37,6 +38,7 @@ func testSnapshots() map[string]HostStatusSnapshot {
 			CanSwitchAddress: false,
 			Quality:          "1440p",
 			FPS:              60,
+			Codec:            "hevc",
 			BitrateMbps:      18,
 			AllowInput:       true,
 			KeepAwake:        true,
@@ -53,6 +55,7 @@ func testSnapshots() map[string]HostStatusSnapshot {
 			AddressValue:    "192.168.1.50",
 			Quality:         "native",
 			FPS:             120,
+			Codec:           "hevc",
 			BitrateMbps:     48,
 			AllowInput:      true,
 			KeepAwake:       true,
@@ -71,6 +74,7 @@ func testSnapshots() map[string]HostStatusSnapshot {
 			AddressValue: "192.168.1.50",
 			Quality:      "1080p",
 			FPS:          60,
+			Codec:        "h264",
 			BitrateMbps:  12,
 			ErrorMessage: "Could not listen on port 48732",
 		},
@@ -105,6 +109,7 @@ func TestUILayoutDPIAndBounds(t *testing.T) {
 				{"ResetPairingBtn", l.ResetPairingBtn},
 				{"QualityTrack", l.QualityTrack},
 				{"FPSTrack", l.FPSTrack},
+				{"CodecTrack", l.CodecTrack},
 				{"QRCard", l.QRCard},
 				{"CopyInvite", l.CopyInvite},
 			}
@@ -117,8 +122,13 @@ func TestUILayoutDPIAndBounds(t *testing.T) {
 			if l.LeftCard.Overlaps(l.RightCard) {
 				t.Fatalf("dpi=%d cards overlap", dpi)
 			}
-			if l.InputRow.Overlaps(l.AwakeRow) || l.AwakeRow.Overlaps(l.ReusableRow) || l.ReusableRow.Overlaps(l.QualityTrack) || l.QualityTrack.Overlaps(l.FPSTrack) {
+			if l.InputRow.Overlaps(l.AwakeRow) || l.AwakeRow.Overlaps(l.ReusableRow) || l.ReusableRow.Overlaps(l.QualityTrack) || l.QualityTrack.Overlaps(l.FPSTrack) || l.FPSTrack.Overlaps(l.CodecTrack) {
 				t.Fatalf("dpi=%d left card rows overlap", dpi)
+			}
+			if l.CodecTrack.X < l.LeftCard.X || l.CodecTrack.Y < l.LeftCard.Y ||
+				l.CodecTrack.X+l.CodecTrack.W > l.LeftCard.X+l.LeftCard.W ||
+				l.CodecTrack.Y+l.CodecTrack.H > l.LeftCard.Y+l.LeftCard.H {
+				t.Fatalf("dpi=%d state=%s CodecTrack not inside LeftCard: %+v not in %+v", dpi, name, l.CodecTrack, l.LeftCard)
 			}
 			if l.ResetPairingBtn.Overlaps(l.ReusableToggle) {
 				t.Fatalf("dpi=%d ResetPairingBtn overlaps ReusableToggle", dpi)
@@ -178,6 +188,11 @@ func TestUIHitTestControls(t *testing.T) {
 			t.Fatalf("FPSBtn[%d] hit=%v", i, got)
 		}
 	}
+	for i, btn := range l.CodecBtns {
+		if got := hit(l, btn, idle); got != ctlCodec0+uiControlID(i) {
+			t.Fatalf("CodecBtn[%d] hit=%v", i, got)
+		}
+	}
 
 	waiting := snaps["waiting"]
 	lw := computeUILayout(uiLogicalW, uiLogicalH, 96, waiting)
@@ -189,6 +204,9 @@ func TestUIHitTestControls(t *testing.T) {
 	}
 	if got := hit(lw, lw.FPSBtns[0], waiting); got != ctlNone {
 		t.Fatalf("FPSBtn must be locked while waiting, got=%v", got)
+	}
+	if got := hit(lw, lw.CodecBtns[0], waiting); got != ctlNone {
+		t.Fatalf("CodecBtn must be locked while waiting, got=%v", got)
 	}
 	if got := hit(lw, lw.InputToggle, waiting); got != ctlToggleInput {
 		t.Fatalf("ToggleInput must stay live while sharing, got=%v", got)
@@ -249,8 +267,9 @@ func TestHostControllerLoopbackLifecycle(t *testing.T) {
 
 	ctrl.SetQuality("1440p")
 	ctrl.SetFPS(120)
+	ctrl.SetCodec("hevc")
 	s0 := ctrl.Snapshot()
-	if s0.Quality != "1440p" || s0.FPS != 120 || s0.IsSharing() {
+	if s0.Quality != "1440p" || s0.FPS != 120 || s0.Codec != "hevc" || s0.IsSharing() {
 		t.Fatalf("unexpected initial snapshot after edits: %+v", s0)
 	}
 
@@ -271,11 +290,12 @@ func TestHostControllerLoopbackLifecycle(t *testing.T) {
 		t.Fatalf("generated invite invalid: %v", err)
 	}
 
-	// Quality & FPS must be locked while sharing.
+	// Quality, FPS, and Codec must be locked while sharing.
 	ctrl.SetQuality("720p")
 	ctrl.SetFPS(30)
-	if s := ctrl.Snapshot(); s.Quality != "1440p" || s.FPS != 120 {
-		t.Fatalf("quality/fps mutated while sharing: %+v", s)
+	ctrl.SetCodec("h264")
+	if s := ctrl.Snapshot(); s.Quality != "1440p" || s.FPS != 120 || s.Codec != "hevc" {
+		t.Fatalf("quality/fps/codec mutated while sharing: %+v", s)
 	}
 
 	// AllowInput stays live-toggleable while sharing.
@@ -455,4 +475,39 @@ func appendUint(dst []byte, v uint64) []byte {
 		v /= 10
 	}
 	return append(dst, buf[i:]...)
+}
+
+func TestCodecNormalizationAndPrefsRoundTrip(t *testing.T) {
+	cases := map[string]string{
+		"auto":    "auto",
+		"hevc":    "hevc",
+		"h265":    "hevc",
+		"H.265":   "hevc",
+		"265":     "hevc",
+		"h264":    "h264",
+		"H.264":   "h264",
+		"264":     "h264",
+		"":        "auto",
+		"invalid": "auto",
+	}
+	for in, want := range cases {
+		if got := normalizeCodecKey(in); got != want {
+			t.Fatalf("normalizeCodecKey(%q)=%q, want %q", in, got, want)
+		}
+	}
+
+	tmp := t.TempDir()
+	t.Setenv("LOCALAPPDATA", tmp)
+	want := HostPreferences{
+		Reusable:  true,
+		KeepAwake: true,
+		Quality:   "1440p",
+		FPS:       120,
+		Codec:     "h265",
+	}
+	SaveHostPreferences(want)
+	got := LoadHostPreferences()
+	if got.Codec != "hevc" || got.Quality != "1440p" || got.FPS != 120 || !got.Reusable || !got.KeepAwake {
+		t.Fatalf("prefs round-trip mismatch: got=%+v", got)
+	}
 }

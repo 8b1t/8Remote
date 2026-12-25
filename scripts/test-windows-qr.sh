@@ -30,9 +30,9 @@ func acceptPrivateViewer(net.Listener) (net.Conn, error) { return nil, nil }
 func serveConnection(HostConfig, net.Conn, []byte, string, *WindowsInput, func()) {}
 func newPlatformKeepAwake(bool) (*KeepAwake, error) { return &KeepAwake{}, nil }
 type HostConfig struct {
-	HostAddress, RelayAddress string
+	HostAddress, RelayAddress, Codec string
 	Port, MaxWidth, MaxHeight, FPS, Bitrate int
-	AllowInput, KeepAwake, Reusable, CLI bool
+	AllowInput, KeepAwake, Reusable, CLI, ForceH264 bool
 	AllowInputCheck func() bool
 	OnStreamInfo func(int, int, string)
 	OnFramesSent func(uint64)
@@ -53,6 +53,7 @@ type HostPreferences struct {
 	KeepAwake bool
 	Quality   string
 	FPS       int
+	Codec     string
 }
 func SaveHostPreferences(HostPreferences) {}
 type HostChannel struct{}
@@ -186,7 +187,7 @@ func main() {
 		fmt.Fprintf(manifest, "%s\t%s\t%s\n", tc.name, invFlag, tc.payload)
 	}
 
-	// Verify QR straight from the full 740x476 rendered Windows GUI waiting screen.
+	// Verify QR straight from the full 740x592 rendered Windows GUI waiting screen.
 	directPayload := "eightremote://connect?v=1&host=192.168.1.50&port=48732&key=qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqo"
 	qr, err := encodeQRMatrix(directPayload)
 	if err != nil {
@@ -226,6 +227,7 @@ func main() {
 	snapReusable := snap
 	snapReusable.AddressLabel = "Tailscale"
 	snapReusable.AddressValue = "100.64.10.20"
+	snapReusable.Codec = "hevc"
 	snapReusable.Reusable = true
 	snapReusable.InviteURL = reusablePayload
 	snapReusable.QRMatrix = qrReusable

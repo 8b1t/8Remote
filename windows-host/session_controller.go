@@ -29,6 +29,7 @@ type HostStatusSnapshot struct {
 	RelayMode        bool
 	Quality          string
 	FPS              int
+	Codec            string
 	BitrateMbps      int
 	AllowInput       bool
 	KeepAwake        bool
@@ -88,6 +89,17 @@ func normalizeQualityKey(q string) string {
 	}
 }
 
+func normalizeCodecKey(codec string) string {
+	switch strings.ToLower(strings.TrimSpace(codec)) {
+	case "hevc", "h265", "h.265", "265":
+		return "hevc"
+	case "h264", "h.264", "264", "avc":
+		return "h264"
+	default:
+		return "auto"
+	}
+}
+
 func inferQualityKey(maxW, maxH int) string {
 	switch {
 	case maxW <= 1280 && maxH <= 720:
@@ -106,6 +118,10 @@ func inferQualityKey(maxW, maxH int) string {
 func NewHostController(cfg HostConfig, onChange func()) *HostController {
 	lanIPs, tsIPs := detectLocalIPv4Candidates()
 	qKey := inferQualityKey(cfg.MaxWidth, cfg.MaxHeight)
+	codecKey := normalizeCodecKey(cfg.Codec)
+	if cfg.ForceH264 {
+		codecKey = "h264"
+	}
 	fps := cfg.FPS
 	if fps != 30 && fps != 60 && fps != 120 {
 		fps = 60
@@ -130,6 +146,7 @@ func NewHostController(cfg HostConfig, onChange func()) *HostController {
 			RelayMode:   cfg.RelayAddress != "",
 			Quality:     qKey,
 			FPS:         fps,
+			Codec:       codecKey,
 			BitrateMbps: bitrate / 1_000_000,
 			AllowInput:  cfg.AllowInput,
 			KeepAwake:   cfg.KeepAwake,
@@ -219,6 +236,7 @@ func (c *HostController) persistPrefsLocked() {
 		KeepAwake: c.snap.KeepAwake,
 		Quality:   c.snap.Quality,
 		FPS:       c.snap.FPS,
+		Codec:     c.snap.Codec,
 	}
 	go SaveHostPreferences(p)
 }
@@ -376,6 +394,18 @@ func (c *HostController) SetFPS(fps int) {
 	c.notify()
 }
 
+func (c *HostController) SetCodec(codec string) {
+	c.mu.Lock()
+	if c.snap.IsSharing() {
+		c.mu.Unlock()
+		return
+	}
+	c.snap.Codec = normalizeCodecKey(codec)
+	c.persistPrefsLocked()
+	c.mu.Unlock()
+	c.notify()
+}
+
 func (c *HostController) SwitchAddressMode() {
 	c.mu.Lock()
 	if c.snap.IsSharing() || !c.snap.CanSwitchAddress {
@@ -418,6 +448,8 @@ func (c *HostController) Start() {
 	cfg.MaxWidth = maxW
 	cfg.MaxHeight = maxH
 	cfg.FPS = fps
+	cfg.Codec = c.snap.Codec
+	cfg.ForceH264 = (c.snap.Codec == "h264")
 	if c.baseCfg.Bitrate > 0 && qKey == inferQualityKey(c.baseCfg.MaxWidth, c.baseCfg.MaxHeight) && fps == c.baseCfg.FPS {
 		bitrate = c.baseCfg.Bitrate
 	}
@@ -574,8 +606,8 @@ func (c *HostController) runDirectSession(gen uint64, cfg HostConfig, secret []b
 	if cfg.Reusable {
 		subtitle = fmt.Sprintf("Port %d · Reusable · Private only", actualPort)
 	}
-	hostLogf("GUI listening on 0.0.0.0:%d (quality=%dx%d fps=%d bitrate=%dMbps keepAwake=%v reusable=%v)",
-		actualPort, cfg.MaxWidth, cfg.MaxHeight, cfg.FPS, cfg.Bitrate/1_000_000, c.Snapshot().KeepAwakeActive, cfg.Reusable)
+	hostLogf("GUI listening on 0.0.0.0:%d (quality=%dx%d fps=%d codec=%s bitrate=%dMbps keepAwake=%v reusable=%v)",
+		actualPort, cfg.MaxWidth, cfg.MaxHeight, cfg.FPS, cfg.Codec, cfg.Bitrate/1_000_000, c.Snapshot().KeepAwakeActive, cfg.Reusable)
 
 	c.mu.Lock()
 	if c.runGen != gen {
