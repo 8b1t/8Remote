@@ -230,6 +230,7 @@ func isReusableFatalReason(reason string) bool {
 		"encode error",
 		"screen capture failed",
 		"h.264 encoder failed",
+		"video encoder failed",
 		"internal panic",
 		"rejected invalid or replayed input",
 		"malformed input json",
@@ -798,6 +799,9 @@ func (c *HostController) serveGUI(gen uint64, cfg HostConfig, conn net.Conn, sec
 	c.snap.FramesSent = 0
 	fatal := !reusable || isReusableFatalReason(closeReason)
 	if reusable && !fatal {
+		if closeReason != "" {
+			hostLogf("Reusable session ended (%s)", closeReason)
+		}
 		c.snap.Phase = PhaseWaiting
 		c.snap.Title = "Waiting for viewer"
 		c.snap.Subtitle = waitSubtitle

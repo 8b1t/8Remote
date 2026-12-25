@@ -141,7 +141,7 @@ type HEVCPacker struct {
 	needIDR bool
 }
 
-func (p *HEVCPacker) Pack(annexB []byte, width, height uint16, timestampUs uint64, _ bool) (VideoPacket, bool, error) {
+func (p *HEVCPacker) Pack(annexB []byte, width, height uint16, timestampUs uint64, cleanPoint bool) (VideoPacket, bool, error) {
 	nals := splitAnnexBNALs(annexB)
 	if len(nals) == 0 {
 		return VideoPacket{}, false, nil
@@ -176,7 +176,13 @@ func (p *HEVCPacker) Pack(annexB []byte, width, height uint16, timestampUs uint6
 			hasIDR = true
 			frameNALs = append(frameNALs, nal)
 			totalHVCC += 4 + len(nal)
-		case 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 17, 18, 21: // Coded slices (Trail/TSA/STSA/RADL/RASL/BLA/CRA)
+		case 21: // CRA_NUT (treat as keyframe when clean point or awaiting initial keyframe)
+			if p.needIDR || cleanPoint {
+				hasIDR = true
+			}
+			frameNALs = append(frameNALs, nal)
+			totalHVCC += 4 + len(nal)
+		case 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 17, 18: // Coded slices (Trail/TSA/STSA/RADL/RASL/BLA)
 			frameNALs = append(frameNALs, nal)
 			totalHVCC += 4 + len(nal)
 		default:

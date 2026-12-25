@@ -580,4 +580,42 @@ func TestHEVCPackerAndV18Protocols(t *testing.T) {
 	if gate.IsFull() {
 		t.Fatal("expected gate unlocked after ResetForKeyframe")
 	}
+	// Stale in-flight ACKs arriving after ResetForKeyframe must be ignored safely.
+	if err := gate.Acknowledge(3000, time.Now()); err != nil {
+		t.Fatalf("stale ACK after ResetForKeyframe failed: %v", err)
+	}
+	if err := gate.Acknowledge(4000, time.Now()); err != nil {
+		t.Fatalf("stale ACK after ResetForKeyframe failed: %v", err)
+	}
+	// Future/forged ACKs must still fail closed.
+	if err := gate.Acknowledge(999999, time.Now()); err == nil {
+		t.Fatal("expected future ACK to fail closed in loss-tolerant mode")
+	}
+	// Cumulative ACK followed by duplicate/older ACK must be ignored cleanly.
+	for i := uint64(5); i <= 6; i++ {
+		p := VideoPacket{TimestampUs: i * 1000, Width: 320, Height: 180, IsKeyframe: false, AVCC: []byte{0, 0, 0, 2, 0x41, 0x9a}}
+		if err := gate.WaitAndSendPacket(&p, stopCh, func([]byte, bool) error { return nil }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := gate.Acknowledge(6000, time.Now()); err != nil {
+		t.Fatalf("cumulative ACK failed: %v", err)
+	}
+	if err := gate.Acknowledge(5000, time.Now()); err != nil {
+		t.Fatalf("older duplicate ACK after cumulative ACK failed: %v", err)
+	}
+	// Strict TCP mode must continue rejecting out-of-order ACKs.
+	strictGate := NewVideoFeedbackGate(2)
+	if err := strictGate.AcceptFeedback(func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	for i := uint64(1); i <= 2; i++ {
+		p := VideoPacket{TimestampUs: i * 1000, Width: 320, Height: 180, IsKeyframe: i == 1, AVCC: []byte{0, 0, 0, 2, 0x65, 0x88}}
+		if err := strictGate.WaitAndSendPacket(&p, stopCh, func([]byte, bool) error { return nil }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := strictGate.Acknowledge(2000, time.Now()); err == nil {
+		t.Fatal("expected strict TCP mode to reject out-of-order ACK")
+	}
 }

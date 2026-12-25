@@ -129,8 +129,16 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 	w, h := capturer.Size()
 	dxgiCap, isDXGI := capturer.(*DXGICapturer)
 
-	// Bounded drop-oldest side-channel for 8RCU cursor updates and 8RAU PCM audio frames.
+	// Priority control channel for one-shot replies (8RVC/8RCU accepted/8RUD/8RAU accepted)
+	// separate from the droppable streaming side-channel (cursor updates & 100 Hz PCM audio).
+	ctrlCh := make(chan []byte, 64)
 	sideCh := make(chan []byte, 32)
+	sendControl := func(payload []byte) {
+		select {
+		case ctrlCh <- payload:
+		case <-stopCh:
+		}
+	}
 	enqueueSide := func(payload []byte) {
 		select {
 		case sideCh <- payload:
@@ -153,9 +161,22 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 			select {
 			case <-stopCh:
 				return
-			case payload := <-sideCh:
+			case payload := <-ctrlCh:
 				if err := ch.SendMessage(MsgTypeStatus, payload); err != nil {
 					return
+				}
+			default:
+				select {
+				case <-stopCh:
+					return
+				case payload := <-ctrlCh:
+					if err := ch.SendMessage(MsgTypeStatus, payload); err != nil {
+						return
+					}
+				case payload := <-sideCh:
+					if err := ch.SendMessage(MsgTypeStatus, payload); err != nil {
+						return
+					}
 				}
 			}
 		}
@@ -166,6 +187,8 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 
 	var wantHEVC, wantCursor, wantUDP, wantAudio atomic.Bool
 	var audioMuted atomic.Bool
+	var audioAccepted atomic.Bool
+	var firstKeyframeSent atomic.Bool
 	var forceKeyPending atomic.Bool
 	var encMu sync.Mutex
 	var enc *MFH264Encoder
@@ -183,6 +206,9 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 		}
 		startAudioOnce.Do(func() {
 			wg, aerr := StartWASAPILoopback(stopCh, audioMuted.Load, func(seq uint32, pcm []byte) {
+				if !audioAccepted.Load() {
+					return
+				}
 				if pkt, perr := EncodeAudioPCM(seq, pcm); perr == nil {
 					enqueueSide(pkt)
 				}
@@ -196,8 +222,9 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 			audioMu.Unlock()
 			audioStarted.Store(true)
 			if acc, err := EncodeAudioAccepted(48000, 2, 16); err == nil {
-				enqueueSide(acc)
+				sendControl(acc)
 			}
+			audioAccepted.Store(true)
 			hostLogf("8RAU WASAPI loopback audio active (48 kHz Stereo PCM16)")
 		})
 	}
@@ -238,7 +265,7 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 			udpEnabled.Store(true)
 			gate.SetLossTolerant(true)
 			if activeMsg, aerr := EncodeUDPMediaActive(peerPort); aerr == nil {
-				enqueueSide(activeMsg)
+				sendControl(activeMsg)
 			}
 			hostLogf("8RUD hybrid UDP + XOR FEC path active (TCP keyframes, UDP P-frames)")
 		})
@@ -250,7 +277,7 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 		udpSender = sender
 		udpSenderMu.Unlock()
 		if offer, oerr := EncodeUDPMediaOffer(port, sessID); oerr == nil {
-			enqueueSide(offer)
+			sendControl(offer)
 		}
 	}
 	defer func() {
@@ -277,12 +304,14 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 							enqueueSide(msg)
 						}
 					})
-					enqueueSide(EncodeLocalCursorAccepted())
+					sendControl(EncodeLocalCursorAccepted())
 				}
 			},
 			OnUDPMediaReq: func() {
 				wantUDP.Store(true)
-				setupUDPOffer()
+				if firstKeyframeSent.Load() {
+					setupUDPOffer()
+				}
 			},
 			OnUDPKeyframeReq: func() {
 				forceKeyPending.Store(true)
@@ -298,12 +327,14 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 				if s != nil {
 					s.Close()
 				}
-				enqueueSide(EncodeUDPMediaDisable())
+				sendControl(EncodeUDPMediaDisable())
 				hostLogf("8RUD switched back to reliable TCP video")
 			},
 			OnAudioReq: func() {
 				wantAudio.Store(true)
-				startAudioIfWanted()
+				if firstKeyframeSent.Load() {
+					startAudioIfWanted()
+				}
 			},
 			OnAudioMute: func(muted bool) {
 				audioMuted.Store(muted)
@@ -377,17 +408,11 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 	}()
 
 	if enc.Codec() == CodecHEVC {
-		enqueueSide(EncodeVideoCodecHEVCAccepted())
+		sendControl(EncodeVideoCodecHEVCAccepted())
 	}
 
 	if wantCursor.Load() && isDXGI {
 		dxgiCap.SetLocalCursorMode(true)
-	}
-	if wantUDP.Load() {
-		setupUDPOffer()
-	}
-	if wantAudio.Load() {
-		startAudioIfWanted()
 	}
 
 	hostLogf("Screen capture ready (%s): %dx%d -> %dx%d", capturer.BackendName(), srcW, srcH, w, h)
@@ -468,7 +493,7 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 								// Fall back seamlessly to TCP on UDP send failure.
 								udpEnabled.Store(false)
 								gate.SetLossTolerant(false)
-								enqueueSide(EncodeUDPMediaDisable())
+								sendControl(EncodeUDPMediaDisable())
 							}
 						}
 						return ch.SendMessage(MsgTypeVideo, raw)
@@ -488,8 +513,15 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 					now := time.Now()
 					if !loggedFirstFrame {
 						loggedFirstFrame = true
+						firstKeyframeSent.Store(true)
 						hostLogf("First video frame sent: codec=%d %dx%d key=%v bytes=%d paramSets=%d ts=%d",
 							pkt.Codec, pkt.Width, pkt.Height, pkt.IsKeyframe, len(pkt.AVCC), len(pkt.ParameterSets), pkt.TimestampUs)
+						if wantUDP.Load() {
+							setupUDPOffer()
+						}
+						if wantAudio.Load() {
+							startAudioIfWanted()
+						}
 						if cfg.OnFramesSent != nil {
 							lastGUIUpdate = now
 							cfg.OnFramesSent(framesSent)
@@ -647,8 +679,8 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 			pkts, err = enc.EncodeSample(sample, tsUs, durationUs)
 			comRelease(sample)
 			encNs = time.Since(tEnc).Nanoseconds()
-			if err != nil && framesEncoded == 0 {
-				hostLogf("GPU zero-copy encoder failed on first frame (%v); falling back to CPU NV12 H.264", err)
+			if err != nil && !gotFirstPacket {
+				hostLogf("GPU zero-copy encoder failed before first frame (%v); falling back to CPU NV12 H.264", err)
 				encMu.Lock()
 				enc.Close()
 				enc = nil
@@ -694,8 +726,8 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 
 			tEnc := time.Now()
 			pkts, err = enc.Encode(nv12, tsUs, durationUs)
-			if err != nil && framesEncoded == 0 && enc.isHardware {
-				hostLogf("Hardware encoder failed on first frame (%v); falling back to software CMSH264EncoderMFT", err)
+			if err != nil && !gotFirstPacket && enc.isHardware {
+				hostLogf("Hardware encoder failed before first frame (%v); falling back to software CMSH264EncoderMFT", err)
 				encMu.Lock()
 				enc.Close()
 				enc = nil

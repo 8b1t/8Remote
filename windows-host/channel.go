@@ -54,7 +54,7 @@ func NewHostChannel(conn net.Conn, secret []byte, cb SessionCallbacks) *HostChan
 		conn:     conn,
 		secret:   append([]byte(nil), secret...),
 		cb:       cb,
-		pongCh:   make(chan []byte, 4),
+		pongCh:   make(chan []byte, 16),
 		pongStop: make(chan struct{}),
 	}
 }

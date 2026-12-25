@@ -112,6 +112,8 @@ type DXGIGPUProcessor struct {
 	srcW, srcH int
 	dstW, dstH int
 
+	srcTex   unsafe.Pointer
+	srcView  unsafe.Pointer
 	nv12Tex  [gpuNV12RingSize]unsafe.Pointer
 	outViews [gpuNV12RingSize]unsafe.Pointer
 	ringIdx  int
@@ -201,6 +203,38 @@ func NewDXGIGPUProcessor(device, context unsafe.Pointer, srcW, srcH, dstW, dstH,
 	runtime.KeepAlive(srcRect)
 	runtime.KeepAlive(dstRect)
 
+	// Allocate one GPU-local BGRA texture + persistent InputView so DXGI duplication textures
+	// can be GPU->GPU copied without bind-flag incompatibilities or per-frame view creation.
+	srcDesc := d3d11Texture2DDesc{
+		width:         uint32(srcW),
+		height:        uint32(srcH),
+		mipLevels:     1,
+		arraySize:     1,
+		format:        dxgiFormatB8G8R8A8UNORM,
+		sampleCount:   1,
+		sampleQuality: 0,
+		usage:         d3d11UsageDefault,
+		bindFlags:     0,
+	}
+	var localSrc unsafe.Pointer
+	hr, _, _ = syscall.SyscallN(comSlot(device, 5), uintptr(device), uintptr(unsafe.Pointer(&srcDesc)), 0, uintptr(unsafe.Pointer(&localSrc)))
+	if hrFailed(hr) || localSrc == nil {
+		cleanup()
+		return nil, fmt.Errorf("CreateTexture2D(srcBGRA) failed: 0x%08x", uint32(hr))
+	}
+	p.srcTex = localSrc
+
+	ivDesc := d3d11VideoProcessorInputViewDesc{
+		viewDimension: d3d11VPViewDimTexture2D,
+	}
+	var localIV unsafe.Pointer
+	hr, _, _ = syscall.SyscallN(comSlot(p.videoDevice, 8), uintptr(p.videoDevice), uintptr(localSrc), uintptr(p.vpEnum), uintptr(unsafe.Pointer(&ivDesc)), uintptr(unsafe.Pointer(&localIV)))
+	if hrFailed(hr) || localIV == nil {
+		cleanup()
+		return nil, fmt.Errorf("CreateVideoProcessorInputView(srcBGRA) failed: 0x%08x", uint32(hr))
+	}
+	p.srcView = localIV
+
 	for i := 0; i < gpuNV12RingSize; i++ {
 		texDesc := d3d11Texture2DDesc{
 			width:         uint32(dstW),
@@ -266,6 +300,8 @@ func (p *DXGIGPUProcessor) wrapTextureSample(tex unsafe.Pointer, timestampUs, du
 	if hrFailed(hr) || buf == nil {
 		return nil, fmt.Errorf("MFCreateDXGISurfaceBuffer failed: 0x%08x", uint32(hr))
 	}
+	nv12Bytes := uint32(p.dstW * p.dstH * 3 / 2)
+	_, _, _ = syscall.SyscallN(comSlot(buf, 6), uintptr(buf), uintptr(nv12Bytes)) // IMFMediaBuffer::SetCurrentLength
 	var sample unsafe.Pointer
 	hr, _, _ = procMFCreateSample.Call(uintptr(unsafe.Pointer(&sample)))
 	if hrFailed(hr) || sample == nil {
@@ -281,31 +317,20 @@ func (p *DXGIGPUProcessor) wrapTextureSample(tex unsafe.Pointer, timestampUs, du
 
 // ConvertToSample blts a BGRA ID3D11Texture2D to the next GPU NV12 ring texture and returns an IMFSample.
 func (p *DXGIGPUProcessor) ConvertToSample(srcTex unsafe.Pointer, timestampUs, durationUs uint64) (unsafe.Pointer, error) {
-	ivDesc := d3d11VideoProcessorInputViewDesc{
-		viewDimension: d3d11VPViewDimTexture2D,
+	if p.srcTex == nil || p.srcView == nil {
+		return nil, fmt.Errorf("GPU source texture not initialized")
 	}
-	var iv unsafe.Pointer
-	hr, _, _ := syscall.SyscallN(
-		comSlot(p.videoDevice, 8), // CreateVideoProcessorInputView
-		uintptr(p.videoDevice),
-		uintptr(srcTex),
-		uintptr(p.vpEnum),
-		uintptr(unsafe.Pointer(&ivDesc)),
-		uintptr(unsafe.Pointer(&iv)),
-	)
-	if hrFailed(hr) || iv == nil {
-		return nil, fmt.Errorf("CreateVideoProcessorInputView failed: 0x%08x", uint32(hr))
-	}
-	defer comRelease(iv)
+	// GPU->GPU copy from DXGI duplication texture into our persistent DEFAULT BGRA texture.
+	_, _, _ = syscall.SyscallN(comSlot(p.context, 47), uintptr(p.context), uintptr(p.srcTex), uintptr(srcTex)) // CopyResource
 
 	idx := p.ringIdx
 	p.ringIdx = (p.ringIdx + 1) % gpuNV12RingSize
 
 	stream := d3d11VideoProcessorStream{
 		enable:        1,
-		pInputSurface: iv,
+		pInputSurface: p.srcView,
 	}
-	hr, _, _ = syscall.SyscallN(
+	hr, _, _ := syscall.SyscallN(
 		comSlot(p.videoContext, 53), // VideoProcessorBlt
 		uintptr(p.videoContext),
 		uintptr(p.vp),
@@ -336,6 +361,14 @@ func (p *DXGIGPUProcessor) LastSample(timestampUs, durationUs uint64) (unsafe.Po
 }
 
 func (p *DXGIGPUProcessor) Close() {
+	if p.srcView != nil {
+		comRelease(p.srcView)
+		p.srcView = nil
+	}
+	if p.srcTex != nil {
+		comRelease(p.srcTex)
+		p.srcTex = nil
+	}
 	for i := 0; i < gpuNV12RingSize; i++ {
 		if p.outViews[i] != nil {
 			comRelease(p.outViews[i])

@@ -652,6 +652,14 @@ func (e *MFH264Encoder) refreshOutputStreamInfo() {
 }
 
 func (e *MFH264Encoder) setOutputType(profile uint32) error {
+	err := e.setOutputTypeWithAttrs(profile, true)
+	if err == nil {
+		return nil
+	}
+	return e.setOutputTypeWithAttrs(profile, false)
+}
+
+func (e *MFH264Encoder) setOutputTypeWithAttrs(profile uint32, withColorAttrs bool) error {
 	var mt unsafe.Pointer
 	hr, _, _ := procMFCreateMediaType.Call(uintptr(unsafe.Pointer(&mt)))
 	if hrFailed(hr) || mt == nil {
@@ -670,10 +678,12 @@ func (e *MFH264Encoder) setOutputType(profile uint32) error {
 	_, _, _ = syscall.SyscallN(comSlot(mt, 22), uintptr(mt), uintptr(unsafe.Pointer(&mfMTFrameSize)), uintptr(packPair(uint32(e.width), uint32(e.height))))
 	_, _, _ = syscall.SyscallN(comSlot(mt, 22), uintptr(mt), uintptr(unsafe.Pointer(&mfMTFrameRate)), uintptr(packPair(uint32(e.fps), 1)))
 	_, _, _ = syscall.SyscallN(comSlot(mt, 22), uintptr(mt), uintptr(unsafe.Pointer(&mfMTPixelAspectRatio)), uintptr(packPair(1, 1)))
-	_, _, _ = syscall.SyscallN(comSlot(mt, 21), uintptr(mt), uintptr(unsafe.Pointer(&mfMTVideoPrimaries)), 2)    // BT.709
-	_, _, _ = syscall.SyscallN(comSlot(mt, 21), uintptr(mt), uintptr(unsafe.Pointer(&mfMTYUVMatrix)), 1)         // BT.709
-	_, _, _ = syscall.SyscallN(comSlot(mt, 21), uintptr(mt), uintptr(unsafe.Pointer(&mfMTTransferFunction)), 5)  // BT.709
-	_, _, _ = syscall.SyscallN(comSlot(mt, 21), uintptr(mt), uintptr(unsafe.Pointer(&mfMTVideoNominalRange)), 2) // 16..235
+	if withColorAttrs {
+		_, _, _ = syscall.SyscallN(comSlot(mt, 21), uintptr(mt), uintptr(unsafe.Pointer(&mfMTVideoPrimaries)), 2)    // BT.709
+		_, _, _ = syscall.SyscallN(comSlot(mt, 21), uintptr(mt), uintptr(unsafe.Pointer(&mfMTYUVMatrix)), 1)         // BT.709
+		_, _, _ = syscall.SyscallN(comSlot(mt, 21), uintptr(mt), uintptr(unsafe.Pointer(&mfMTTransferFunction)), 5)  // BT.709
+		_, _, _ = syscall.SyscallN(comSlot(mt, 21), uintptr(mt), uintptr(unsafe.Pointer(&mfMTVideoNominalRange)), 2) // 16..235
+	}
 	if profile != 0 {
 		_, _, _ = syscall.SyscallN(comSlot(mt, 21), uintptr(mt), uintptr(unsafe.Pointer(&mfMTMPEG2Profile)), uintptr(profile))
 	}
@@ -718,6 +728,14 @@ func (e *MFH264Encoder) negotiateStreamChangeOutputType() error {
 }
 
 func (e *MFH264Encoder) setInputType() error {
+	err := e.setInputTypeWithAttrs(true)
+	if err == nil {
+		return nil
+	}
+	return e.setInputTypeWithAttrs(false)
+}
+
+func (e *MFH264Encoder) setInputTypeWithAttrs(withColorAttrs bool) error {
 	var mt unsafe.Pointer
 	hr, _, _ := procMFCreateMediaType.Call(uintptr(unsafe.Pointer(&mt)))
 	if hrFailed(hr) || mt == nil {
@@ -732,10 +750,12 @@ func (e *MFH264Encoder) setInputType() error {
 	_, _, _ = syscall.SyscallN(comSlot(mt, 22), uintptr(mt), uintptr(unsafe.Pointer(&mfMTFrameRate)), uintptr(packPair(uint32(e.fps), 1)))
 	_, _, _ = syscall.SyscallN(comSlot(mt, 22), uintptr(mt), uintptr(unsafe.Pointer(&mfMTPixelAspectRatio)), uintptr(packPair(1, 1)))
 	_, _, _ = syscall.SyscallN(comSlot(mt, 21), uintptr(mt), uintptr(unsafe.Pointer(&mfMTDefaultStride)), uintptr(uint32(e.width)))
-	_, _, _ = syscall.SyscallN(comSlot(mt, 21), uintptr(mt), uintptr(unsafe.Pointer(&mfMTVideoPrimaries)), 2)
-	_, _, _ = syscall.SyscallN(comSlot(mt, 21), uintptr(mt), uintptr(unsafe.Pointer(&mfMTYUVMatrix)), 1)
-	_, _, _ = syscall.SyscallN(comSlot(mt, 21), uintptr(mt), uintptr(unsafe.Pointer(&mfMTTransferFunction)), 5)
-	_, _, _ = syscall.SyscallN(comSlot(mt, 21), uintptr(mt), uintptr(unsafe.Pointer(&mfMTVideoNominalRange)), 2)
+	if withColorAttrs {
+		_, _, _ = syscall.SyscallN(comSlot(mt, 21), uintptr(mt), uintptr(unsafe.Pointer(&mfMTVideoPrimaries)), 2)
+		_, _, _ = syscall.SyscallN(comSlot(mt, 21), uintptr(mt), uintptr(unsafe.Pointer(&mfMTYUVMatrix)), 1)
+		_, _, _ = syscall.SyscallN(comSlot(mt, 21), uintptr(mt), uintptr(unsafe.Pointer(&mfMTTransferFunction)), 5)
+		_, _, _ = syscall.SyscallN(comSlot(mt, 21), uintptr(mt), uintptr(unsafe.Pointer(&mfMTVideoNominalRange)), 2)
+	}
 
 	hr, _, _ = syscall.SyscallN(comSlot(e.mft, 15), uintptr(e.mft), uintptr(e.inStreamID), uintptr(mt), 0) // SetInputType
 	if hrFailed(hr) {

@@ -17,6 +17,7 @@ type VideoFeedbackGate struct {
 	mu             sync.Mutex
 	feedbackActive bool
 	lossTolerant   bool
+	clearedUpTo    uint64
 	credits        *CreditWindow
 	lastSentTs     uint64
 	ackedCount     uint64
@@ -69,11 +70,15 @@ func (g *VideoFeedbackGate) SetLossTolerant(enabled bool) {
 
 // ResetForKeyframe clears outstanding credits in loss-tolerant UDP mode so a burst of
 // dropped P-frames can never deadlock recovery IDR emission behind a full credit window.
+// Records clearedUpTo so already-in-flight ACKs for pre-reset frames are ignored safely.
 func (g *VideoFeedbackGate) ResetForKeyframe() {
 	g.mu.Lock()
 	if !g.lossTolerant {
 		g.mu.Unlock()
 		return
+	}
+	if g.lastSentTs > g.clearedUpTo {
+		g.clearedUpTo = g.lastSentTs
 	}
 	g.credits.outstanding = g.credits.outstanding[:0]
 	g.mu.Unlock()
@@ -83,7 +88,9 @@ func (g *VideoFeedbackGate) ResetForKeyframe() {
 	}
 }
 
-// Acknowledge records a viewer decoded-frame ACK. Invalid or out-of-order ACKs fail closed.
+// Acknowledge records a viewer decoded-frame ACK. Invalid or out-of-order ACKs fail closed
+// on strict TCP mode; loss-tolerant UDP mode safely ignores stale ACKs from frames cleared
+// by ResetForKeyframe() or an earlier cumulative AcknowledgeUpTo while rejecting future ts.
 func (g *VideoFeedbackGate) Acknowledge(ts uint64, now time.Time) error {
 	g.mu.Lock()
 	if !g.feedbackActive {
@@ -92,10 +99,17 @@ func (g *VideoFeedbackGate) Acknowledge(ts uint64, now time.Time) error {
 	}
 	var err error
 	if g.lossTolerant {
-		var popped int
-		popped, _, err = g.credits.AcknowledgeUpTo(ts, now)
-		if err == nil {
-			g.ackedCount += uint64(popped)
+		if ts > g.lastSentTs {
+			err = errors.New("unexpected video acknowledgment")
+		} else if ts <= g.clearedUpTo || len(g.credits.outstanding) == 0 || ts < g.credits.outstanding[0].timestamp {
+			// Stale in-flight ACK from before a keyframe reset or already covered by a cumulative ACK.
+			err = nil
+		} else {
+			var popped int
+			popped, _, err = g.credits.AcknowledgeUpTo(ts, now)
+			if err == nil {
+				g.ackedCount += uint64(popped)
+			}
 		}
 	} else {
 		_, err = g.credits.Acknowledge(ts, now)
