@@ -2424,6 +2424,9 @@ private struct ViewerTelemetryFooter: View {
                     if session.udpVideoActive || session.udpFECRecoveredCount > 0 || session.udpDroppedFrames > 0 {
                         Text("UDP FEC recovered \(session.udpFECRecoveredCount) · dropped \(session.udpDroppedFrames)")
                     }
+                    if !session.scrollDiag.isEmpty {
+                        Text("Scroll · \(session.scrollDiag)")
+                    }
                 }
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(.secondary)

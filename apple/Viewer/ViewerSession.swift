@@ -52,6 +52,7 @@ final class ViewerSession: ObservableObject {
     @Published private(set) var connectedGamepadCount = 0
     @Published private(set) var udpFECRecoveredCount = 0
     @Published private(set) var udpDroppedFrames = 0
+    @Published private(set) var scrollDiag: String = ""
     let cursorModel = LocalCursorModel()
     var tracksLocalCursor = false
     @Published private(set) var viewportRevision: UInt64 = 0
@@ -562,6 +563,7 @@ final class ViewerSession: ObservableObject {
         self.generation = generation
         hostSupportsUDPInput = false
         udpInputSeq = 1
+        scrollDiag = ""
         cancelUDPRecovery(resetAttempts: true)
         #if DEBUG && os(iOS)
         let backspaceProbe = BackspaceMeasurement.make(sessionID: generation)
@@ -1711,6 +1713,7 @@ final class ViewerSession: ObservableObject {
         connectedGamepadCount = 0
         udpFECRecoveredCount = 0
         udpDroppedFrames = 0
+        scrollDiag = ""
         cursorModel.reset()
         lastLocalPointerAt = 0
         cancelDeferredMove()
@@ -1751,11 +1754,18 @@ final class ViewerSession: ObservableObject {
         enqueue(InputMessage(kind: kind, seq: 1, button: button, modifiers: modifiers))
     }
 
-    func relativeScroll(dx: Double, dy: Double, modifiers: UInt64? = nil) {
-        guard dx.isFinite, dy.isFinite, dx != 0 || dy != 0 else { return }
-        enqueue(InputMessage(kind: "scroll", seq: 1,
-                             dx: min(1000, max(-1000, dx)), dy: min(1000, max(-1000, dy)),
-                             modifiers: modifiers))
+    @discardableResult
+    func relativeScroll(dx: Double, dy: Double, modifiers: UInt64? = nil) -> Bool {
+        guard dx.isFinite, dy.isFinite, dx != 0 || dy != 0 else { return false }
+        return enqueue(InputMessage(kind: "scroll", seq: 1,
+                                    dx: min(1000, max(-1000, dx)), dy: min(1000, max(-1000, dy)),
+                                    modifiers: modifiers))
+    }
+
+    func recordScrollDiagnostic(_ summary: String) {
+        if scrollDiag != summary {
+            scrollDiag = summary
+        }
     }
 
     @discardableResult
@@ -2228,7 +2238,7 @@ final class ViewerSession: ObservableObject {
         #endif
         guard connected, !terminating else { return false }
         if hostSupportsUDPInput, udpVideoActive, let udpReceiver,
-           input.kind == "relativeMove" || input.kind == "move" || input.kind == "scroll" {
+           input.kind == "relativeMove" || input.kind == "move" {
             guard flushDeferredMove() else { return false }
             guard udpInputSeq < UInt64.max else {
                 failSession("The UDP input sequence reached its limit.")
@@ -2359,6 +2369,7 @@ final class ViewerSession: ObservableObject {
         connectedGamepadCount = 0
         udpFECRecoveredCount = 0
         udpDroppedFrames = 0
+        scrollDiag = ""
         cursorModel.reset()
         lastLocalPointerAt = 0
         cancelDeferredMove()
@@ -2389,6 +2400,7 @@ final class ViewerSession: ObservableObject {
         udpReceiver?.stop(); udpReceiver = nil
         hostSupportsUDPInput = false
         udpInputSeq = 1
+        scrollDiag = ""
         audioBox.setPlayer(nil)
         audioPlayer?.stop(); audioPlayer = nil
         gamepadBridge?.stop(); gamepadBridge = nil
@@ -2431,6 +2443,7 @@ final class ViewerSession: ObservableObject {
         connectedGamepadCount = 0
         udpFECRecoveredCount = 0
         udpDroppedFrames = 0
+        scrollDiag = ""
         cursorModel.reset()
         lastLocalPointerAt = 0
         state = "Disconnected"

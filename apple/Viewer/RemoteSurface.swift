@@ -701,6 +701,16 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate, UIPointerInte
     private var gcPendingScrollDY: Double = 0
     private var gcScrollDrainScheduled = false
     private var gcLastScrollEventAt: CFTimeInterval = 0
+    private var diagGCScrollCount: Int = 0
+    private var diagLastGCX: Float = 0
+    private var diagLastGCY: Float = 0
+    private var diagUIEventScrollCount: Int = 0
+    private var diagUIDiscreteCount: Int = 0
+    private var diagUIContinuousCount: Int = 0
+    private var diagLastUIX: Double = 0
+    private var diagLastUIY: Double = 0
+    private var diagScrollSentCount: Int = 0
+    private var diagLastGCMouseCount: Int = 0
     var onPointerLockChanged: ((Bool) -> Void)?
     var onRequestPointerLockRefresh: (() -> Void)?
     private var trackpadCursor = CGPoint(x: 0.5, y: 0.5)
@@ -838,12 +848,10 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate, UIPointerInte
         threeFingerPan.allowedTouchTypes = Self.directTouchTypes
 
         let discreteScroll = UIPanGestureRecognizer(target: self, action: #selector(scroll))
-        discreteScroll.allowedTouchTypes = []
         discreteScroll.allowedScrollTypesMask = .discrete
         discreteScroll.delegate = self
 
         let continuousScroll = UIPanGestureRecognizer(target: self, action: #selector(scroll))
-        continuousScroll.allowedTouchTypes = []
         continuousScroll.allowedScrollTypesMask = .continuous
         continuousScroll.delegate = self
 
@@ -1021,7 +1029,9 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate, UIPointerInte
     }
 
     private func updateGCMouseHandlers() {
-        let active = relativeMouseMode && !panning && window != nil && session?.connected == true
+        let scrollActive = !panning && window != nil && session?.connected == true
+        let moveActive = relativeMouseMode && scrollActive
+        let buttonActive = moveActive && pointerLockActive
         var mice: [GCMouse] = []
         var seenMice: Set<ObjectIdentifier> = []
         for mouse in GCMouse.mice() {
@@ -1030,7 +1040,9 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate, UIPointerInte
         if let current = GCMouse.current, seenMice.insert(ObjectIdentifier(current)).inserted {
             mice.append(current)
         }
-        if !active {
+        let mouseCountChanged = diagLastGCMouseCount != mice.count
+        diagLastGCMouseCount = mice.count
+        if !scrollActive {
             for mouse in mice {
                 mouse.mouseInput?.mouseMovedHandler = nil
                 mouse.mouseInput?.leftButton.pressedChangedHandler = nil
@@ -1047,29 +1059,41 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate, UIPointerInte
             gcPendingScrollDX = 0
             gcPendingScrollDY = 0
             gcScrollDrainScheduled = false
+            gcLastScrollEventAt = 0
             gcDeltaLock.unlock()
             releaseGCHeldButtons()
             return
         }
+        if !moveActive {
+            gcDeltaLock.lock()
+            gcPendingDX = 0
+            gcPendingDY = 0
+            gcDrainScheduled = false
+            gcDeltaLock.unlock()
+        }
         for mouse in mice {
             guard let input = mouse.mouseInput else { continue }
-            input.mouseMovedHandler = { [weak self] _, deltaX, deltaY in
-                guard let self else { return }
-                let schedule: Bool
-                self.gcDeltaLock.lock()
-                self.gcPendingDX += Double(deltaX)
-                // GameController reports +Y up; Win32 SendInput relative mouse uses +Y down.
-                self.gcPendingDY += Double(-deltaY)
-                if !self.gcDrainScheduled {
-                    self.gcDrainScheduled = true
-                    schedule = true
-                } else {
-                    schedule = false
+            if moveActive {
+                input.mouseMovedHandler = { [weak self] _, deltaX, deltaY in
+                    guard let self else { return }
+                    let schedule: Bool
+                    self.gcDeltaLock.lock()
+                    self.gcPendingDX += Double(deltaX)
+                    // GameController reports +Y up; Win32 SendInput relative mouse uses +Y down.
+                    self.gcPendingDY += Double(-deltaY)
+                    if !self.gcDrainScheduled {
+                        self.gcDrainScheduled = true
+                        schedule = true
+                    } else {
+                        schedule = false
+                    }
+                    self.gcDeltaLock.unlock()
+                    if schedule {
+                        DispatchQueue.main.async { [weak self] in self?.drainGCMouseDeltas() }
+                    }
                 }
-                self.gcDeltaLock.unlock()
-                if schedule {
-                    DispatchQueue.main.async { [weak self] in self?.drainGCMouseDeltas() }
-                }
+            } else {
+                input.mouseMovedHandler = nil
             }
             input.scroll.valueChangedHandler = { [weak self] _, xValue, yValue in
                 guard let self else { return }
@@ -1077,13 +1101,22 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate, UIPointerInte
                 let schedule: Bool
                 self.gcDeltaLock.lock()
                 if xValue != 0 || yValue != 0 {
-                    self.gcLastScrollEventAt = now
+                    self.diagGCScrollCount += 1
+                    self.diagLastGCX = xValue
+                    self.diagLastGCY = yValue
                 }
                 let dx = self.gcScrollNormX.process(xValue, at: now)
                 let dy = self.gcScrollNormY.process(yValue, at: now)
                 if dx != 0 || dy != 0 {
                     self.gcPendingScrollDX += dx
                     self.gcPendingScrollDY += dy
+                    if !self.gcScrollDrainScheduled {
+                        self.gcScrollDrainScheduled = true
+                        schedule = true
+                    } else {
+                        schedule = false
+                    }
+                } else if xValue != 0 || yValue != 0 {
                     if !self.gcScrollDrainScheduled {
                         self.gcScrollDrainScheduled = true
                         schedule = true
@@ -1098,7 +1131,7 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate, UIPointerInte
                     DispatchQueue.main.async { [weak self] in self?.drainGCMouseScroll() }
                 }
             }
-            if pointerLockActive {
+            if buttonActive {
                 input.leftButton.pressedChangedHandler = { [weak self] _, _, pressed in
                     DispatchQueue.main.async { self?.handleGCMouseButton(0, pressed: pressed) }
                 }
@@ -1115,6 +1148,19 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate, UIPointerInte
                 releaseGCHeldButtons()
             }
         }
+        if mice.count > 0 || mouseCountChanged {
+            publishScrollDiagnostic()
+        }
+    }
+
+    private func publishScrollDiagnostic() {
+        gcDeltaLock.lock()
+        let gcCnt = diagGCScrollCount
+        let gcX = diagLastGCX
+        let gcY = diagLastGCY
+        gcDeltaLock.unlock()
+        let summary = "mice \(diagLastGCMouseCount) · gc \(gcCnt) (\(String(format: "%.2f", gcX)),\(String(format: "%.2f", gcY))) · uiEv \(diagUIEventScrollCount) d:\(diagUIDiscreteCount) c:\(diagUIContinuousCount) (\(String(format: "%.1f", diagLastUIX)),\(String(format: "%.1f", diagLastUIY))) · sent \(diagScrollSentCount) · lock \(pointerLockActive ? 1 : 0)"
+        session?.recordScrollDiagnostic(summary)
     }
 
     private func drainGCMouseScroll() {
@@ -1125,12 +1171,24 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate, UIPointerInte
         gcPendingScrollDY = 0
         gcScrollDrainScheduled = false
         gcDeltaLock.unlock()
-        guard relativeMouseMode, !panning, session?.connected == true,
-              let window, window.isKeyWindow,
-              window.windowScene?.activationState == .foregroundActive,
-              !hasLocalTextResponder(),
-              dx != 0 || dy != 0 else { return }
-        session?.relativeScroll(dx: dx, dy: dy, modifiers: currentHeldKeyboardModifierFlags())
+        guard !panning, session?.connected == true, window != nil, !hasLocalTextResponder(),
+              dx != 0 || dy != 0 else {
+            publishScrollDiagnostic()
+            return
+        }
+        gcDeltaLock.lock()
+        gcLastScrollEventAt = CACurrentMediaTime()
+        gcDeltaLock.unlock()
+        let sent: Bool
+        if relativeMouseMode {
+            sent = session?.relativeScroll(dx: dx, dy: dy, modifiers: currentHeldKeyboardModifierFlags()) == true
+        } else {
+            sent = session?.scroll(dx: dx, dy: dy, at: trackpadCursor, modifiers: currentHeldKeyboardModifierFlags()) == true
+        }
+        if sent {
+            diagScrollSentCount += 1
+        }
+        publishScrollDiagnostic()
     }
 
     private func drainGCMouseDeltas() {
@@ -2291,7 +2349,18 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate, UIPointerInte
         gcPendingScrollDX = 0
         gcPendingScrollDY = 0
         gcScrollDrainScheduled = false
+        gcLastScrollEventAt = 0
+        diagGCScrollCount = 0
+        diagLastGCX = 0
+        diagLastGCY = 0
         gcDeltaLock.unlock()
+        diagUIEventScrollCount = 0
+        diagUIDiscreteCount = 0
+        diagUIContinuousCount = 0
+        diagLastUIX = 0
+        diagLastUIY = 0
+        diagScrollSentCount = 0
+        diagLastGCMouseCount = 0
         isHoveringVideo = false
         continuousRelMovedX = 0
         continuousRelMovedY = 0
@@ -2487,7 +2556,24 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate, UIPointerInte
         session?.pointer("move", at: point, modifiers: modifiers(recognizer.modifierFlags))
     }
 
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive event: UIEvent) -> Bool {
+        if gestureRecognizer === discreteScrollGesture || gestureRecognizer === continuousScrollGesture {
+            if event.type == .scroll {
+                if gestureRecognizer === discreteScrollGesture {
+                    diagUIEventScrollCount += 1
+                    publishScrollDiagnostic()
+                }
+                return true
+            }
+            return false
+        }
+        return true
+    }
+
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        if gestureRecognizer === discreteScrollGesture || gestureRecognizer === continuousScrollGesture {
+            return false
+        }
         if gestureRecognizer === dragGesture {
             dragIsPencil = touch.type == .pencil
         } else if gestureRecognizer === tapGesture {
@@ -2505,13 +2591,7 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate, UIPointerInte
         let isScrollA = gestureRecognizer === discreteScrollGesture || gestureRecognizer === continuousScrollGesture
         let isScrollB = otherGestureRecognizer === discreteScrollGesture || otherGestureRecognizer === continuousScrollGesture
         if isScrollA || isScrollB {
-            let other = isScrollA ? otherGestureRecognizer : gestureRecognizer
-            if other === pointerButtonGesture || other === discreteScrollGesture || other === continuousScrollGesture {
-                return true
-            }
-            if relativeMouseMode && other === dragGesture {
-                return true
-            }
+            return !panning
         }
         return false
     }
@@ -2779,12 +2859,24 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate, UIPointerInte
             recognizer.setTranslation(.zero, in: self)
             let sendX = GCScrollAxisNormalizer.scaleDiscretePanDelta(raw.x)
             let sendY = GCScrollAxisNormalizer.scaleDiscretePanDelta(raw.y)
+            if raw != .zero {
+                diagUIDiscreteCount += 1
+                diagLastUIX = Double(raw.x)
+                diagLastUIY = Double(raw.y)
+            }
             if sendX != 0 || sendY != 0 {
+                let sent: Bool
                 if relativeMouseMode {
-                    session?.relativeScroll(dx: sendX, dy: sendY, modifiers: mods)
+                    sent = session?.relativeScroll(dx: sendX, dy: sendY, modifiers: mods) == true
                 } else if let scrollPoint = scrollAnchors[identifier] ?? Optional(trackpadCursor) {
-                    session?.scroll(dx: sendX, dy: sendY, at: scrollPoint, modifiers: mods)
+                    sent = session?.scroll(dx: sendX, dy: sendY, at: scrollPoint, modifiers: mods) == true
+                } else {
+                    sent = false
                 }
+                if sent { diagScrollSentCount += 1 }
+            }
+            if raw != .zero {
+                publishScrollDiagnostic()
             }
             if recognizer.state == .ended {
                 scrollAnchors.removeValue(forKey: identifier)
@@ -2792,7 +2884,7 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate, UIPointerInte
             return
         }
         if relativeMouseMode {
-            let scale: Double = isContinuous ? 3.0 : 1.0
+            let scale: Double = isContinuous ? 3.5 : 1.0
             switch recognizer.state {
             case .began:
                 if isContinuous {
@@ -2805,6 +2897,11 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate, UIPointerInte
             case .changed, .ended:
                 let delta = recognizer.translation(in: self)
                 recognizer.setTranslation(.zero, in: self)
+                if isContinuous && delta != .zero {
+                    diagUIContinuousCount += 1
+                    diagLastUIX = Double(delta.x)
+                    diagLastUIY = Double(delta.y)
+                }
                 var sendX = Double(delta.x) * scale
                 var sendY = Double(delta.y) * scale
                 if isContinuous {
@@ -2813,10 +2910,10 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate, UIPointerInte
                     continuousRelSentX += sendX
                     continuousRelSentY += sendY
                     if recognizer.state == .ended {
-                        if abs(continuousRelMovedY) >= 1.5 && abs(continuousRelSentY) < 10.0 {
+                        if abs(continuousRelMovedY) >= 0.5 && abs(continuousRelSentY) < 10.0 {
                             sendY += (continuousRelMovedY > 0 ? 10.0 : -10.0) - continuousRelSentY
                         }
-                        if abs(continuousRelMovedX) >= 1.5 && abs(continuousRelSentX) < 10.0 {
+                        if abs(continuousRelMovedX) >= 0.5 && abs(continuousRelSentX) < 10.0 {
                             sendX += (continuousRelMovedX > 0 ? 10.0 : -10.0) - continuousRelSentX
                         }
                         continuousRelMovedX = 0
@@ -2826,7 +2923,12 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate, UIPointerInte
                     }
                 }
                 if sendX != 0 || sendY != 0 {
-                    session?.relativeScroll(dx: sendX, dy: sendY, modifiers: mods)
+                    if session?.relativeScroll(dx: sendX, dy: sendY, modifiers: mods) == true {
+                        diagScrollSentCount += 1
+                    }
+                }
+                if isContinuous && (delta != .zero || sendX != 0 || sendY != 0) {
+                    publishScrollDiagnostic()
                 }
             case .cancelled, .failed:
                 if isContinuous {
@@ -2841,28 +2943,73 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate, UIPointerInte
             }
             return
         }
-        let scale: Double = isContinuous ? 2.5 : 1.0
+        let scale: Double = isContinuous ? 3.5 : 1.0
         let delta = recognizer.translation(in: self)
         switch recognizer.state {
         case .began:
+            if isContinuous {
+                continuousRelMovedX = 0
+                continuousRelMovedY = 0
+                continuousRelSentX = 0
+                continuousRelSentY = 0
+            }
             reclaimHardwareKeyboardIfEligible()
-            if trackpadMode && !recognizer.allowedTouchTypes.isEmpty {
+            if trackpadMode && !isPointerScroll {
                 scrollAnchors[identifier] = trackpadCursor
             } else {
                 let point = recognizer.location(in: self)
-                let origin = recognizer.allowedTouchTypes.isEmpty ? point : CGPoint(x: point.x - delta.x, y: point.y - delta.y)
+                let origin = isPointerScroll ? point : CGPoint(x: point.x - delta.x, y: point.y - delta.y)
                 scrollAnchors[identifier] = normalized(origin, session: session)
                     ?? (isContinuous ? trackpadCursor : nil)
             }
         case .changed, .ended:
-            break
+            if isContinuous && scrollAnchors[identifier] == nil {
+                scrollAnchors[identifier] = normalized(recognizer.location(in: self), session: session) ?? trackpadCursor
+            }
         default:
+            if isContinuous {
+                continuousRelMovedX = 0
+                continuousRelMovedY = 0
+                continuousRelSentX = 0
+                continuousRelSentY = 0
+            }
             scrollAnchors.removeValue(forKey: identifier)
+            recognizer.setTranslation(.zero, in: self)
+            return
         }
         recognizer.setTranslation(.zero, in: self)
-        if let scrollPoint = scrollAnchors[identifier], delta != .zero {
-            session?.scroll(dx: Double(delta.x) * scale, dy: Double(delta.y) * scale, at: scrollPoint,
-                            modifiers: mods)
+        if isContinuous && delta != .zero {
+            diagUIContinuousCount += 1
+            diagLastUIX = Double(delta.x)
+            diagLastUIY = Double(delta.y)
+        }
+        var sendX = Double(delta.x) * scale
+        var sendY = Double(delta.y) * scale
+        if isContinuous {
+            continuousRelMovedX += Double(delta.x)
+            continuousRelMovedY += Double(delta.y)
+            continuousRelSentX += sendX
+            continuousRelSentY += sendY
+            if recognizer.state == .ended {
+                if abs(continuousRelMovedY) >= 0.5 && abs(continuousRelSentY) < 10.0 {
+                    sendY += (continuousRelMovedY > 0 ? 10.0 : -10.0) - continuousRelSentY
+                }
+                if abs(continuousRelMovedX) >= 0.5 && abs(continuousRelSentX) < 10.0 {
+                    sendX += (continuousRelMovedX > 0 ? 10.0 : -10.0) - continuousRelSentX
+                }
+                continuousRelMovedX = 0
+                continuousRelMovedY = 0
+                continuousRelSentX = 0
+                continuousRelSentY = 0
+            }
+        }
+        if let scrollPoint = scrollAnchors[identifier], sendX != 0 || sendY != 0 {
+            if session?.scroll(dx: sendX, dy: sendY, at: scrollPoint, modifiers: mods) == true {
+                if isPointerScroll { diagScrollSentCount += 1 }
+            }
+        }
+        if isContinuous && (delta != .zero || sendX != 0 || sendY != 0) {
+            publishScrollDiagnostic()
         }
         if recognizer.state == .ended { scrollAnchors.removeValue(forKey: identifier) }
     }
