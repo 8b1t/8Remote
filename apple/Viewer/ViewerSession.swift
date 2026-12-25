@@ -45,7 +45,7 @@ final class ViewerSession: ObservableObject {
     @Published private(set) var hostSupportsUDP = false
     @Published private(set) var hostSupportsUDPInput = false
     @Published private(set) var udpVideoActive = false
-    @Published private(set) var udpVideoRequested = (UserDefaults.standard.object(forKey: "viewerUDPVideo") as? Bool) ?? true
+    @Published private(set) var udpVideoRequested = (UserDefaults.standard.object(forKey: "viewerUDPVideoEnabled") as? Bool) ?? true
     @Published private(set) var hostAudioActive = false
     @Published private(set) var audioMuted = false
     @Published private(set) var gamepadBackendReady = false
@@ -657,7 +657,6 @@ final class ViewerSession: ObservableObject {
         }
         #endif
         let acknowledgesVideo = AtomicBoolBox(false)
-        let initialWantsUDP = udpVideoRequested
         let hevcHostKey = invite.persistentID?.uuidString ?? destination
         let allowHEVCForHost = !hevcDisabledHosts.contains(hevcHostKey)
         let routeOffers = SavedRouteOfferMailbox()
@@ -705,7 +704,7 @@ final class ViewerSession: ObservableObject {
                 channel?.send(.ping(VideoCodecControl.requestHEVC.encode()))
             }
             if allowsV18 {
-                if !invite.relay, initialWantsUDP, let req = try? UDPMediaControl.request.encode() {
+                if !invite.relay, let req = try? UDPMediaControl.request.encode() {
                     channel?.send(.ping(req))
                 }
                 if !invite.relay {
@@ -1168,6 +1167,7 @@ final class ViewerSession: ObservableObject {
                         self.udpReceiver?.stop()
                         guard let receiver = try? UDPMediaReceiver(
                             host: destination, port: udpPort, secret: invite.key, sessionID: sessionID,
+                            prohibitOtherInterfaces: usingLocalRoute,
                             onFragment: { frag in
                                 decoderQueue.async {
                                     handleUDPFragment(frag)
@@ -1800,7 +1800,7 @@ final class ViewerSession: ObservableObject {
     func toggleUDPVideo() {
         let next = !udpVideoRequested
         udpVideoRequested = next
-        UserDefaults.standard.set(next, forKey: "viewerUDPVideo")
+        UserDefaults.standard.set(next, forKey: "viewerUDPVideoEnabled")
         cancelUDPRecovery(resetAttempts: true)
         guard let channel, connected, hostSupportsUDP else { return }
         onUDPToggle?(next)
@@ -4306,6 +4306,7 @@ private final class UDPMediaReceiver {
     private var stopped = false
 
     init(host: String, port: UInt16, secret: Data, sessionID: Data,
+         prohibitOtherInterfaces: Bool = false,
          onFragment: @escaping (UDPMediaCodec.Fragment) -> Void,
          onRTT: ((Double) -> Void)? = nil,
          onAudio: ((Data) -> Void)? = nil) throws {
@@ -4320,6 +4321,9 @@ private final class UDPMediaReceiver {
         opener = try UDPMediaCodec.Opener(secret: secret, sessionID: sessionID, direction: .hostToViewer, permitsParity: true)
         let params = NWParameters.udp
         params.serviceClass = .interactiveVideo
+        if prohibitOtherInterfaces {
+            params.prohibitedInterfaceTypes = [.cellular, .loopback, .other]
+        }
         connection = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: params)
     }
 
@@ -4329,7 +4333,7 @@ private final class UDPMediaReceiver {
             self.connection.stateUpdateHandler = { [weak self] state in
                 guard let self, !self.stopped else { return }
                 if case .ready = state {
-                    self.sendProbes(remaining: 3)
+                    self.sendProbes(remaining: 5)
                     self.receiveLoop()
                     self.startPingLoop()
                 }

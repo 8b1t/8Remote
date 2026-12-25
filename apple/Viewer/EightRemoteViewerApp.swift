@@ -2411,13 +2411,19 @@ private struct ViewerTelemetryFooter: View {
             .accessibilityHint("Shows or hides detailed video diagnostics.")
 
             if detailsExpanded {
+                let diagTransport: String = {
+                    if session.udpVideoActive { return " · UDP" }
+                    if session.hostSupportsUDP && !session.udpVideoRequested { return " · TCP (UDP off)" }
+                    if session.hostSupportsUDP && session.udpVideoRequested { return " · TCP (UDP pending)" }
+                    return " · TCP"
+                }()
                 Divider().opacity(0.45)
                 VStack(alignment: .leading, spacing: 3) {
                     if usesAV {
-                        Text("\(codec)Decode \(decodeTime) ms\(diagScreen)\(route)\(udpBadge)\(audioBadge)\(padBadge)")
+                        Text("\(codec)Decode \(decodeTime) ms\(diagScreen)\(route)\(diagTransport)\(audioBadge)\(padBadge)")
                         Text("Display timing unavailable.")
                     } else {
-                        Text("\(codec)\(decoded) decoded fps · decode \(decodeTime) ms\(diagScreen)\(route)\(udpBadge)\(audioBadge)\(padBadge)")
+                        Text("\(codec)\(decoded) decoded fps · decode \(decodeTime) ms\(diagScreen)\(route)\(diagTransport)\(audioBadge)\(padBadge)")
                         Text("Present \(presentMean) ms avg / \(presentMax) ms max · \(presentGaps) gaps >25 ms")
                             .accessibilityLabel("Texture ready to presentation, \(presentMean) milliseconds average, \(presentMax) maximum, \(presentGaps) gaps over 25 milliseconds")
                     }
