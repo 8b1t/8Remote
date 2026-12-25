@@ -124,6 +124,7 @@ type DXGICapturer struct {
 	lastPointerX   int32
 	lastPointerY   int32
 	lastPointerVis bool
+	hasPointerVis  bool
 	accessLostRuns int
 
 	localCursorMode bool
@@ -205,6 +206,15 @@ func NewDXGICapturer(maxW, maxH int) (*DXGICapturer, error) {
 		return nil, fmt.Errorf("QueryInterface(IDXGIDevice) failed: 0x%08x", uint32(hr))
 	}
 	defer comRelease(dxgiDev)
+
+	// Best-effort GPU priority boost (IDXGIDevice::SetGPUThreadPriority slot 10)
+	// so capture/NVENC is not starved by uncapped 3D games hitting ~98% GPU.
+	hrPrio, _, _ := syscall.SyscallN(comSlot(dxgiDev, 10), uintptr(dxgiDev), uintptr(7))
+	if !hrFailed(hrPrio) {
+		hostLogf("DXGI GPU thread priority raised to +7")
+	} else {
+		hostLogf("DXGI GPU thread priority +7 unavailable (hr=0x%08x; using default GPU priority)", uint32(hrPrio))
+	}
 
 	var adapter unsafe.Pointer
 	hr, _, _ = syscall.SyscallN(comSlot(dxgiDev, 7), uintptr(dxgiDev), uintptr(unsafe.Pointer(&adapter))) // GetAdapter
@@ -419,8 +429,7 @@ func (c *DXGICapturer) CaptureNextGPU(timeoutMs uint32, forceFrame bool, timesta
 	}
 
 	deadline := time.Now().Add(time.Duration(timeoutMs) * time.Millisecond)
-	const maxDrain = 8
-	cursorDirty := false
+	const maxDrain = 64
 
 	var desktopRes unsafe.Pointer
 	var frameInfo dxgiOutduplFrameInfo
@@ -428,11 +437,9 @@ func (c *DXGICapturer) CaptureNextGPU(timeoutMs uint32, forceFrame bool, timesta
 	acquired := false
 	for attempt := 0; attempt < maxDrain; attempt++ {
 		var waitMs uint32
-		if !cursorDirty {
-			rem := time.Until(deadline)
-			if rem > 0 {
-				waitMs = uint32((rem + time.Millisecond - 1) / time.Millisecond)
-			}
+		rem := time.Until(deadline)
+		if rem > 0 {
+			waitMs = uint32((rem + time.Millisecond - 1) / time.Millisecond)
 		}
 		frameInfo = dxgiOutduplFrameInfo{}
 		desktopRes = nil
@@ -444,7 +451,7 @@ func (c *DXGICapturer) CaptureNextGPU(timeoutMs uint32, forceFrame bool, timesta
 			uintptr(unsafe.Pointer(&desktopRes)),
 		)
 		if uint32(hr) == dxgiErrorWaitTime {
-			if cursorDirty || time.Since(c.lastCursorPoll) >= 50*time.Millisecond {
+			if shouldPollCursor(false, false, c.lastEmitVis, c.hasEmittedCur, time.Since(c.lastCursorPoll)) {
 				c.maybeEmitCursor()
 			}
 			if forceFrame && c.hasFrame {
@@ -474,16 +481,15 @@ func (c *DXGICapturer) CaptureNextGPU(timeoutMs uint32, forceFrame bool, timesta
 
 		if frameInfo.lastMouseUpdateTime != 0 {
 			vis := frameInfo.pointerPosition.visible != 0
-			x := frameInfo.pointerPosition.x
-			y := frameInfo.pointerPosition.y
-			if cursorStateChanged(c.lastPointerVis, c.lastPointerX, c.lastPointerY, vis, x, y) {
-				cursorDirty = true
-			}
-			c.lastPointerX = x
-			c.lastPointerY = y
+			visChanged := !c.hasPointerVis || vis != c.lastPointerVis
+			c.lastPointerX = frameInfo.pointerPosition.x
+			c.lastPointerY = frameInfo.pointerPosition.y
 			c.lastPointerVis = vis
-			c.maybeEmitCursor()
-		} else if time.Since(c.lastCursorPoll) >= 50*time.Millisecond {
+			c.hasPointerVis = true
+			if shouldPollCursor(true, visChanged, c.lastEmitVis, c.hasEmittedCur, time.Since(c.lastCursorPoll)) {
+				c.maybeEmitCursor()
+			}
+		} else if shouldPollCursor(false, false, c.lastEmitVis, c.hasEmittedCur, time.Since(c.lastCursorPoll)) {
 			c.maybeEmitCursor()
 		}
 
@@ -494,7 +500,7 @@ func (c *DXGICapturer) CaptureNextGPU(timeoutMs uint32, forceFrame bool, timesta
 				desktopRes = nil
 			}
 			_, _, _ = syscall.SyscallN(comSlot(c.dupl, 14), uintptr(c.dupl))
-			if attempt+1 < maxDrain && (cursorDirty || time.Now().Before(deadline)) {
+			if attempt+1 < maxDrain && time.Now().Before(deadline) {
 				continue
 			}
 			if forceFrame && c.hasFrame {
@@ -574,7 +580,7 @@ func (c *DXGICapturer) CaptureNext(timeoutMs uint32, forceFrame bool) ([]byte, i
 	}
 
 	deadline := time.Now().Add(time.Duration(timeoutMs) * time.Millisecond)
-	const maxDrain = 8
+	const maxDrain = 64
 	cursorDirty := false
 
 	var desktopRes unsafe.Pointer
@@ -583,7 +589,7 @@ func (c *DXGICapturer) CaptureNext(timeoutMs uint32, forceFrame bool) ([]byte, i
 	acquired := false
 	for attempt := 0; attempt < maxDrain; attempt++ {
 		var waitMs uint32
-		if !cursorDirty {
+		if shouldWaitFullDeadline(cursorDirty, c.localCursorMode, false) {
 			rem := time.Until(deadline)
 			if rem > 0 {
 				waitMs = uint32((rem + time.Millisecond - 1) / time.Millisecond)
@@ -599,15 +605,14 @@ func (c *DXGICapturer) CaptureNext(timeoutMs uint32, forceFrame bool) ([]byte, i
 			uintptr(unsafe.Pointer(&desktopRes)),
 		)
 		if uint32(hr) == dxgiErrorWaitTime {
-			if cursorDirty && c.localCursorMode {
+			if shouldPollCursor(false, false, c.lastEmitVis, c.hasEmittedCur, time.Since(c.lastCursorPoll)) {
 				c.maybeEmitCursor()
+			}
+			if c.localCursorMode {
 				if forceFrame && c.hasFrame {
 					return c.composeOutputWithCursor(), time.Since(t0).Nanoseconds(), 0, nil
 				}
 				return nil, 0, 0, errNoNewFrame
-			}
-			if time.Since(c.lastCursorPoll) >= 50*time.Millisecond {
-				c.maybeEmitCursor()
 			}
 			if (cursorDirty || forceFrame) && c.hasFrame {
 				return c.composeOutputWithCursor(), time.Since(t0).Nanoseconds(), 0, nil
@@ -637,14 +642,18 @@ func (c *DXGICapturer) CaptureNext(timeoutMs uint32, forceFrame bool) ([]byte, i
 			vis := frameInfo.pointerPosition.visible != 0
 			x := frameInfo.pointerPosition.x
 			y := frameInfo.pointerPosition.y
-			if cursorStateChanged(c.lastPointerVis, c.lastPointerX, c.lastPointerY, vis, x, y) {
+			visChanged := !c.hasPointerVis || vis != c.lastPointerVis
+			if !c.localCursorMode && cursorStateChanged(c.lastPointerVis, c.lastPointerX, c.lastPointerY, vis, x, y) {
 				cursorDirty = true
 			}
 			c.lastPointerX = x
 			c.lastPointerY = y
 			c.lastPointerVis = vis
-			c.maybeEmitCursor()
-		} else if time.Since(c.lastCursorPoll) >= 50*time.Millisecond {
+			c.hasPointerVis = true
+			if shouldPollCursor(true, visChanged, c.lastEmitVis, c.hasEmittedCur, time.Since(c.lastCursorPoll)) {
+				c.maybeEmitCursor()
+			}
+		} else if shouldPollCursor(false, false, c.lastEmitVis, c.hasEmittedCur, time.Since(c.lastCursorPoll)) {
 			c.maybeEmitCursor()
 		}
 
@@ -655,10 +664,10 @@ func (c *DXGICapturer) CaptureNext(timeoutMs uint32, forceFrame bool) ([]byte, i
 				desktopRes = nil
 			}
 			_, _, _ = syscall.SyscallN(comSlot(c.dupl, 14), uintptr(c.dupl)) // ReleaseFrame
-			if attempt+1 < maxDrain && (cursorDirty || time.Now().Before(deadline)) {
+			if attempt+1 < maxDrain && ((!c.localCursorMode && cursorDirty) || time.Now().Before(deadline)) {
 				continue
 			}
-			if cursorDirty && c.localCursorMode {
+			if c.localCursorMode {
 				if forceFrame && c.hasFrame {
 					return c.composeOutputWithCursor(), time.Since(t0).Nanoseconds(), 0, nil
 				}

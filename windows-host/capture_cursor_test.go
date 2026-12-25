@@ -1,6 +1,9 @@
 package main
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 func TestCursorStateChanged(t *testing.T) {
 	cases := []struct {
@@ -56,5 +59,50 @@ func TestIsCursorLockedByGame(t *testing.T) {
 					tc.flags, tc.hCursor, tc.clipW, tc.clipH, tc.hasClip, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestShouldPollCursor(t *testing.T) {
+	cases := []struct {
+		name         string
+		mouseUpdated bool
+		visChanged   bool
+		lastEmitVis  bool
+		hasEmitted   bool
+		since        time.Duration
+		want         bool
+	}{
+		{"first-emit-immediate", false, false, false, false, 0, true},
+		{"visibility-flip-immediate", true, true, false, true, 0, true},
+		{"visible-move-throttled-8ms", true, false, true, true, 8 * time.Millisecond, false},
+		{"visible-move-allowed-16ms", true, false, true, true, 16 * time.Millisecond, true},
+		{"hidden-move-throttled-25ms", true, false, false, true, 25 * time.Millisecond, false},
+		{"hidden-move-allowed-50ms", true, false, false, true, 50 * time.Millisecond, true},
+		{"idle-throttled-25ms", false, false, true, true, 25 * time.Millisecond, false},
+		{"idle-allowed-50ms", false, false, true, true, 50 * time.Millisecond, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := shouldPollCursor(tc.mouseUpdated, tc.visChanged, tc.lastEmitVis, tc.hasEmitted, tc.since)
+			if got != tc.want {
+				t.Fatalf("shouldPollCursor(mouse=%v, visChanged=%v, lastVis=%v, hasEmitted=%v, since=%v) = %v, want %v",
+					tc.mouseUpdated, tc.visChanged, tc.lastEmitVis, tc.hasEmitted, tc.since, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestShouldWaitFullDeadline(t *testing.T) {
+	for _, cursorDirty := range []bool{false, true} {
+		for _, localCursorMode := range []bool{false, true} {
+			for _, gpuZeroCopy := range []bool{false, true} {
+				want := !(cursorDirty && !localCursorMode && !gpuZeroCopy)
+				got := shouldWaitFullDeadline(cursorDirty, localCursorMode, gpuZeroCopy)
+				if got != want {
+					t.Fatalf("shouldWaitFullDeadline(dirty=%v, local=%v, gpu=%v) = %v, want %v",
+						cursorDirty, localCursorMode, gpuZeroCopy, got, want)
+				}
+			}
+		}
 	}
 }

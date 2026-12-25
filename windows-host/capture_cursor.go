@@ -1,8 +1,14 @@
 package main
 
+import "time"
+
 const (
 	winCursorShowing    uint32 = 0x00000001
 	winCursorSuppressed uint32 = 0x00000002
+
+	cursorPollVisibleInterval = 16 * time.Millisecond
+	cursorPollHiddenInterval  = 50 * time.Millisecond
+	cursorPollIdleInterval    = 50 * time.Millisecond
 )
 
 // cursorStateChanged reports whether a DXGI pointer update changes the
@@ -13,6 +19,27 @@ func cursorStateChanged(prevVis bool, prevX, prevY int32, vis bool, x, y int32) 
 		return true
 	}
 	return vis && (prevX != x || prevY != y)
+}
+
+// shouldPollCursor throttles expensive Win32 cursor state queries inside the
+// DXGI capture loop while keeping first emission and visibility flips immediate.
+func shouldPollCursor(mouseUpdated, visChanged, lastEmitVis, hasEmitted bool, sinceLastPoll time.Duration) bool {
+	if !hasEmitted || visChanged {
+		return true
+	}
+	if mouseUpdated {
+		if lastEmitVis {
+			return sinceLastPoll >= cursorPollVisibleInterval
+		}
+		return sinceLastPoll >= cursorPollHiddenInterval
+	}
+	return sinceLastPoll >= cursorPollIdleInterval
+}
+
+// shouldWaitFullDeadline reports whether AcquireNextFrame should wait for the
+// full remaining frame budget instead of polling with timeout 0.
+func shouldWaitFullDeadline(cursorDirty, localCursorMode, gpuZeroCopy bool) bool {
+	return gpuZeroCopy || localCursorMode || !cursorDirty
 }
 
 // isCursorLockedByGame reports whether Windows cursor state indicates active

@@ -491,6 +491,21 @@ func (s *UDPMediaSender) IsConfirmed() bool {
 	return s.confirmed && !s.closed
 }
 
+// udpPaceBatch spreads large UDP P-frames evenly across at most 4 1ms gaps
+// so large camera-pan frames do not dump an unpaced tail burst into Wi-Fi.
+func udpPaceBatch(totalDatagrams int) (batchSize int, maxSleeps int) {
+	const minBatch = 10
+	const capSleeps = 4
+	if totalDatagrams <= minBatch {
+		return totalDatagrams, 0
+	}
+	batch := (totalDatagrams + capSleeps) / (capSleeps + 1)
+	if batch < minBatch {
+		batch = minBatch
+	}
+	return batch, capSleeps
+}
+
 func (s *UDPMediaSender) SendPFrame(gopID, pIndex uint32, rawPacket []byte) (int, error) {
 	s.mu.Lock()
 	if s.closed || !s.confirmed || s.peerAddr == nil {
@@ -509,10 +524,11 @@ func (s *UDPMediaSender) SendPFrame(gopID, pIndex uint32, rawPacket []byte) (int
 	if err != nil {
 		return 0, err
 	}
+	batchSize, maxSleeps := udpPaceBatch(len(wires))
 	sentBytes := uint64(0)
 	sleeps := 0
 	for i, w := range wires {
-		if paceBatches && len(wires) > 12 && i > 0 && i%12 == 0 && sleeps < 3 {
+		if paceBatches && maxSleeps > 0 && i > 0 && i%batchSize == 0 && sleeps < maxSleeps {
 			sleeps++
 			time.Sleep(time.Millisecond)
 		}

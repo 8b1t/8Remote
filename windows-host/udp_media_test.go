@@ -628,3 +628,35 @@ func TestUDPMediaAudioInputGamepadAndOptions(t *testing.T) {
 		t.Fatalf("expected 3 datagrams without parity, got n=%d err=%v", nSent, err)
 	}
 }
+
+func TestUDPPaceBatch(t *testing.T) {
+	for _, n := range []int{0, 1, 5, 10} {
+		batch, sleeps := udpPaceBatch(n)
+		if sleeps != 0 || batch != n {
+			t.Fatalf("udpPaceBatch(%d) = (%d, %d), want (%d, 0)", n, batch, sleeps, n)
+		}
+	}
+	for _, n := range []int{11, 25, 45, 50} {
+		batch, sleeps := udpPaceBatch(n)
+		if batch != 10 || sleeps != 4 {
+			t.Fatalf("udpPaceBatch(%d) = (%d, %d), want (10, 4)", n, batch, sleeps)
+		}
+	}
+	for _, n := range []int{60, 80, 120} {
+		batch, sleeps := udpPaceBatch(n)
+		if sleeps > 4 || sleeps <= 0 {
+			t.Fatalf("udpPaceBatch(%d) sleeps = %d, want 1..4", n, sleeps)
+		}
+		actualSleeps := 0
+		for i := 0; i < n; i++ {
+			if i > 0 && i%batch == 0 && actualSleeps < sleeps {
+				actualSleeps++
+			}
+		}
+		tail := n - actualSleeps*batch
+		if tail <= 0 || tail > batch {
+			t.Fatalf("udpPaceBatch(%d) = (batch=%d, sleeps=%d) left unbalanced tail=%d (actualSleeps=%d)",
+				n, batch, sleeps, tail, actualSleeps)
+		}
+	}
+}
