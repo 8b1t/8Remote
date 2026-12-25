@@ -480,18 +480,13 @@ func (s *UDPMediaSender) SendPFrame(gopID, pIndex uint32, rawPacket []byte) (int
 	if err != nil {
 		return 0, err
 	}
-	split1, split2 := -1, -1
-	if paceBatches && len(wires) >= 8 {
-		if len(wires) < 20 {
-			split1 = len(wires) / 2
-		} else {
-			split1 = len(wires) / 3
-			split2 = (2 * len(wires)) / 3
-		}
+	split1 := -1
+	if paceBatches && len(wires) >= 24 {
+		split1 = len(wires) / 2
 	}
 	sentBytes := uint64(0)
 	for i, w := range wires {
-		if i > 0 && (i == split1 || i == split2) {
+		if i > 0 && i == split1 {
 			time.Sleep(time.Millisecond)
 		}
 		n, err := s.conn.WriteToUDP(w, target)

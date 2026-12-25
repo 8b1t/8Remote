@@ -174,7 +174,7 @@ func main() {
 	noUDPFlag := flag.Bool("no-udp", false, "Disable hybrid UDP + XOR FEC P-frames and keep all video on TCP")
 	noFECFlag := flag.Bool("no-fec", false, "Disable single-shard XOR FEC parity on UDP P-frames")
 	lowPingFlag := flag.Bool("low-ping", false, "Enable Lowest Ping mode (50% auto bitrate, 2-frame window, UDP micro-pacing, FEC off)")
-	creditWindowFlag := flag.Int("credit-window", 0, "Optional credit window override (1..4; 0 uses preset default)")
+	creditWindowFlag := flag.Int("credit-window", 0, "Optional credit window override (1..6; 0 uses preset default)")
 	noAudioFlag := flag.Bool("no-audio", false, "Disable WASAPI loopback PCM audio forwarding")
 	cliFlag := flag.Bool("cli", false, "Run in console mode instead of the desktop window on Windows")
 	relayFlag := flag.String("relay", "", "Optional 8Remote relay host:port instead of direct TCP listener")
@@ -219,8 +219,8 @@ func main() {
 		fmt.Fprintln(os.Stderr, "Error: --fps must be 30, 60, or 120")
 		os.Exit(2)
 	}
-	if *creditWindowFlag < 0 || *creditWindowFlag > 4 {
-		fmt.Fprintln(os.Stderr, "Error: --credit-window must be 0..4")
+	if *creditWindowFlag < 0 || *creditWindowFlag > 6 {
+		fmt.Fprintln(os.Stderr, "Error: --credit-window must be 0..6")
 		os.Exit(2)
 	}
 	if *bitrateFlag != 0 && (*bitrateFlag < 2 || *bitrateFlag > 48) {

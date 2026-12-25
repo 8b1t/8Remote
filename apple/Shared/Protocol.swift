@@ -507,6 +507,10 @@ enum UDPMediaCodec {
             partials.removeAll()
         }
 
+        mutating func prune(retiredGopID: UInt32) {
+            partials = partials.filter { UDPMediaCodec.splitFrameID($0.key).gopID > retiredGopID }
+        }
+
         mutating func assemble(_ fragment: Fragment, at now: UInt64) throws -> Data? {
             lastParityRecoveryFrameID = nil
             try expire(at: now)

@@ -377,16 +377,16 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 	}()
 
 	creditWindow := 3
-	if cfg.CreditWindow >= 1 && cfg.CreditWindow <= 4 {
+	if cfg.CreditWindow >= 1 && cfg.CreditWindow <= 6 {
 		creditWindow = cfg.CreditWindow
 	} else if cfg.LowPing {
 		if cfg.FPS > 60 {
-			creditWindow = 3
+			creditWindow = 4
 		} else {
 			creditWindow = 2
 		}
 	} else if cfg.FPS > 60 {
-		creditWindow = 4
+		creditWindow = 5
 	}
 	useFEC := !cfg.LowPing && !cfg.DisableFEC
 	paceBatches := cfg.LowPing
@@ -433,6 +433,9 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 			return
 		}
 		desiredPort := effectiveUDPPort(cfg.AllowPublic, cfg.Port, cfg.UDPPort)
+		if desiredPort == 0 && cfg.Port > 0 && cfg.Port < 65535 {
+			desiredPort = uint16(cfg.Port + 1)
+		}
 		sender, port, err := NewUDPMediaSenderOnPort(cfg.SessionSecret, sessID, peerIP, desiredPort, func(peerPort uint16) {
 			udpPeerPort.Store(uint32(peerPort))
 			udpReady.Store(true)

@@ -3113,6 +3113,8 @@ private final class AVVideoSurface: NSObject, @unchecked Sendable {
     private var mappedOnce = false
     private var failureReported = false
     private var lastEnqueueTime: CFTimeInterval?
+    private var panelRefreshInterval: CFTimeInterval = 1.0 / 60.0
+    private var lastEnqueueClock: CFTimeInterval = 0
     #if DEBUG
     private let began = CACurrentMediaTime()
     private var lastSample = CACurrentMediaTime()
@@ -3178,6 +3180,9 @@ private final class AVVideoSurface: NSObject, @unchecked Sendable {
         }
         #endif
         layout(in: view.bounds)
+        if let maxFPS = view.window?.windowScene?.screen.maximumFramesPerSecond, maxFPS >= 30 {
+            lock.withLock { panelRefreshInterval = 1.0 / Double(maxFPS) }
+        }
         let displayLink = CADisplayLink(target: self, selector: #selector(tick))
         displayLink.add(to: .main, forMode: .common)
         self.displayLink = displayLink
@@ -3266,6 +3271,8 @@ private final class AVVideoSurface: NSObject, @unchecked Sendable {
             guard !Self.displayLinkPaced else { return false }
             #endif
             guard !drainScheduled else { return false }
+            let now = CACurrentMediaTime()
+            guard now - lastEnqueueClock >= panelRefreshInterval * 0.72 else { return false }
             drainScheduled = true
             return true
         }
@@ -3286,6 +3293,9 @@ private final class AVVideoSurface: NSObject, @unchecked Sendable {
         #else
         let holding = false
         #endif
+        if !stopped && !failureReported && !holding && !renderer.isReadyForMoreMediaData && lock.withLock({ pending != nil }) {
+            renderer.flush()
+        }
         let ready = !stopped && !failureReported && !holding && renderer.isReadyForMoreMediaData
         let input = lock.withLock {
             if consumesScheduledDrain { drainScheduled = false }
@@ -3309,6 +3319,9 @@ private final class AVVideoSurface: NSObject, @unchecked Sendable {
         if videoRenderer.status == .failed, generation != nil {
             reportFailure()
             return
+        }
+        if let link = displayLink, link.duration > 0.002 && link.duration < 0.05 {
+            lock.withLock { panelRefreshInterval = link.duration }
         }
         tickIndex &+= 1
         #if DEBUG
@@ -3455,6 +3468,7 @@ private final class AVVideoSurface: NSObject, @unchecked Sendable {
         }
         enqueued += 1
         lastEnqueueTime = pts
+        lock.withLock { lastEnqueueClock = now }
         let surfaceID = CVPixelBufferGetIOSurface(pixels).map { IOSurfaceGetID($0.takeUnretainedValue()) }
         if let surfaceID {
             // Keep buffers alive while IDs are matchable. In diagnostics mode, remove
@@ -3465,22 +3479,24 @@ private final class AVVideoSurface: NSObject, @unchecked Sendable {
                 if Self.diagnosticsEnabled {
                     unbackedEnqueues += 1
                 } else {
-                    if queued.count == 8 { queued.removeFirst() }
+                    while queued.count >= 4 { queued.removeFirst() }
                     queued.append(Queued(surfaceID: surfaceID, pixels: pixels, ordinal: enqueued, fullFrameGeometry: geometry,
                                          queuedAt: now, readyAt: input.readyAt))
                     if Self.secondReadDelayMs > 0 { noteDisplayEnqueue(readyAt: input.readyAt, queuedAt: now) }
                 }
                 #else
-                if queued.count == 8 { queued.removeFirst() }
+                while queued.count >= 4 { queued.removeFirst() }
                 queued.append(Queued(surfaceID: surfaceID, pixels: pixels, ordinal: enqueued, fullFrameGeometry: geometry))
                 #endif
             } else {
-                if queued.count == 8 { queued.removeFirst() }
                 #if DEBUG
+                let limit = Self.diagnosticsEnabled ? 8 : 4
+                while queued.count >= limit { queued.removeFirst() }
                 queued.append(Queued(surfaceID: surfaceID, pixels: pixels, ordinal: enqueued, fullFrameGeometry: geometry,
                                      queuedAt: now, readyAt: input.readyAt))
                 if Self.secondReadDelayMs > 0 { noteDisplayEnqueue(readyAt: input.readyAt, queuedAt: now) }
                 #else
+                while queued.count >= 4 { queued.removeFirst() }
                 queued.append(Queued(surfaceID: surfaceID, pixels: pixels, ordinal: enqueued, fullFrameGeometry: geometry))
                 #endif
             }
