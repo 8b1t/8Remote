@@ -526,6 +526,11 @@ func serveConnection(cfg HostConfig, conn net.Conn, secret []byte, relayPrelude 
 				fn()
 			}
 		},
+		OnRelativeMouseReq: func() {
+			go func() {
+				_ = ch.SendMessage(MsgTypeStatus, EncodeRelativeMouseAccepted())
+			}()
+		},
 		OnDecodedACK: func(ts uint64) {
 			mu.Lock()
 			fn := onDecodedACK

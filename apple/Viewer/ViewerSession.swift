@@ -10,6 +10,21 @@ import CoreVideo
 #endif
 
 @MainActor
+final class LocalCursorModel: ObservableObject {
+    @Published var hostHidesCursor = false
+    @Published var point: CGPoint?
+    @Published var kind: LocalCursorKind = .arrow
+    @Published var visible = true
+
+    func reset() {
+        hostHidesCursor = false
+        point = nil
+        kind = .arrow
+        visible = true
+    }
+}
+
+@MainActor
 final class ViewerSession: ObservableObject {
     @Published private(set) var state = "Disconnected"
     @Published private(set) var error: String?
@@ -21,10 +36,9 @@ final class ViewerSession: ObservableObject {
     @Published private(set) var pingMs: Double?
     @Published private(set) var routeBadge: String?
     @Published private(set) var activeCodec: VideoCodec?
-    @Published private(set) var hostHidesCursor = false
-    @Published private(set) var localCursorPoint: CGPoint?
-    @Published private(set) var localCursorKind: LocalCursorKind = .arrow
-    @Published private(set) var localCursorVisible = true
+    @Published private(set) var hostSupportsRelativeMouse = false
+    let cursorModel = LocalCursorModel()
+    var tracksLocalCursor = false
     @Published private(set) var viewportRevision: UInt64 = 0
     private var lastLocalPointerAt: TimeInterval = 0
     #if os(iOS)
@@ -79,6 +93,10 @@ final class ViewerSession: ObservableObject {
     nonisolated private static let backspaceReceiptPrefix = Data([0x38, 0x52, 0x4b, 0x52])
     #endif
     private var pendingInput: [InputMessage] = []
+    private var deferredMove: InputMessage?
+    private var lastMoveDispatchedAt: TimeInterval = 0
+    private var moveFlushWorkItem: DispatchWorkItem?
+    private let minimumMoveInterval: TimeInterval = 0.008
     private var sequence: UInt64 = 1
     private var generation = UUID()
     private var statisticsSample: (time: TimeInterval, counters: VideoRenderer.Statistics)?
@@ -634,6 +652,7 @@ final class ViewerSession: ObservableObject {
             if wantsLocalCursor, let cursorRequest = try? LocalCursorControl.request.encode() {
                 channel?.send(.ping(cursorRequest))
             }
+            channel?.send(.ping(RelativeMouseControl.request.encode()))
             #if DEBUG
             let allowsHEVC = !Self.liveMediaRequested
             #else
@@ -732,21 +751,36 @@ final class ViewerSession: ObservableObject {
                 case .accepted:
                     DispatchQueue.main.async { [weak self] in
                         guard let self, self.generation == generation, !self.terminating else { return }
-                        self.hostHidesCursor = true
+                        self.cursorModel.hostHidesCursor = true
                     }
                 case .state(let x, let y, let kind, let visible):
                     DispatchQueue.main.async { [weak self] in
                         guard let self, self.generation == generation, !self.terminating else { return }
-                        self.localCursorKind = kind
-                        self.localCursorVisible = visible
+                        self.cursorModel.kind = kind
+                        self.cursorModel.visible = visible
                         let now = ProcessInfo.processInfo.systemUptime
-                        if self.localCursorPoint == nil || now - self.lastLocalPointerAt > 0.12 {
-                            self.localCursorPoint = CGPoint(x: Double(x), y: Double(y))
+                        if self.cursorModel.point == nil || now - self.lastLocalPointerAt > 0.12 {
+                            self.cursorModel.point = CGPoint(x: Double(x), y: Double(y))
                         }
                     }
                 case .request:
                     break
                 }
+                return
+            }
+            if RelativeMouseControl.matches(data) {
+                if case .accepted? = try? RelativeMouseControl.decode(data) {
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.generation == generation, !self.terminating else { return }
+                        self.hostSupportsRelativeMouse = true
+                    }
+                    return
+                }
+                DispatchQueue.main.async {
+                    guard let self, self.generation == generation, !self.terminating else { return }
+                    self.failSession("The host sent an invalid relative-mouse message.")
+                }
+                channel?.close()
                 return
             }
             if VideoCodecControl.matches(data) {
@@ -1173,11 +1207,10 @@ final class ViewerSession: ObservableObject {
         pingMs = nil
         routeBadge = nil
         activeCodec = nil
-        hostHidesCursor = false
-        localCursorPoint = nil
-        localCursorKind = .arrow
-        localCursorVisible = true
+        hostSupportsRelativeMouse = false
+        cursorModel.reset()
         lastLocalPointerAt = 0
+        cancelDeferredMove()
         state = "Disconnecting…"
         renderer?.reset(to: UUID())
         #if DEBUG
@@ -1193,20 +1226,42 @@ final class ViewerSession: ObservableObject {
     }
 
     func pointer(_ kind: String, at point: CGPoint, button: Int? = nil, modifiers: UInt64? = nil) {
-        if kind == "move" || kind == "down" || kind == "up" {
-            localCursorPoint = point
-            localCursorVisible = true
+        if (kind == "move" || kind == "down" || kind == "up"),
+           cursorModel.hostHidesCursor || tracksLocalCursor {
+            cursorModel.point = point
+            cursorModel.visible = true
             lastLocalPointerAt = ProcessInfo.processInfo.systemUptime
         }
         enqueue(InputMessage(kind: kind, seq: 1, x: Double(point.x), y: Double(point.y),
                              button: button, modifiers: modifiers))
     }
 
+    func relativeMove(dx: Double, dy: Double, modifiers: UInt64? = nil) {
+        guard dx.isFinite, dy.isFinite, dx != 0 || dy != 0 else { return }
+        enqueue(InputMessage(kind: "relativeMove", seq: 1,
+                             dx: min(1000, max(-1000, dx)), dy: min(1000, max(-1000, dy)),
+                             modifiers: modifiers))
+    }
+
+    func relativeButton(_ kind: String, button: Int, modifiers: UInt64? = nil) {
+        guard kind == "down" || kind == "up", (0...2).contains(button) else { return }
+        enqueue(InputMessage(kind: kind, seq: 1, button: button, modifiers: modifiers))
+    }
+
+    func relativeScroll(dx: Double, dy: Double, modifiers: UInt64? = nil) {
+        guard dx.isFinite, dy.isFinite, dx != 0 || dy != 0 else { return }
+        enqueue(InputMessage(kind: "scroll", seq: 1,
+                             dx: min(1000, max(-1000, dx)), dy: min(1000, max(-1000, dy)),
+                             modifiers: modifiers))
+    }
+
     @discardableResult
     func scroll(dx: Double, dy: Double, at point: CGPoint, modifiers: UInt64? = nil) -> Bool {
         guard dx.isFinite, dy.isFinite else { return false }
-        localCursorPoint = point
-        lastLocalPointerAt = ProcessInfo.processInfo.systemUptime
+        if cursorModel.hostHidesCursor || tracksLocalCursor {
+            cursorModel.point = point
+            lastLocalPointerAt = ProcessInfo.processInfo.systemUptime
+        }
         return enqueue(InputMessage(kind: "scroll", seq: 1, x: Double(point.x), y: Double(point.y),
                              dx: min(1000, max(-1000, dx)), dy: min(1000, max(-1000, dy)),
                              modifiers: modifiers))
@@ -1613,6 +1668,41 @@ final class ViewerSession: ObservableObject {
         return flush()
     }
 
+    private func cancelDeferredMove() {
+        moveFlushWorkItem?.cancel()
+        moveFlushWorkItem = nil
+        deferredMove = nil
+    }
+
+    private func flushDeferredMove() -> Bool {
+        moveFlushWorkItem?.cancel()
+        moveFlushWorkItem = nil
+        guard let pending = deferredMove else { return true }
+        deferredMove = nil
+        guard pendingInput.count < 64 else {
+            failSession("The connection could not keep up with remote input.")
+            return false
+        }
+        lastMoveDispatchedAt = ProcessInfo.processInfo.systemUptime
+        pendingInput.append(pending)
+        return true
+    }
+
+    private func scheduleDeferredMoveFlush(after delay: TimeInterval) {
+        guard moveFlushWorkItem == nil else { return }
+        let generation = self.generation
+        let item = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.generation == generation, self.connected, !self.terminating else { return }
+                self.moveFlushWorkItem = nil
+                guard self.flushDeferredMove() else { return }
+                self.sendNext()
+            }
+        }
+        moveFlushWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0.001, delay), execute: item)
+    }
+
     @discardableResult
     private func enqueue(_ input: InputMessage) -> Bool {
         #if DEBUG
@@ -1635,12 +1725,36 @@ final class ViewerSession: ObservableObject {
         #endif
         guard connected, !terminating else { return false }
         if input.kind == "releaseAll" {
+            cancelDeferredMove()
             pendingInput.removeAll()
-        } else if input.kind == "move", pendingInput.last?.kind == "move" {
-            pendingInput.removeLast()
-        } else if let last = pendingInput.last, let merged = last.coalescedScroll(with: input) {
-            pendingInput[pendingInput.count - 1] = merged
+        } else if input.kind == "move" || input.kind == "relativeMove" {
+            let now = ProcessInfo.processInfo.systemUptime
+            if deferredMove == nil && !inputInFlight && pendingInput.isEmpty &&
+                now - lastMoveDispatchedAt >= minimumMoveInterval {
+                lastMoveDispatchedAt = now
+                pendingInput.append(input)
+                sendNext()
+                return true
+            }
+            if input.kind == "move", deferredMove?.kind == "move" {
+                deferredMove = input
+            } else if input.kind == "relativeMove", let existing = deferredMove,
+                      let merged = existing.coalescedRelativeMove(with: input) {
+                deferredMove = merged
+            } else if deferredMove != nil {
+                guard flushDeferredMove() else { return false }
+                deferredMove = input
+            } else {
+                deferredMove = input
+            }
+            scheduleDeferredMoveFlush(after: (lastMoveDispatchedAt + minimumMoveInterval) - now)
             return true
+        } else {
+            guard flushDeferredMove() else { return false }
+            if let last = pendingInput.last, let merged = last.coalescedScroll(with: input) {
+                pendingInput[pendingInput.count - 1] = merged
+                return true
+            }
         }
         guard pendingInput.count < 64 else {
             failSession("The connection could not keep up with remote input.")
@@ -1709,11 +1823,10 @@ final class ViewerSession: ObservableObject {
         pingMs = nil
         routeBadge = nil
         activeCodec = nil
-        hostHidesCursor = false
-        localCursorPoint = nil
-        localCursorKind = .arrow
-        localCursorVisible = true
+        hostSupportsRelativeMouse = false
+        cursorModel.reset()
         lastLocalPointerAt = 0
+        cancelDeferredMove()
         state = "Disconnecting…"
         pendingInput.removeAll()
         renderer?.reset(to: UUID())
@@ -1758,6 +1871,7 @@ final class ViewerSession: ObservableObject {
         renderer?.reset(to: generation)
         resetStatistics()
         inputInFlight = false
+        cancelDeferredMove()
         pendingInput.removeAll()
         terminating = false
         connected = false
@@ -1765,10 +1879,8 @@ final class ViewerSession: ObservableObject {
         pingMs = nil
         routeBadge = nil
         activeCodec = nil
-        hostHidesCursor = false
-        localCursorPoint = nil
-        localCursorKind = .arrow
-        localCursorVisible = true
+        hostSupportsRelativeMouse = false
+        cursorModel.reset()
         lastLocalPointerAt = 0
         state = "Disconnected"
         #if os(iOS)

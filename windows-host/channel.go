@@ -13,12 +13,13 @@ import (
 )
 
 type SessionCallbacks struct {
-	OnReady       func()
-	OnRelayWait   func()
-	OnInput       func(InputMessage)
-	OnFeedbackReq func()
-	OnDecodedACK  func(timestampUs uint64)
-	OnDisconnect  func(reason string)
+	OnReady            func()
+	OnRelayWait        func()
+	OnInput            func(InputMessage)
+	OnFeedbackReq      func()
+	OnRelativeMouseReq func()
+	OnDecodedACK       func(timestampUs uint64)
+	OnDisconnect       func(reason string)
 }
 
 type HostChannel struct {
@@ -188,6 +189,7 @@ func (c *HostChannel) Run(relayPrelude string) {
 	}()
 
 	readyReceived := false
+	admittedRelativeMouseReq := false
 	for {
 		if !readyReceived {
 			_ = c.conn.SetReadDeadline(time.Now().Add(8 * time.Second))
@@ -230,6 +232,10 @@ func (c *HostChannel) Run(relayPrelude string) {
 			if len(body) > MaxControlPayloadBytes {
 				c.Close("ping payload limit")
 				return
+			}
+			if !admittedRelativeMouseReq && IsRelativeMouseRequest(body) && c.cb.OnRelativeMouseReq != nil {
+				admittedRelativeMouseReq = true
+				c.cb.OnRelativeMouseReq()
 			}
 			// Enqueue pong non-blockingly so TCP writes never stall decoded-ACK reads.
 			cp := append([]byte(nil), body...)

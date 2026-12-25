@@ -90,12 +90,34 @@ func (d *InputDispatcher) Enqueue(msg InputMessage) bool {
 		d.queue[len(d.queue)-1] = queuedInput{gen: d.gen, msg: msg}
 		return true
 	}
+	if msg.Kind == "relativeMove" && len(d.queue) > 0 {
+		last := &d.queue[len(d.queue)-1].msg
+		if last.Kind == "relativeMove" && sameModifiers(last.Modifiers, msg.Modifiers) &&
+			last.Dx != nil && last.Dy != nil && msg.Dx != nil && msg.Dy != nil {
+			sx := *last.Dx + *msg.Dx
+			sy := *last.Dy + *msg.Dy
+			if sx >= -1000 && sx <= 1000 && sy >= -1000 && sy <= 1000 {
+				merged := msg
+				merged.Dx = &sx
+				merged.Dy = &sy
+				d.queue[len(d.queue)-1] = queuedInput{gen: d.gen, msg: merged}
+				return true
+			}
+		}
+	}
 	if len(d.queue) >= maxInputQueue {
 		return false
 	}
 	d.queue = append(d.queue, queuedInput{gen: d.gen, msg: msg})
 	d.cond.Signal()
 	return true
+}
+
+func sameModifiers(a, b *uint64) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
 }
 
 // ReleaseAll discards all pending queued inputs, waits for any in-flight event, and releases held inputs.

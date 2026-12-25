@@ -220,6 +220,40 @@ enum VideoCodecControl: Equatable, Sendable {
     }
 }
 
+/// Request inside an authenticated ping; accepted inside encrypted status.
+/// Legacy hosts echo the ping, which the viewer ignores and keeps absolute pointer moves.
+enum RelativeMouseControl: Equatable, Sendable {
+    case request
+    case accepted
+
+    private static let magic = Data([0x38, 0x52, 0x52, 0x4d]) // 8RRM
+
+    static func matches(_ data: Data) -> Bool { data.starts(with: magic) }
+
+    func encode() -> Data {
+        var data = Self.magic
+        data.append(1) // version 1
+        switch self {
+        case .request: data.append(1)
+        case .accepted: data.append(2)
+        }
+        return data
+    }
+
+    static func decode(_ data: Data) throws -> Self {
+        guard data.count == 6, matches(data) else {
+            throw RemoteError.invalid("Invalid relative mouse message.")
+        }
+        let bytes = [UInt8](data)
+        guard bytes[4] == 1 else { throw RemoteError.invalid("Unsupported relative mouse version.") }
+        switch bytes[5] {
+        case 1: return .request
+        case 2: return .accepted
+        default: throw RemoteError.invalid("Unknown relative mouse command.")
+        }
+    }
+}
+
 #if DEBUG
 import CryptoKit
 
@@ -597,7 +631,11 @@ struct InputMessage: Codable, Equatable {
         for value in [dx, dy].compactMap({ $0 }) { if !value.isFinite || abs(value) > 1000 { throw RemoteError.invalid("Invalid scroll.") } }
         switch kind {
         case "move": guard x != nil && y != nil else { throw RemoteError.invalid("Missing coordinates.") }
-        case "down", "up": guard x != nil && y != nil && button != nil else { throw RemoteError.invalid("Missing pointer fields.") }
+        case "relativeMove": guard dx != nil && dy != nil else { throw RemoteError.invalid("Missing relative move deltas.") }
+        case "down", "up":
+            guard button != nil && ((x != nil && y != nil) || (x == nil && y == nil)) else {
+                throw RemoteError.invalid("Missing pointer fields.")
+            }
         case "scroll": guard dx != nil && dy != nil else { throw RemoteError.invalid("Missing scroll fields.") }
         case "keyDown", "keyUp": guard keyCode != nil else { throw RemoteError.invalid("Missing key.") }
         case "text": guard text != nil && !(text?.isEmpty ?? true) else { throw RemoteError.invalid("Missing text.") }
@@ -889,6 +927,20 @@ extension InputMessage {
     func coalescedScroll(with next: InputMessage) -> InputMessage? {
         guard kind == "scroll", next.kind == "scroll",
               x == next.x, y == next.y, modifiers == next.modifiers,
+              let dx, let dy, let nextX = next.dx, let nextY = next.dy else { return nil }
+        let mergedX = dx + nextX
+        let mergedY = dy + nextY
+        guard (-1000...1000).contains(mergedX), (-1000...1000).contains(mergedY) else { return nil }
+
+        var merged = self
+        merged.dx = mergedX
+        merged.dy = mergedY
+        return merged
+    }
+
+    func coalescedRelativeMove(with next: InputMessage) -> InputMessage? {
+        guard kind == "relativeMove", next.kind == "relativeMove",
+              modifiers == next.modifiers,
               let dx, let dy, let nextX = next.dx, let nextY = next.dy else { return nil }
         let mergedX = dx + nextX
         let mergedY = dy + nextY

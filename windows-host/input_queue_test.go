@@ -142,3 +142,55 @@ func TestInputDispatcherReleaseAllPreventsStaleKeyDown(t *testing.T) {
 		t.Fatalf("expected ReleaseAll to call releaseFn, got %d", releases)
 	}
 }
+
+func TestInputDispatcherRelativeMoveCoalescing(t *testing.T) {
+	hold := make(chan struct{})
+	done := make(chan struct{})
+	var mu sync.Mutex
+	var got []InputMessage
+	var firstOnce sync.Once
+	d := NewInputDispatcher(func(msg InputMessage) {
+		firstOnce.Do(func() { <-hold })
+		mu.Lock()
+		got = append(got, msg)
+		if len(got) == 4 {
+			close(done)
+		}
+		mu.Unlock()
+	}, func() {}, nil)
+	defer d.Close()
+
+	k := uint16(0)
+	dx1, dy1 := 10.5, -5.0
+	dx2, dy2 := 4.5, 2.0
+	dx3, dy3 := 990.0, 0.0
+	modA := uint64(0x00020000)
+	modB := uint64(0x00040000)
+
+	d.Enqueue(InputMessage{V: 1, Seq: 1, Kind: "keyDown", KeyCode: &k})
+	d.Enqueue(InputMessage{V: 1, Seq: 2, Kind: "relativeMove", Dx: &dx1, Dy: &dy1, Modifiers: &modA})
+	d.Enqueue(InputMessage{V: 1, Seq: 3, Kind: "relativeMove", Dx: &dx2, Dy: &dy2, Modifiers: &modA})
+	// Overflow (>1000) stays separate.
+	d.Enqueue(InputMessage{V: 1, Seq: 4, Kind: "relativeMove", Dx: &dx3, Dy: &dy3, Modifiers: &modA})
+	// Different modifier stays separate.
+	d.Enqueue(InputMessage{V: 1, Seq: 5, Kind: "relativeMove", Dx: &dx2, Dy: &dy2, Modifiers: &modB})
+	close(hold)
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for relativeMove events")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if got[1].Kind != "relativeMove" || *got[1].Dx != 15.0 || *got[1].Dy != -3.0 {
+		t.Fatalf("expected merged relativeMove (15,-3), got %+v", got[1])
+	}
+	if got[2].Kind != "relativeMove" || *got[2].Dx != 990.0 {
+		t.Fatalf("expected overflow delta separate, got %+v", got[2])
+	}
+	if got[3].Kind != "relativeMove" || got[3].Modifiers == nil || *got[3].Modifiers != modB {
+		t.Fatalf("expected modifier-changed delta separate, got %+v", got[3])
+	}
+}

@@ -139,6 +139,24 @@ func TestInputValidationAndCredits(t *testing.T) {
 	if err := (InputMessage{V: 1, Seq: 3, Kind: "releaseAll", Modifiers: &badMod}).Validate(); err == nil {
 		t.Fatal("accepted invalid modifier mask")
 	}
+	dx, dy := -12.5, 8.25
+	if err := (InputMessage{V: 1, Seq: 4, Kind: "relativeMove", Dx: &dx, Dy: &dy}).Validate(); err != nil {
+		t.Fatalf("rejected valid relativeMove: %v", err)
+	}
+	if err := (InputMessage{V: 1, Seq: 5, Kind: "relativeMove", Dx: &dx}).Validate(); err == nil {
+		t.Fatal("accepted relativeMove missing dy")
+	}
+	btn := 0
+	if err := (InputMessage{V: 1, Seq: 6, Kind: "down", Button: &btn}).Validate(); err != nil {
+		t.Fatalf("rejected coordinate-less down: %v", err)
+	}
+	if err := (InputMessage{V: 1, Seq: 7, Kind: "up", Button: &btn, X: &x}).Validate(); err == nil {
+		t.Fatal("accepted half-specified up coordinates")
+	}
+	req := []byte{'8', 'R', 'R', 'M', 1, 1}
+	if !IsRelativeMouseRequest(req) || IsRelativeMouseRequest(EncodeRelativeMouseAccepted()) {
+		t.Fatal("8RRM request/accepted check mismatch")
+	}
 
 	w := NewCreditWindow(2)
 	t0 := time.Now()

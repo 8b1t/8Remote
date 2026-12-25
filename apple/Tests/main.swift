@@ -298,6 +298,9 @@ func testInput() throws {
         .init(kind: "keyUp", seq: 6, keyCode: 127),
         .init(kind: "text", seq: 7, text: String(repeating: "é", count: 128)),
         .init(kind: "releaseAll", seq: 8),
+        .init(kind: "relativeMove", seq: 9, dx: -12.5, dy: 8.25),
+        .init(kind: "down", seq: 10, button: 0),
+        .init(kind: "up", seq: 11, button: 0),
     ]
     for input in valid {
         try input.validate()
@@ -316,6 +319,9 @@ func testInput() throws {
         .init(kind: "text", seq: 1, text: ""),
         .init(kind: "text", seq: 1, text: String(repeating: "é", count: 129)),
         .init(kind: "unknown", seq: 1),
+        .init(kind: "relativeMove", seq: 1, dx: 5),
+        .init(kind: "relativeMove", seq: 1, dx: 1001, dy: 0),
+        .init(kind: "down", seq: 1, x: 0.5, button: 0),
     ]
     for (index, input) in invalid.enumerated() {
         try rejects("accepts invalid input fixture \(index + 1)") { try input.validate() }
@@ -533,6 +539,37 @@ func testScrollCoalescing() throws {
     next.kind = "scroll"
     next.dy = .nan
     try expect(first.coalescedScroll(with: next) == nil, "scroll accepted nonfinite deltas")
+}
+
+func testRelativeMouseControlAndCoalescing() throws {
+    for value in [RelativeMouseControl.request, .accepted] {
+        let encoded = value.encode()
+        try expect(RelativeMouseControl.matches(encoded), "relative mouse magic mismatch")
+        try expect(try RelativeMouseControl.decode(encoded) == value, "relative mouse round trip differs")
+    }
+    for malformed in [
+        Data(),
+        Data([0x38, 0x52, 0x52, 0x4d, 2, 1]),
+        Data([0x38, 0x52, 0x52, 0x4d, 1, 9]),
+        Data([0x38, 0x52, 0x52, 0x4d, 1, 1, 0]),
+    ] {
+        try rejects("decoded malformed relative mouse control") { _ = try RelativeMouseControl.decode(malformed) }
+    }
+    let first = InputMessage(kind: "relativeMove", seq: 1, dx: 3.5, dy: -600, modifiers: 0)
+    var next = InputMessage(kind: "relativeMove", seq: 2, dx: -1.5, dy: -400, modifiers: 0)
+    let merged = first.coalescedRelativeMove(with: next)
+    try expect(merged?.dx == 2 && merged?.dy == -1000, "relative move lost summed delta")
+    next.dy = -401
+    try expect(first.coalescedRelativeMove(with: next) == nil, "relative move overflow must not merge")
+    next.dy = 10
+    next.modifiers = 1 << 17
+    try expect(first.coalescedRelativeMove(with: next) == nil, "relative move crossed modifier change")
+    next.modifiers = 0
+    next.kind = "move"
+    try expect(first.coalescedRelativeMove(with: next) == nil, "relative move merged with absolute move")
+    next.kind = "relativeMove"
+    next.dx = .infinity
+    try expect(first.coalescedRelativeMove(with: next) == nil, "relative move accepted nonfinite delta")
 }
 
 func testLoopback(advertisesRoutes: Bool) throws {
@@ -1126,6 +1163,7 @@ var tests: [(String, () throws -> Void)] = [
     ("Scroll batching preserves deltas and transitions", testScrollCoalescing),
     ("Video feedback parsing and bounded credits", testVideoFeedback),
     ("Local cursor control encoding and bounds", testLocalCursorControl),
+    ("Relative mouse control and coalescing", testRelativeMouseControlAndCoalescing),
 ]
 
 guard CommandLine.arguments.dropFirst().allSatisfy({ $0 == "--network" }) else {

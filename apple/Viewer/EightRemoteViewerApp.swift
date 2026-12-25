@@ -400,6 +400,8 @@ struct ViewerWindow: View {
     @State private var keyboardResignRequest: UInt64?
     @State private var hardwareKeyboardActive = false
     @State private var hardwareKeyboardUserDisabled = false
+    @State private var relativeMouseMode = false
+    @State private var pointerLockActive = false
     #endif
 
     private struct NameEdit {
@@ -577,8 +579,30 @@ struct ViewerWindow: View {
                     autoRequestHardwareKeyboard()
                     #endif
                 }
+                #if os(iOS)
+                syncTracksLocalCursor()
+                #endif
             }
             #if os(iOS)
+            .onChange(of: trackpadMode) { _, enabled in
+                if enabled { relativeMouseMode = false }
+                syncTracksLocalCursor()
+            }
+            .onChange(of: relativeMouseMode) { _, enabled in
+                if enabled {
+                    trackpadMode = false
+                    autoRequestHardwareKeyboard()
+                } else {
+                    pointerLockActive = false
+                }
+                syncTracksLocalCursor()
+            }
+            .onChange(of: session.hostSupportsRelativeMouse) { _, supported in
+                if !supported {
+                    relativeMouseMode = false
+                    pointerLockActive = false
+                }
+            }
             .onChange(of: controlsHidden) { _, _ in autoRequestHardwareKeyboard() }
             .onChange(of: showingNameEdit) { _, showing in
                 if !showing { autoRequestHardwareKeyboard() }
@@ -591,6 +615,7 @@ struct ViewerWindow: View {
                 if connected {
                     #if os(iOS)
                     hardwareKeyboardUserDisabled = false
+                    syncTracksLocalCursor()
                     autoRequestHardwareKeyboard()
                     #endif
                 } else {
@@ -599,6 +624,8 @@ struct ViewerWindow: View {
                     hardwareKeyboardActive = false
                     hardwareKeyboardUserDisabled = false
                     keyboardResignRequest = nil
+                    relativeMouseMode = false
+                    pointerLockActive = false
                     #endif
                     panning = false
                     controlsHidden = false
@@ -695,6 +722,8 @@ struct ViewerWindow: View {
         #if os(iOS)
         let platform = ViewerSessionPlatform(
             trackpadMode: $trackpadMode,
+            relativeMouseMode: $relativeMouseMode,
+            pointerLockActive: $pointerLockActive,
             keyboardFocusRequest: keyboardFocusRequest,
             keyboardResignRequest: keyboardResignRequest,
             hardwareKeyboardActive: $hardwareKeyboardActive,
@@ -938,6 +967,10 @@ struct ViewerWindow: View {
     #endif
 
     #if os(iOS)
+    private func syncTracksLocalCursor() {
+        session.tracksLocalCursor = trackpadMode && !panning && !relativeMouseMode
+    }
+
     private func autoRequestHardwareKeyboard() {
         guard session.connected, !hardwareKeyboardUserDisabled, !panning,
               !showingNameEdit, !showingInviteSheet, !textFocused, !inviteFocused else { return }
@@ -1650,6 +1683,8 @@ private struct ViewerHUDToggleButton: View {
 private struct ViewerSessionPlatform {
     #if os(iOS)
     @Binding var trackpadMode: Bool
+    @Binding var relativeMouseMode: Bool
+    @Binding var pointerLockActive: Bool
     let keyboardFocusRequest: UInt64?
     let keyboardResignRequest: UInt64?
     @Binding var hardwareKeyboardActive: Bool
@@ -1708,6 +1743,10 @@ private struct ViewerSessionToolButtons: View {
             #if os(iOS)
             ViewerHUDToggleButton(title: "Trackpad", systemImage: "rectangle.and.hand.point.up.left",
                                   showLabel: showAllLabels, disabled: panning, isOn: platform.$trackpadMode)
+            if session.hostSupportsRelativeMouse {
+                ViewerHUDToggleButton(title: "Game Mouse", systemImage: "dot.scope",
+                                      showLabel: showAllLabels, disabled: panning, isOn: platform.$relativeMouseMode)
+            }
             #else
             ViewerHUDActionButton(title: "Full screen", systemImage: "arrow.up.left.and.arrow.down.right",
                                   showLabel: showCoreLabels, action: platform.onToggleMacFullScreen)
@@ -1751,6 +1790,10 @@ private struct ViewerSessionToolMenu: View {
         #if os(iOS)
         Toggle(isOn: platform.$trackpadMode) { Label("Trackpad", systemImage: "rectangle.and.hand.point.up.left") }
             .disabled(panning)
+        if session.hostSupportsRelativeMouse {
+            Toggle(isOn: platform.$relativeMouseMode) { Label("Game Mouse", systemImage: "dot.scope") }
+                .disabled(panning)
+        }
         #endif
         Toggle(isOn: $keyboardPanelShown) { Label("Keyboard", systemImage: "keyboard") }
         Toggle(isOn: $detailsExpanded) { Label("Video Diagnostics", systemImage: "info.circle") }
@@ -2479,6 +2522,10 @@ private struct ViewerSessionView: View {
                 RemoteSurface(
                     session: session, renderer: renderer, panning: panning,
                     trackpadMode: platform.trackpadMode,
+                    relativeMouseMode: platform.relativeMouseMode,
+                    pointerLockRequested: platform.relativeMouseMode && session.connected
+                        && session.hostSupportsRelativeMouse && !panning && !showingNameEdit
+                        && !keyboardPanelShown && !textFocused.wrappedValue && !platform.inviteFocused,
                     controlsHidden: controlsHidden, zoom: session.zoom,
                     keyboardFocusRequest: platform.keyboardFocusRequest,
                     keyboardResignRequest: platform.keyboardResignRequest,
@@ -2494,6 +2541,9 @@ private struct ViewerSessionView: View {
                     onHardwareKeyboardChanged: { active in
                         platform.hardwareKeyboardActive = active
                         if active { platform.hardwareKeyboardUserDisabled = false }
+                    },
+                    onPointerLockChanged: { locked in
+                        platform.pointerLockActive = locked
                     }
                 )
                 #if DEBUG
@@ -2528,7 +2578,8 @@ private struct ViewerSessionView: View {
                 .allowsHitTesting(false)
             }
             #if os(iOS)
-            LocalCursorOverlay(session: session, showFallbackCursor: platform.trackpadMode && !panning)
+            LocalCursorOverlay(session: session, cursor: session.cursorModel,
+                               showFallbackCursor: platform.trackpadMode && !panning && !platform.relativeMouseMode)
                 .allowsHitTesting(false)
             #endif
         }
@@ -2610,7 +2661,17 @@ private struct ViewerSessionView: View {
                     .allowsHitTesting(false)
             } else {
                 #if os(iOS)
-                if platform.trackpadMode && !controlsHidden {
+                if platform.relativeMouseMode && !controlsHidden {
+                    Text(platform.pointerLockActive
+                         ? "Game Mouse locked · ⌘Tab or tap Game Mouse to unlock"
+                         : "Game Mouse · tap screen to lock pointer (full screen) · drag to look")
+                        .font(.caption)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .eightRemoteFloatingPanel(radius: 12)
+                        .padding(16)
+                        .allowsHitTesting(false)
+                } else if platform.trackpadMode && !controlsHidden {
                     Text("Trackpad · 1 finger moves cursor · tap clicks · tap & hold drags")
                         .font(.caption)
                         .padding(.horizontal, 12)
@@ -2628,6 +2689,7 @@ private struct ViewerSessionView: View {
 #if os(iOS)
 private struct LocalCursorOverlay: View {
     @ObservedObject var session: ViewerSession
+    @ObservedObject var cursor: LocalCursorModel
     let showFallbackCursor: Bool
 
     var body: some View {
@@ -2635,14 +2697,14 @@ private struct LocalCursorOverlay: View {
         let _ = session.zoom
         GeometryReader { geometry in
             if let remote = session.videoDimensions,
-               let point = session.localCursorPoint ?? (showFallbackCursor ? CGPoint(x: 0.5, y: 0.5) : nil),
+               let point = cursor.point ?? (showFallbackCursor ? CGPoint(x: 0.5, y: 0.5) : nil),
                let rect = session.renderer?.currentViewport.imageRect(viewSize: geometry.size, remoteSize: remote),
-               session.hostHidesCursor ? session.localCursorVisible : showFallbackCursor {
+               cursor.hostHidesCursor ? cursor.visible : showFallbackCursor {
                 let x = rect.minX + point.x * rect.width
                 let y = rect.minY + point.y * rect.height
                 if x >= -24 && x <= geometry.size.width + 24 && y >= -24 && y <= geometry.size.height + 24 {
-                    CursorGlyph(kind: session.hostHidesCursor ? session.localCursorKind : .crosshair,
-                                subtle: !session.hostHidesCursor)
+                    CursorGlyph(kind: cursor.hostHidesCursor ? cursor.kind : .crosshair,
+                                subtle: !cursor.hostHidesCursor)
                         .position(x: x, y: y)
                 }
             }

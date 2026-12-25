@@ -223,3 +223,41 @@ func TestInputEnginePhysicalLeftWinAdoptsSynthesizedGeneric(t *testing.T) {
 		t.Fatalf("expected clean state after LeftWin keyUp")
 	}
 }
+
+func TestInputEngineRelativeMoveAndInPlaceClicks(t *testing.T) {
+	e := newInputEngine(testScanCode)
+
+	// Sub-pixel positive deltas accumulate without clamping or mouseEventAbsolute.
+	var got []inputOp
+	got = append(got, e.apply(InputMessage{Kind: "relativeMove", Dx: f64Ptr(0.4), Dy: f64Ptr(-0.4)})...)
+	if len(got) != 0 {
+		t.Fatalf("sub-pixel delta < 1 emitted prematurely: %+v", got)
+	}
+	got = append(got, e.apply(InputMessage{Kind: "relativeMove", Dx: f64Ptr(0.4), Dy: f64Ptr(-0.4)})...)
+	if len(got) != 0 {
+		t.Fatalf("sub-pixel delta < 1 emitted prematurely: %+v", got)
+	}
+	got = append(got, e.apply(InputMessage{Kind: "relativeMove", Dx: f64Ptr(0.4), Dy: f64Ptr(-0.5)})...)
+	want := []inputOp{{inputType: inputMouse, dx: 1, dy: -1, flags: mouseEventMove}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("relativeMove accumulated ops = %+v, want %+v", got, want)
+	}
+
+	// Coordinate-less clicks emit button flags without mouseEventMove or mouseEventAbsolute.
+	down := e.apply(InputMessage{Kind: "down", Button: intPtr(0)})
+	up := e.apply(InputMessage{Kind: "up", Button: intPtr(0)})
+	if !reflect.DeepEqual(down, []inputOp{{inputType: inputMouse, flags: mouseEventLeftDown}}) {
+		t.Fatalf("in-place down = %+v", down)
+	}
+	if !reflect.DeepEqual(up, []inputOp{{inputType: inputMouse, flags: mouseEventLeftUp}}) {
+		t.Fatalf("in-place up = %+v", up)
+	}
+
+	// releaseAll clears sub-pixel remainder.
+	_ = e.apply(InputMessage{Kind: "relativeMove", Dx: f64Ptr(0.7), Dy: f64Ptr(0.7)})
+	_ = e.apply(InputMessage{Kind: "releaseAll"})
+	after := e.apply(InputMessage{Kind: "relativeMove", Dx: f64Ptr(0.4), Dy: f64Ptr(0.4)})
+	if len(after) != 0 {
+		t.Fatalf("expected remainder cleared by releaseAll, got %+v", after)
+	}
+}

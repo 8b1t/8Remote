@@ -4,6 +4,8 @@
 <dict>
     <key>CADisableMinimumFrameDurationOnPhone</key>
     <true/>
+    <key>UIApplicationSupportsIndirectInputEvents</key>
+    <true/>
     <key>NSCameraUsageDescription</key>
     <string>8Remote uses the camera only when you scan an 8Remote pairing QR code.</string>
     <key>CFBundleURLTypes</key>

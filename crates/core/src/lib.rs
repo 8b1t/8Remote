@@ -23,6 +23,7 @@ enum Status {
 #[serde(rename_all = "camelCase")]
 enum Kind {
     Move,
+    RelativeMove,
     Down,
     Up,
     Scroll,
@@ -69,7 +70,8 @@ impl InputMessage {
 
         match self.kind {
             Kind::Move => self.x.is_some() && self.y.is_some(),
-            Kind::Down | Kind::Up => self.x.is_some() && self.y.is_some() && self.button.is_some(),
+            Kind::RelativeMove => self.dx.is_some() && self.dy.is_some(),
+            Kind::Down | Kind::Up => self.button.is_some() && self.x.is_some() == self.y.is_some(),
             Kind::Scroll => self.dx.is_some() && self.dy.is_some(),
             Kind::KeyDown | Kind::KeyUp => self.key_code.is_some(),
             Kind::Text => self.text.as_ref().is_some_and(|text| !text.is_empty()),
@@ -267,6 +269,9 @@ mod tests {
             r#""kind":"releaseAll","x":null,"x":null"#,
             r#""kind":"releaseAll","modifiers":256"#,
             r#""kind":"move","x":0"#,
+            r#""kind":"relativeMove","dx":5"#,
+            r#""kind":"relativeMove","dx":1000.01,"dy":0"#,
+            r#""kind":"down","x":0.5,"button":0"#,
             r#""kind":"move","x":1.01,"y":0"#,
             r#""kind":"move","x":0,"y":-0.001"#,
             r#""kind":"move","x":1e999,"y":0"#,
@@ -305,6 +310,18 @@ mod tests {
         );
         assert_eq!(
             submit(&mut guard, 2, r#""kind":"scroll","dx":1000,"dy":-1000"#),
+            Status::Ok
+        );
+        assert_eq!(
+            submit(&mut guard, 3, r#""kind":"relativeMove","dx":-12.5,"dy":8.25"#),
+            Status::Ok
+        );
+        assert_eq!(
+            submit(&mut guard, 4, r#""kind":"down","button":0"#),
+            Status::Ok
+        );
+        assert_eq!(
+            submit(&mut guard, 5, r#""kind":"up","button":0"#),
             Status::Ok
         );
     }

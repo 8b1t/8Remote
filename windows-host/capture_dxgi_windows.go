@@ -334,38 +334,92 @@ func (c *DXGICapturer) CaptureNext(timeoutMs uint32, forceFrame bool) ([]byte, i
 		c.accessLostRuns = 0
 	}
 
-	var frameInfo dxgiOutduplFrameInfo
+	deadline := time.Now().Add(time.Duration(timeoutMs) * time.Millisecond)
+	const maxDrain = 8
+	cursorDirty := false
+
 	var desktopRes unsafe.Pointer
-	hr, _, _ := syscall.SyscallN(
-		comSlot(c.dupl, 8), // IDXGIOutputDuplication::AcquireNextFrame
-		uintptr(c.dupl),
-		uintptr(timeoutMs),
-		uintptr(unsafe.Pointer(&frameInfo)),
-		uintptr(unsafe.Pointer(&desktopRes)),
-	)
-	if uint32(hr) == dxgiErrorWaitTime {
-		if forceFrame && c.hasFrame {
+	var frameInfo dxgiOutduplFrameInfo
+	var hr uintptr
+	acquired := false
+	for attempt := 0; attempt < maxDrain; attempt++ {
+		var waitMs uint32
+		if !cursorDirty {
+			rem := time.Until(deadline)
+			if rem > 0 {
+				waitMs = uint32((rem + time.Millisecond - 1) / time.Millisecond)
+			}
+		}
+		frameInfo = dxgiOutduplFrameInfo{}
+		desktopRes = nil
+		hr, _, _ = syscall.SyscallN(
+			comSlot(c.dupl, 8), // IDXGIOutputDuplication::AcquireNextFrame
+			uintptr(c.dupl),
+			uintptr(waitMs),
+			uintptr(unsafe.Pointer(&frameInfo)),
+			uintptr(unsafe.Pointer(&desktopRes)),
+		)
+		if uint32(hr) == dxgiErrorWaitTime {
+			if (cursorDirty || forceFrame) && c.hasFrame {
+				return c.composeOutputWithCursor(), time.Since(t0).Nanoseconds(), 0, nil
+			}
+			return nil, 0, 0, errNoNewFrame
+		}
+		if uint32(hr) == dxgiErrorAccessLost {
+			c.accessLostRuns++
+			comRelease(c.dupl)
+			c.dupl = nil
+			if c.accessLostRuns > 30 {
+				return nil, 0, 0, errors.New("DXGI desktop duplication access lost")
+			}
+			if err := c.createDuplication(); err != nil {
+				return nil, 0, 0, errNoNewFrame
+			}
+			c.accessLostRuns = 0
+			return nil, 0, 0, errNoNewFrame
+		}
+		if hrFailed(hr) {
+			return nil, 0, 0, fmt.Errorf("AcquireNextFrame failed: 0x%08x", uint32(hr))
+		}
+		c.accessLostRuns = 0
+
+		mouseUpdated := frameInfo.lastMouseUpdateTime != 0
+		if mouseUpdated {
+			vis := frameInfo.pointerPosition.visible != 0
+			x := frameInfo.pointerPosition.x
+			y := frameInfo.pointerPosition.y
+			if cursorStateChanged(c.lastPointerVis, c.lastPointerX, c.lastPointerY, vis, x, y) {
+				cursorDirty = true
+			}
+			c.lastPointerX = x
+			c.lastPointerY = y
+			c.lastPointerVis = vis
+		}
+
+		desktopUpdated := frameInfo.lastPresentTime != 0 || !c.hasFrame
+		if !desktopUpdated {
+			if desktopRes != nil {
+				comRelease(desktopRes)
+				desktopRes = nil
+			}
+			_, _, _ = syscall.SyscallN(comSlot(c.dupl, 14), uintptr(c.dupl)) // ReleaseFrame
+			if attempt+1 < maxDrain && (cursorDirty || time.Now().Before(deadline)) {
+				continue
+			}
+			if (cursorDirty || forceFrame) && c.hasFrame {
+				return c.composeOutputWithCursor(), time.Since(t0).Nanoseconds(), 0, nil
+			}
+			return nil, 0, 0, errNoNewFrame
+		}
+		acquired = true
+		break
+	}
+	if !acquired {
+		if (cursorDirty || forceFrame) && c.hasFrame {
 			return c.composeOutputWithCursor(), time.Since(t0).Nanoseconds(), 0, nil
 		}
 		return nil, 0, 0, errNoNewFrame
 	}
-	if uint32(hr) == dxgiErrorAccessLost {
-		c.accessLostRuns++
-		comRelease(c.dupl)
-		c.dupl = nil
-		if c.accessLostRuns > 30 {
-			return nil, 0, 0, errors.New("DXGI desktop duplication access lost")
-		}
-		if err := c.createDuplication(); err != nil {
-			return nil, 0, 0, errNoNewFrame
-		}
-		c.accessLostRuns = 0
-		return nil, 0, 0, errNoNewFrame
-	}
-	if hrFailed(hr) {
-		return nil, 0, 0, fmt.Errorf("AcquireNextFrame failed: 0x%08x", uint32(hr))
-	}
-	c.accessLostRuns = 0
 
 	// ReleaseFrame MUST be called when AcquireNextFrame returned S_OK.
 	frameAcquired := true
@@ -377,25 +431,6 @@ func (c *DXGICapturer) CaptureNext(timeoutMs uint32, forceFrame bool) ([]byte, i
 	}
 	defer releaseFrame()
 
-	mouseUpdated := frameInfo.lastMouseUpdateTime != 0
-	if mouseUpdated {
-		c.lastPointerX = frameInfo.pointerPosition.x
-		c.lastPointerY = frameInfo.pointerPosition.y
-		c.lastPointerVis = frameInfo.pointerPosition.visible != 0
-	}
-
-	desktopUpdated := frameInfo.lastPresentTime != 0 || !c.hasFrame
-	if !desktopUpdated {
-		if desktopRes != nil {
-			comRelease(desktopRes)
-			desktopRes = nil
-		}
-		releaseFrame()
-		if (mouseUpdated || forceFrame) && c.hasFrame {
-			return c.composeOutputWithCursor(), time.Since(t0).Nanoseconds(), 0, nil
-		}
-		return nil, 0, 0, errNoNewFrame
-	}
 	if desktopRes == nil {
 		return nil, 0, 0, errNoNewFrame
 	}

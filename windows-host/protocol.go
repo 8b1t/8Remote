@@ -272,6 +272,18 @@ type InputMessage struct {
 	Modifiers *uint64  `json:"modifiers,omitempty"`
 }
 
+const relativeMouseHeader = "8RRM\x01"
+
+// IsRelativeMouseRequest reports whether a ping payload requests relative mouse input (8RRM v1).
+func IsRelativeMouseRequest(data []byte) bool {
+	return len(data) == 6 && string(data[:5]) == relativeMouseHeader && data[5] == 1
+}
+
+// EncodeRelativeMouseAccepted returns the authenticated status payload confirming 8RRM v1 support.
+func EncodeRelativeMouseAccepted() []byte {
+	return []byte{'8', 'R', 'R', 'M', 1, 2}
+}
+
 func (m InputMessage) Validate() error {
 	if m.V != 1 || m.Seq == 0 {
 		return errors.New("invalid input version or sequence")
@@ -303,8 +315,12 @@ func (m InputMessage) Validate() error {
 		if m.X == nil || m.Y == nil {
 			return errors.New("missing coordinates")
 		}
+	case "relativeMove":
+		if m.Dx == nil || m.Dy == nil {
+			return errors.New("missing relative move deltas")
+		}
 	case "down", "up":
-		if m.X == nil || m.Y == nil || m.Button == nil {
+		if m.Button == nil || ((m.X == nil) != (m.Y == nil)) {
 			return errors.New("missing pointer fields")
 		}
 	case "scroll":

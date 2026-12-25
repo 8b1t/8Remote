@@ -79,6 +79,8 @@ type inputEngine struct {
 	heldModifier map[uint16]bool
 	scrollRemX   float64
 	scrollRemY   float64
+	mouseRemX    float64
+	mouseRemY    float64
 	scanCode     func(vk uint16) uint16
 }
 
@@ -159,7 +161,18 @@ func (e *inputEngine) apply(msg InputMessage) []inputOp {
 
 	switch msg.Kind {
 	case "move":
+		e.mouseRemX, e.mouseRemY = 0, 0
 		batch = append(batch, mouseOp(normToAbs(*msg.X), normToAbs(*msg.Y), 0, mouseEventMove|mouseEventAbsolute))
+	case "relativeMove":
+		e.mouseRemX += *msg.Dx
+		e.mouseRemY += *msg.Dy
+		ix := int32(math.Trunc(e.mouseRemX))
+		iy := int32(math.Trunc(e.mouseRemY))
+		e.mouseRemX -= float64(ix)
+		e.mouseRemY -= float64(iy)
+		if ix != 0 || iy != 0 {
+			batch = append(batch, mouseOp(ix, iy, 0, mouseEventMove))
+		}
 	case "down":
 		var flag uint32
 		switch *msg.Button {
@@ -173,7 +186,11 @@ func (e *inputEngine) apply(msg InputMessage) []inputOp {
 			return batch
 		}
 		e.heldButtons[*msg.Button] = true
-		batch = append(batch, mouseOp(normToAbs(*msg.X), normToAbs(*msg.Y), 0, mouseEventMove|mouseEventAbsolute|flag))
+		if msg.X != nil && msg.Y != nil {
+			batch = append(batch, mouseOp(normToAbs(*msg.X), normToAbs(*msg.Y), 0, mouseEventMove|mouseEventAbsolute|flag))
+		} else {
+			batch = append(batch, mouseOp(0, 0, 0, flag))
+		}
 	case "up":
 		var flag uint32
 		switch *msg.Button {
@@ -187,7 +204,11 @@ func (e *inputEngine) apply(msg InputMessage) []inputOp {
 			return batch
 		}
 		delete(e.heldButtons, *msg.Button)
-		batch = append(batch, mouseOp(normToAbs(*msg.X), normToAbs(*msg.Y), 0, mouseEventMove|mouseEventAbsolute|flag))
+		if msg.X != nil && msg.Y != nil {
+			batch = append(batch, mouseOp(normToAbs(*msg.X), normToAbs(*msg.Y), 0, mouseEventMove|mouseEventAbsolute|flag))
+		} else {
+			batch = append(batch, mouseOp(0, 0, 0, flag))
+		}
 	case "scroll":
 		e.scrollRemX += *msg.Dx * 12.0
 		e.scrollRemY += *msg.Dy * 12.0
@@ -244,6 +265,7 @@ func (e *inputEngine) apply(msg InputMessage) []inputOp {
 
 func (e *inputEngine) releaseAll() []inputOp {
 	e.scrollRemX, e.scrollRemY = 0, 0
+	e.mouseRemX, e.mouseRemY = 0, 0
 	var batch []inputOp
 	for btn := range e.heldButtons {
 		switch btn {
