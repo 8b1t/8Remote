@@ -396,7 +396,7 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 	}
 
 	tryHEVC := wantHEVC.Load() && codecMode != "h264" && !cfg.ForceSW
-	strictHEVC := codecMode != "hevc"
+	strictHEVC := false
 	if codecMode == "hevc" && !wantHEVC.Load() {
 		hostLogf("Codec preference is HEVC (H.265), but viewer did not advertise HEVC support (8RVC); falling back to H.264")
 	} else if codecMode == "hevc" && cfg.ForceSW {
@@ -629,7 +629,7 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 	var statNV12Ns int64
 	var statEncNs int64
 	appliedBitrate := cfg.Bitrate
-	abrSupported := true
+	abrSupported := cfg.AdaptiveBitrate
 	lastHealthLog := time.Now()
 
 	waitBriefly := func(d time.Duration) bool {
@@ -804,7 +804,7 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 				enc = newEnc
 				encMu.Unlock()
 				appliedBitrate = cfg.Bitrate
-				abrSupported = true
+				abrSupported = cfg.AdaptiveBitrate
 				streamInfo = enc.ShortSummary() + " · " + capturer.BackendName()
 				if cfg.OnStreamInfo != nil {
 					cfg.OnStreamInfo(w, h, streamInfo)
@@ -851,7 +851,7 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 				enc = newEnc
 				encMu.Unlock()
 				appliedBitrate = cfg.Bitrate
-				abrSupported = true
+				abrSupported = cfg.AdaptiveBitrate
 				streamInfo = enc.ShortSummary() + " · " + capturer.BackendName()
 				if cfg.OnStreamInfo != nil {
 					cfg.OnStreamInfo(w, h, streamInfo)

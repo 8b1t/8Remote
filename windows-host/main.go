@@ -34,6 +34,7 @@ type HostConfig struct {
 	ForceGDI           bool
 	ForceH264          bool
 	ForceCPUNV12       bool
+	AdaptiveBitrate    bool
 	DisableUDP         bool
 	DisableAudio       bool
 	IsRelay            bool
@@ -144,6 +145,7 @@ func main() {
 	h264Flag := flag.Bool("h264", false, "Disable HEVC negotiation and force H.264 video")
 	codecFlag := flag.String("codec", "auto", "Video codec preference: auto, hevc (h265), or h264")
 	cpuNV12Flag := flag.Bool("cpu-nv12", false, "Disable D3D11 zero-copy GPU NV12 path and use CPU conversion")
+	adaptiveBitrateFlag := flag.Bool("adaptive-bitrate", false, "Enable experimental dynamic NVENC bitrate stepping on ACK RTT pressure (off by default)")
 	noUDPFlag := flag.Bool("no-udp", false, "Disable hybrid UDP + XOR FEC P-frames and keep all video on TCP")
 	noAudioFlag := flag.Bool("no-audio", false, "Disable WASAPI loopback PCM audio forwarding")
 	cliFlag := flag.Bool("cli", false, "Run in console mode instead of the desktop window on Windows")
@@ -270,8 +272,9 @@ func main() {
 		ForceSW:        *swEncoderFlag,
 		ForceGDI:       *gdiFlag,
 		ForceH264:      codec == "h264",
-		ForceCPUNV12:   *cpuNV12Flag,
-		DisableUDP:     *noUDPFlag,
+		ForceCPUNV12:    *cpuNV12Flag,
+		AdaptiveBitrate: *adaptiveBitrateFlag,
+		DisableUDP:      *noUDPFlag,
 		DisableAudio:   *noAudioFlag,
 		IsRelay:        strings.TrimSpace(*relayFlag) != "",
 		CLI:            isCLI,

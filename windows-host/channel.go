@@ -50,7 +50,6 @@ type HostChannel struct {
 func NewHostChannel(conn net.Conn, secret []byte, cb SessionCallbacks) *HostChannel {
 	if tcp, ok := conn.(*net.TCPConn); ok {
 		_ = tcp.SetNoDelay(true)
-		_ = tcp.SetWriteBuffer(256 * 1024)
 	}
 	return &HostChannel{
 		conn:             conn,

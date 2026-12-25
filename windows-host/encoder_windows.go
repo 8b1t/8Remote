@@ -567,10 +567,7 @@ func (e *MFH264Encoder) configureAndStartMFT(profile string) error {
 	// Re-apply ICodecAPI settings AFTER type negotiation so they stick for active encoding.
 	e.applyCodecAPISettings()
 	if e.codec == CodecHEVC && !e.lowLatencyOK && !e.zeroBFramesOK {
-		if e.strictHEVC {
-			return fmt.Errorf("HEVC MFT rejected both low-latency and zero-B-frame config")
-		}
-		hostLogf("Warning: HEVC MFT %q did not confirm lowLatency or zeroB; continuing because HEVC was explicitly selected", e.friendlyName)
+		hostLogf("Warning: HEVC MFT %q did not confirm lowLatency or zeroB; continuing to match 08:15 behavior", e.friendlyName)
 	}
 	e.refreshOutputStreamInfo()
 
@@ -584,18 +581,26 @@ func (e *MFH264Encoder) applyCodecAPISettings() {
 		return
 	}
 	// 0 = maximum encoding speed / lowest latency.
-	e.qualityVsSpeedOK = e.setCodecU32(&codecAPIQualityVsSpeed, 0) == nil
-	e.lowLatencyOK = e.setCodecBool(&codecAPILowLatency, true) == nil
-	e.zeroBFramesOK = e.setCodecU32(&codecAPIDefaultBPics, 0) == nil
+	// Preserve accepted pre-negotiation capability flags if a post-negotiation call fails.
+	if e.setCodecU32(&codecAPIQualityVsSpeed, 0) == nil {
+		e.qualityVsSpeedOK = true
+	}
+	if e.setCodecBool(&codecAPILowLatency, true) == nil {
+		e.lowLatencyOK = true
+	}
+	if e.setCodecU32(&codecAPIDefaultBPics, 0) == nil {
+		e.zeroBFramesOK = true
+	}
 	_ = e.setCodecU32(&codecAPIMPVGOPSize, uint32(e.fps*10))
 
 	rcErr := e.setCodecU32(&codecAPIRateControlMode, eAVEncCommonRateControlModeLowDelayVBR)
 	if rcErr != nil {
 		rcErr = e.setCodecU32(&codecAPIRateControlMode, eAVEncCommonRateControlModeCBR)
 	}
-	meanBrErr := e.setCodecU32(&codecAPIMeanBitRate, uint32(e.bitrate))
 	maxBrErr := e.setCodecU32(&codecAPIMaxBitRate, uint32(e.bitrate))
-	e.rateCtrlOK = rcErr == nil && (meanBrErr == nil || maxBrErr == nil)
+	if rcErr == nil && maxBrErr == nil {
+		e.rateCtrlOK = true
+	}
 }
 
 func (e *MFH264Encoder) Bitrate() int { return e.bitrate }
