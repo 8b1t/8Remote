@@ -3,6 +3,7 @@ import CoreGraphics
 import CryptoKit
 import Security
 import Darwin
+import Network
 
 /// Literal local candidates learned only over an authenticated reusable session.
 enum LocalRouteAddress {
@@ -334,6 +335,7 @@ enum UDPMediaV2Control: Equatable, Sendable {
     static let capUDPKeyframe: UInt16 = 1 << 2
     static let capRPI: UInt16 = 1 << 3
     static let capVSyncLock: UInt16 = 1 << 4
+    static let capMacHostBase: UInt16 = capRSFEC | capNACKRTX | capUDPKeyframe | capVSyncLock
     static let capAll: UInt16 = capRSFEC | capNACKRTX | capUDPKeyframe | capRPI | capVSyncLock
 
     case request(caps: UInt16)
@@ -585,6 +587,53 @@ enum UDPMediaCodec {
         default: return 4
         }
     }
+
+    /// Adaptive Cauchy RS-FEC parity count matching `windows-host/rs_fec.go:udpV2ParityCount`.
+    static func v2ParityCount(dataShards: Int, isKeyframe: Bool, elevatedLoss: Bool) -> Int {
+        guard dataShards > 0, dataShards <= v2MaxDataShards else { return 0 }
+        var p: Int
+        if isKeyframe {
+            if dataShards == 1 {
+                p = 1
+            } else if dataShards <= 3 {
+                p = 2
+            } else {
+                p = min(48, max(4, (dataShards * 28 + 99) / 100))
+            }
+        } else if elevatedLoss {
+            if dataShards == 1 {
+                p = 1
+            } else {
+                p = min(36, max(2, (dataShards * 25 + 99) / 100))
+            }
+        } else {
+            if dataShards == 1 {
+                p = 0
+            } else if dataShards <= 3 {
+                p = 1
+            } else {
+                p = min(24, max(2, (dataShards * 15 + 99) / 100))
+            }
+        }
+        if dataShards + p > v2MaxTotalShards {
+            p = v2MaxTotalShards - dataShards
+        }
+        return p
+    }
+
+    /// Sub-millisecond micro-pacing plan matching `windows-host/udp_media_v2.go:udpV2MicroPacePlan`.
+    /// Total spread stays <= 4 ms so RS parity shards follow smoothly without AP burst drops.
+    static func v2MicroPacePlan(totalDatagrams: Int) -> (batchSize: Int, gapNs: UInt64) {
+        guard totalDatagrams > 8 else { return (max(0, totalDatagrams), 0) }
+        if totalDatagrams <= 40 { return (7, 380_000) }
+        var batch = 8
+        let gapNs: UInt64 = 350_000
+        let maxBatches = Int(4_000_000 / gapNs) + 1
+        if (totalDatagrams + batch - 1) / batch > maxBatches {
+            batch = (totalDatagrams + maxBatches - 1) / maxBatches
+        }
+        return (batch, gapNs)
+    }
     static let probeFrameID: UInt64 = 1
     static let pingFrameID: UInt64 = 2
     static let audioFrameID: UInt64 = 3
@@ -761,6 +810,15 @@ enum UDPMediaCodec {
         }
 
         mutating func sealV2(frameID: UInt64, payload: Data, parityCount: Int, flags: UInt8 = 0) throws -> [Data] {
+            try sealV2WithShards(frameID: frameID, payload: payload, parityCount: parityCount, flags: flags).wires
+        }
+
+        mutating func sealV2WithShards(
+            frameID: UInt64,
+            payload: Data,
+            parityCount: Int,
+            flags: UInt8 = 0
+        ) throws -> (wires: [Data], plainShards: [Data], dataCount: UInt16) {
             guard frameID > 0, !payload.isEmpty, payload.count <= maximumFrameBytes else { throw Failure.invalid }
             let count = (payload.count + v2PayloadBytes - 1) / v2PayloadBytes
             guard count >= 1, count <= v2MaxDataShards, parityCount >= 0, count + parityCount <= v2MaxTotalShards else {
@@ -783,23 +841,80 @@ enum UDPMediaCodec {
             result.reserveCapacity(wireCount)
             for index in 0..<wireCount {
                 let part = allShards[index]
-                var header = v2Magic
-                header.append(direction.rawValue)
-                append(sequence, to: &header)
-                append(frameID, to: &header)
-                append(UInt16(index), to: &header)
-                append(UInt16(count), to: &header)
-                header.append(UInt8(parityCount))
-                header.append(effectiveFlags)
-                append(UInt32(payload.count), to: &header)
-                append(UInt16(part.count), to: &header)
-                var nonce = Data(repeating: 0, count: 4)
-                append(sequence, to: &nonce)
-                let box = try ChaChaPoly.seal(part, using: key, nonce: ChaChaPoly.Nonce(data: nonce), authenticating: header)
-                result.append(header + box.ciphertext + box.tag)
-                if sequence == .max { exhausted = true } else { sequence += 1 }
+                let wire = try sealV2SingleLocked(
+                    frameID: frameID,
+                    index: UInt16(index),
+                    dataCount: UInt16(count),
+                    parityCount: UInt8(parityCount),
+                    flags: effectiveFlags,
+                    totalBytes: UInt32(payload.count),
+                    shard: part
+                )
+                result.append(wire)
             }
-            return result
+            return (result, allShards, UInt16(count))
+        }
+
+        mutating func sealV2SingleShard(
+            frameID: UInt64,
+            index: UInt16,
+            dataCount: UInt16,
+            parityCount: UInt8,
+            flags: UInt8,
+            totalBytes: UInt32,
+            shard: Data
+        ) throws -> Data {
+            let count = Int(dataCount)
+            let total = Int(totalBytes)
+            let idx = Int(index)
+            let pc = Int(parityCount)
+            guard frameID > 0, count >= 1, count <= v2MaxDataShards,
+                  count + pc <= v2MaxTotalShards, idx >= 0, idx < count + pc,
+                  total > 0, total <= maximumFrameBytes,
+                  count == (total + v2PayloadBytes - 1) / v2PayloadBytes,
+                  !shard.isEmpty, shard.count <= v2PayloadBytes,
+                  shard.count == (idx >= count ? v2PayloadBytes : min(v2PayloadBytes, total - idx * v2PayloadBytes))
+            else {
+                throw Failure.invalid
+            }
+            guard !exhausted else { throw Failure.exhausted }
+            return try sealV2SingleLocked(
+                frameID: frameID,
+                index: index,
+                dataCount: dataCount,
+                parityCount: parityCount,
+                flags: flags | UDPMediaCodec.flagRTX,
+                totalBytes: totalBytes,
+                shard: shard
+            )
+        }
+
+        private mutating func sealV2SingleLocked(
+            frameID: UInt64,
+            index: UInt16,
+            dataCount: UInt16,
+            parityCount: UInt8,
+            flags: UInt8,
+            totalBytes: UInt32,
+            shard: Data
+        ) throws -> Data {
+            guard !exhausted else { throw Failure.exhausted }
+            let seq = sequence
+            if sequence == .max { exhausted = true } else { sequence += 1 }
+            var header = v2Magic
+            header.append(direction.rawValue)
+            append(seq, to: &header)
+            append(frameID, to: &header)
+            append(index, to: &header)
+            append(dataCount, to: &header)
+            header.append(parityCount)
+            header.append(flags)
+            append(totalBytes, to: &header)
+            append(UInt16(shard.count), to: &header)
+            var nonce = Data(repeating: 0, count: 4)
+            append(seq, to: &nonce)
+            let box = try ChaChaPoly.seal(shard, using: key, nonce: ChaChaPoly.Nonce(data: nonce), authenticating: header)
+            return header + box.ciphertext + box.tag
         }
     }
 
@@ -2151,7 +2266,7 @@ struct VideoCreditWindow {
     private var outstanding: [Entry] = []
     private var lastTimestamp: UInt64?
     private var lastSentAt: UInt64?
-    let maximumCount: Int
+    private(set) var maximumCount: Int
 
     init(maximumCount requestedCount: Int = 2) {
 #if DEBUG
@@ -2195,6 +2310,30 @@ struct VideoCreditWindow {
     func oldestAgeMilliseconds(at now: UInt64) -> Double? {
         guard let first = outstanding.first, now >= first.sentAt else { return nil }
         return Double(now - first.sentAt) / 1_000_000
+    }
+
+    var oldestTimestamp: UInt64? { outstanding.first?.timestamp }
+    var highestSentTimestamp: UInt64? { lastTimestamp }
+
+    mutating func setUDPCapacity(_ capacity: Int) {
+        maximumCount = min(8, max(2, capacity))
+    }
+
+    mutating func clearOutstanding() {
+        outstanding.removeAll(keepingCapacity: true)
+    }
+
+    mutating func acknowledgeUpTo(timestampUs: UInt64, at now: UInt64) throws -> (popped: Int, elapsedMs: Double) {
+        guard let idx = outstanding.firstIndex(where: { $0.timestamp == timestampUs }) else {
+            throw RemoteError.invalid("Unexpected video acknowledgment.")
+        }
+        let matched = outstanding[idx]
+        guard now >= matched.sentAt else {
+            throw RemoteError.invalid("Unexpected video acknowledgment.")
+        }
+        let popped = idx + 1
+        outstanding.removeFirst(popped)
+        return (popped, Double(now - matched.sentAt) / 1_000_000)
     }
 }
 
@@ -2410,5 +2549,1012 @@ enum HostTelemetryControl: Equatable, Sendable {
         default:
             throw RemoteError.invalid("Unknown host telemetry command.")
         }
+    }
+}
+
+/// Bounded ring of recent plaintext `8RDG v2` shards matching `windows-host/udp_rtx_cache.go`.
+final class UDPRTXCache: @unchecked Sendable {
+    static let maxFrames = 16
+    static let maxAgeNs: UInt64 = 75_000_000
+    static let maxBytes = 4 * 1024 * 1024
+    static let maxPerShard: UInt8 = 2
+    static let maxIndicesPerNACK = UDPMediaCodec.maxNACKIndices
+
+    struct ShardSpec: Equatable, Sendable {
+        let index: UInt16
+        let data: Data
+    }
+
+    private final class Entry {
+        let frameID: UInt64
+        let gopID: UInt32
+        let dataCount: UInt16
+        let parityCount: UInt8
+        let flags: UInt8
+        let totalBytes: UInt32
+        let createdAtNs: UInt64
+        let shards: [Data]
+        var rtxCounts: [UInt8]
+        let byteSize: Int
+
+        init(frameID: UInt64, gopID: UInt32, dataCount: UInt16, parityCount: UInt8,
+             flags: UInt8, totalBytes: UInt32, createdAtNs: UInt64, shards: [Data], byteSize: Int) {
+            self.frameID = frameID
+            self.gopID = gopID
+            self.dataCount = dataCount
+            self.parityCount = parityCount
+            self.flags = flags
+            self.totalBytes = totalBytes
+            self.createdAtNs = createdAtNs
+            self.shards = shards
+            self.rtxCounts = [UInt8](repeating: 0, count: shards.count)
+            self.byteSize = byteSize
+        }
+    }
+
+    private let lock = NSLock()
+    private var frames: [Entry] = []
+    private var byID: [UInt64: Entry] = [:]
+    private var totalStoredBytes = 0
+
+    init() {
+        frames.reserveCapacity(Self.maxFrames)
+        byID.reserveCapacity(Self.maxFrames)
+    }
+
+    private func removeAtLocked(_ index: Int) {
+        let entry = frames.remove(at: index)
+        byID.removeValue(forKey: entry.frameID)
+        totalStoredBytes = max(0, totalStoredBytes - entry.byteSize)
+    }
+
+    private func evictExpiredLocked(nowNs: UInt64) {
+        var i = 0
+        while i < frames.count {
+            let created = frames[i].createdAtNs
+            if nowNs >= created && nowNs - created > Self.maxAgeNs {
+                removeAtLocked(i)
+                continue
+            }
+            i += 1
+        }
+    }
+
+    func put(
+        frameID: UInt64,
+        gopID: UInt32,
+        dataCount: UInt16,
+        parityCount: UInt8,
+        flags: UInt8,
+        totalBytes: UInt32,
+        shards: [Data],
+        nowNs: UInt64
+    ) {
+        guard frameID > 0, !shards.isEmpty else { return }
+        var byteSize = 0
+        let copied = shards.map { shard -> Data in
+            byteSize += shard.count
+            return Data(shard)
+        }
+        guard byteSize <= Self.maxBytes else { return }
+
+        lock.lock()
+        defer { lock.unlock() }
+        evictExpiredLocked(nowNs: nowNs)
+        if byID[frameID] != nil, let idx = frames.firstIndex(where: { $0.frameID == frameID }) {
+            removeAtLocked(idx)
+        }
+        while frames.count >= Self.maxFrames || (!frames.isEmpty && totalStoredBytes + byteSize > Self.maxBytes) {
+            removeAtLocked(0)
+        }
+        let entry = Entry(
+            frameID: frameID, gopID: gopID, dataCount: dataCount, parityCount: parityCount,
+            flags: flags, totalBytes: totalBytes, createdAtNs: nowNs, shards: copied, byteSize: byteSize
+        )
+        frames.append(entry)
+        byID[frameID] = entry
+        totalStoredBytes += byteSize
+    }
+
+    func pruneOldGOP(currentGopID: UInt32) {
+        lock.lock()
+        defer { lock.unlock() }
+        var i = 0
+        while i < frames.count {
+            if frames[i].gopID < currentGopID {
+                removeAtLocked(i)
+                continue
+            }
+            i += 1
+        }
+    }
+
+    func takeForNACK(
+        frameID: UInt64,
+        currentGopID: UInt32,
+        indices: [UInt16],
+        nowNs: UInt64,
+        maxBudgetBytes: Int
+    ) -> (shards: [ShardSpec], flags: UInt8, dataCount: UInt16, parityCount: UInt8, totalBytes: UInt32)? {
+        guard frameID > 0, !indices.isEmpty, maxBudgetBytes > 0 else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        evictExpiredLocked(nowNs: nowNs)
+        guard let entry = byID[frameID], entry.gopID >= currentGopID else { return nil }
+        if nowNs >= entry.createdAtNs && nowNs - entry.createdAtNs > Self.maxAgeNs {
+            return nil
+        }
+
+        let limit = min(indices.count, Self.maxIndicesPerNACK)
+        var seen = [Bool](repeating: false, count: UDPMediaCodec.v2MaxTotalShards)
+        var used = 0
+        var out: [ShardSpec] = []
+        out.reserveCapacity(limit)
+        for i in 0..<limit {
+            let idx = Int(indices[i])
+            guard idx >= 0, idx < entry.shards.count, idx < seen.count, !seen[idx] else { continue }
+            seen[idx] = true
+            guard entry.rtxCounts[idx] < Self.maxPerShard else { continue }
+            let part = entry.shards[idx]
+            if used + part.count > maxBudgetBytes { break }
+            entry.rtxCounts[idx] += 1
+            used += part.count
+            out.append(ShardSpec(index: UInt16(idx), data: Data(part)))
+        }
+        guard !out.isEmpty else { return nil }
+        return (out, entry.flags, entry.dataCount, entry.parityCount, entry.totalBytes)
+    }
+
+    func countAndBytes() -> (Int, Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (frames.count, totalStoredBytes)
+    }
+}
+
+/// Sender-side VSync phase-locked loop matching `windows-host/vsync_pll.go`.
+final class VSyncPLL: @unchecked Sendable {
+    static let minPeriodUs: UInt32 = 3000
+    static let maxPeriodUs: UInt32 = 50000
+    static let minLeadUs: UInt32 = 2500
+    static let maxLeadUs: UInt32 = 4500
+    static let staleAfterNs: UInt64 = 1_500_000_000
+
+    private let lock = NSLock()
+    private let targetFPS: Int
+    private let enabled: Bool
+    private let maxStepUs: Double
+    private var hasSample = false
+    private var lastSampleNs: UInt64 = 0
+    private var periodUs: UInt32 = 0
+    private var targetLead: UInt32 = 0
+    private var emaErrUs = 0.0
+    private var freqDriftUs = 0.0
+    private var currentAdjUs: Int32 = 0
+    private var locked = false
+
+    static func targetLeadUs(periodUs: UInt32) -> UInt32 {
+        let lead = (periodUs * 25) / 100
+        return min(maxLeadUs, max(minLeadUs, lead))
+    }
+
+    static func wrappedPhaseErrorUs(arrivalToVsyncUs: UInt32, targetLeadUs: UInt32, periodUs: UInt32) -> Int64 {
+        var err = Int64(arrivalToVsyncUs) - Int64(targetLeadUs)
+        let half = Int64(periodUs) / 2
+        if err > half {
+            err -= Int64(periodUs)
+        } else if err < -half {
+            err += Int64(periodUs)
+        }
+        return err
+    }
+
+    static func isPeriodCompatible(targetFPS: Int, periodUs: UInt32) -> Bool {
+        guard targetFPS > 0, periodUs >= minPeriodUs, periodUs <= maxPeriodUs else { return false }
+        let streamPeriodUs = 1_000_000.0 / Double(targetFPS)
+        let panel = Double(periodUs)
+        let ratio = streamPeriodUs >= panel ? (streamPeriodUs / panel) : (panel / streamPeriodUs)
+        let nearest = ratio.rounded()
+        guard nearest >= 1, nearest <= 4 else { return false }
+        return abs(ratio - nearest) / nearest <= 0.10
+    }
+
+    init(targetFPS: Int, enabled: Bool = true) {
+        let fps = targetFPS > 0 ? targetFPS : 60
+        self.targetFPS = fps
+        self.enabled = enabled
+        self.maxStepUs = fps > 60 ? 200.0 : 350.0
+    }
+
+    @discardableResult
+    func observe(arrivalToVsyncUs: UInt32, periodUs: UInt32, nowNs: UInt64) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard enabled, periodUs >= Self.minPeriodUs, periodUs <= Self.maxPeriodUs,
+              arrivalToVsyncUs < periodUs,
+              Self.isPeriodCompatible(targetFPS: targetFPS, periodUs: periodUs) else {
+            return false
+        }
+        let lead = Self.targetLeadUs(periodUs: periodUs)
+        let err = Double(Self.wrappedPhaseErrorUs(arrivalToVsyncUs: arrivalToVsyncUs, targetLeadUs: lead, periodUs: periodUs))
+        if !hasSample || nowNs < lastSampleNs || nowNs - lastSampleNs > Self.staleAfterNs {
+            emaErrUs = err
+            freqDriftUs = 0
+        } else {
+            emaErrUs = 0.25 * err + 0.75 * emaErrUs
+            freqDriftUs = min(120.0, max(-120.0, freqDriftUs + 0.008 * err))
+        }
+        let prop = abs(emaErrUs) >= 400.0 ? (0.12 * emaErrUs) : 0.0
+        let adj = min(maxStepUs, max(-maxStepUs, prop + freqDriftUs))
+        self.periodUs = periodUs
+        targetLead = lead
+        currentAdjUs = Int32(adj.rounded())
+        locked = abs(emaErrUs) <= 1500.0
+        lastSampleNs = nowNs
+        hasSample = true
+        return true
+    }
+
+    func adjustment(nowNs: UInt64) -> (adjNs: Int64, adjUs: Int32, locked: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard enabled, hasSample, nowNs >= lastSampleNs, nowNs - lastSampleNs <= Self.staleAfterNs else {
+            return (0, 0, false)
+        }
+        return (Int64(currentAdjUs) * 1_000, currentAdjUs, locked)
+    }
+
+    func reset() {
+        lock.lock()
+        defer { lock.unlock() }
+        hasSample = false
+        lastSampleNs = 0
+        periodUs = 0
+        targetLead = 0
+        emaErrUs = 0
+        freqDriftUs = 0
+        currentAdjUs = 0
+        locked = false
+    }
+}
+
+/// Deterministic capture admission gate for high-refresh macOS displays (e.g., 120 Hz ProMotion -> 60 fps).
+/// Re-centers the phase anchor after any slot slip to avoid boundary oscillation.
+struct MacCapturePhaseGate {
+    let targetFPS: Int
+    let displayRefreshHz: Double
+    let vblankLocked: Bool
+    var active = false
+    private(set) var phaseOffsetNs: Int64 = 0
+    private var nextTargetNs: UInt64 = 0
+    private var lastAdmittedNs: UInt64 = 0
+
+    init(targetFPS: Int, displayRefreshHz: Double) {
+        self.targetFPS = max(1, targetFPS)
+        self.displayRefreshHz = displayRefreshHz.isFinite && displayRefreshHz > 0 ? displayRefreshHz : 0
+        self.vblankLocked = self.displayRefreshHz <= 0 || self.displayRefreshHz < Double(self.targetFPS) * 1.8
+    }
+
+    mutating func setPhaseOffset(ns: Int64) {
+        guard !vblankLocked else {
+            phaseOffsetNs = 0
+            return
+        }
+        phaseOffsetNs = min(500_000, max(-500_000, ns))
+    }
+
+    mutating func reset() {
+        nextTargetNs = 0
+        lastAdmittedNs = 0
+        phaseOffsetNs = 0
+    }
+
+    mutating func shouldAdmit(capturedAtNs now: UInt64) -> Bool {
+        if vblankLocked || !active { return true }
+        let basePeriodNs = 1_000_000_000 / UInt64(targetFPS)
+        let slotNs = UInt64(max(1_000_000.0, (1_000_000_000.0 / displayRefreshHz).rounded()))
+        let halfSlotMargin = slotNs / 2
+        let step = UInt64(max(Int64(slotNs), Int64(basePeriodNs) + phaseOffsetNs))
+
+        if nextTargetNs == 0 || (now >= lastAdmittedNs && now - lastAdmittedNs > basePeriodNs + halfSlotMargin) {
+            lastAdmittedNs = now
+            nextTargetNs = now &+ step
+            return true
+        }
+        if now < lastAdmittedNs || now - lastAdmittedNs < (slotNs * 3) / 4 {
+            return false
+        }
+        guard now &+ halfSlotMargin >= nextTargetNs else {
+            return false
+        }
+        let delta = now - lastAdmittedNs
+        let lowerBound = basePeriodNs > halfSlotMargin ? basePeriodNs - halfSlotMargin : 0
+        if delta < lowerBound || delta > basePeriodNs + halfSlotMargin {
+            nextTargetNs = now &+ step
+        } else {
+            let advanced = nextTargetNs &+ step
+            if now > advanced &+ halfSlotMargin {
+                nextTargetNs = now &+ step
+            } else {
+                nextTargetNs = advanced
+            }
+        }
+        lastAdmittedNs = now
+        return true
+    }
+}
+
+enum UDPPeerAddress: Equatable, Sendable {
+    case ipv4([UInt8])
+    case ipv6([UInt8], scopeID: UInt32)
+
+    static func from(_ endpoint: NWEndpoint) -> Self? {
+        guard case .hostPort(let host, _) = endpoint else { return nil }
+        switch host {
+        case .ipv4(let address):
+            let bytes = Array(address.rawValue)
+            return bytes.count == 4 ? .ipv4(bytes) : nil
+        case .ipv6(let address):
+            let bytes = Array(address.rawValue)
+            guard bytes.count == 16 else { return nil }
+            if bytes[0..<10].allSatisfy({ $0 == 0 }), bytes[10] == 0xff, bytes[11] == 0xff {
+                return .ipv4(Array(bytes[12..<16]))
+            }
+            return .ipv6(bytes, scopeID: UInt32(address.interface?.index ?? 0))
+        default:
+            return nil
+        }
+    }
+
+    func matches(_ storage: sockaddr_storage) -> Bool {
+        switch self {
+        case .ipv4(let expected):
+            guard storage.ss_family == sa_family_t(AF_INET) else { return false }
+            return withUnsafePointer(to: storage) { ptr in
+                ptr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { sin in
+                    withUnsafeBytes(of: sin.pointee.sin_addr) { raw in
+                        raw.count == 4 && raw[0] == expected[0] && raw[1] == expected[1]
+                            && raw[2] == expected[2] && raw[3] == expected[3]
+                    }
+                }
+            }
+        case .ipv6(let expected, _):
+            guard storage.ss_family == sa_family_t(AF_INET6) else { return false }
+            return withUnsafePointer(to: storage) { ptr in
+                ptr.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { sin6 in
+                    withUnsafeBytes(of: sin6.pointee.sin6_addr) { raw in
+                        raw.count == 16 && raw.elementsEqual(expected)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// BSD UDP Transport v2 host sender (`8RDG v2` RS-FEC + NACK/RTX + Pure-UDP IDR + VSync/ACK/Input receive).
+/// Lock order: never hold `stateLock` and `sealerLock` together; `fdLock` guards single syscalls and close only.
+final class UDPMediaHostSender: @unchecked Sendable {
+    enum SendResult: Equatable, Sendable {
+        case sent(datagrams: Int, bytes: Int)
+        case tooLarge
+        case failed
+    }
+
+    static let elevatedLossWindowNs: UInt64 = 5_000_000_000
+
+    let localPort: UInt16
+    private let expectedPeer: UDPPeerAddress
+    private let sessionID: Data
+    private let onConfirmed: (UInt16) -> Void
+    private let readQueue = DispatchQueue(label: "8Remote.udp-host-read", qos: .userInteractive)
+    private let rtxCache = UDPRTXCache()
+
+    private let stateLock = NSLock()
+    private let sealerLock = NSLock()
+    private let fdLock = NSLock()
+
+    private var fd: Int32
+    private var readSource: DispatchSourceRead?
+    private var sealer: UDPMediaCodec.Sealer
+    private var opener: UDPMediaCodec.Opener // readQueue only
+
+    private var peerStorage: sockaddr_storage?
+    private var peerStorageLen: socklen_t = 0
+    private var confirmed = false
+    private var closed = false
+    private var addParity = true
+    private var paceBatches = true
+    private var v2Caps: UInt16 = 0
+    private var currentGopID: UInt32 = 0
+    private var lastLossAtNs: UInt64 = 0
+    private var rtxWindowStartNs: UInt64 = 0
+    private var rtxWindowBytes = 0
+    private var rtxBitrateBps = 16_000_000
+
+    private var framesSent: UInt64 = 0
+    private var datagramsSent: UInt64 = 0
+    private var bytesSent: UInt64 = 0
+    private var rejectedProbes: UInt64 = 0
+    private var rtxSent: UInt32 = 0
+    private var nackRecv: UInt32 = 0
+
+    private var onDecodedAck: ((UInt64) -> Void)?
+    private var onVSync: ((UInt32, UInt32) -> Void)?
+    private var onInput: ((Data, InputMessage) -> Void)?
+    private var lastMoveSeq: UInt64 = 0 // readQueue only
+
+    init(
+        secret: Data,
+        sessionID: Data,
+        expectedPeer: UDPPeerAddress,
+        preferredPort: UInt16 = 0,
+        onConfirmed: @escaping (UInt16) -> Void
+    ) throws {
+        guard sessionID.count == 16 else { throw UDPMediaCodec.Failure.invalid }
+        self.expectedPeer = expectedPeer
+        self.sessionID = Data(sessionID)
+        self.onConfirmed = onConfirmed
+        self.sealer = try UDPMediaCodec.Sealer(secret: secret, sessionID: sessionID, direction: .hostToViewer)
+        self.opener = try UDPMediaCodec.Opener(secret: secret, sessionID: sessionID, direction: .viewerToHost, permitsParity: false)
+
+        let family: Int32
+        switch expectedPeer {
+        case .ipv4: family = AF_INET
+        case .ipv6: family = AF_INET6
+        }
+        let sock = Darwin.socket(family, SOCK_DGRAM, IPPROTO_UDP)
+        guard sock >= 0 else { throw RemoteError.invalid("udp socket unavailable") }
+
+        let flags = Darwin.fcntl(sock, F_GETFL, 0)
+        guard flags >= 0, Darwin.fcntl(sock, F_SETFL, flags | O_NONBLOCK) == 0 else {
+            Darwin.close(sock)
+            throw RemoteError.invalid("udp socket config failed")
+        }
+        var one: Int32 = 1
+        _ = Darwin.setsockopt(sock, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+        if family == AF_INET6 {
+            _ = Darwin.setsockopt(sock, IPPROTO_IPV6, IPV6_V6ONLY, &one, socklen_t(MemoryLayout<Int32>.size))
+        }
+        var sendBuf: Int32 = 1_048_576
+        _ = Darwin.setsockopt(sock, SOL_SOCKET, SO_SNDBUF, &sendBuf, socklen_t(MemoryLayout<Int32>.size))
+        var recvBuf: Int32 = 131_072
+        _ = Darwin.setsockopt(sock, SOL_SOCKET, SO_RCVBUF, &recvBuf, socklen_t(MemoryLayout<Int32>.size))
+        var serviceType: Int32 = NET_SERVICE_TYPE_VI
+        _ = Darwin.setsockopt(sock, SOL_SOCKET, SO_NET_SERVICE_TYPE, &serviceType, socklen_t(MemoryLayout<Int32>.size))
+
+        let boundPort: UInt16
+        if preferredPort > 0, let p = Self.bindSocket(sock, family: family, port: preferredPort) {
+            boundPort = p
+        } else if let p = Self.bindSocket(sock, family: family, port: 0) {
+            boundPort = p
+        } else {
+            Darwin.close(sock)
+            throw RemoteError.invalid("udp bind failed")
+        }
+        self.fd = sock
+        self.localPort = boundPort
+
+        let source = DispatchSource.makeReadSource(fileDescriptor: sock, queue: readQueue)
+        source.setEventHandler { [weak self] in
+            self?.handleReadable()
+        }
+        source.setCancelHandler { [weak self] in
+            guard let self else { return }
+            self.fdLock.lock()
+            let rawFd = self.fd
+            self.fd = -1
+            self.fdLock.unlock()
+            if rawFd >= 0 { Darwin.close(rawFd) }
+        }
+        self.readSource = source
+        source.resume()
+    }
+
+    private static func bindSocket(_ sock: Int32, family: Int32, port: UInt16) -> UInt16? {
+        let rc: Int32
+        if family == AF_INET {
+            var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = port.bigEndian
+            addr.sin_addr = in_addr(s_addr: INADDR_ANY)
+            rc = withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.bind(sock, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            guard rc == 0 else { return nil }
+            var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+            var out = sockaddr_in()
+            let g = withUnsafeMutablePointer(to: &out) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.getsockname(sock, $0, &len)
+                }
+            }
+            guard g == 0 else { return nil }
+            let resolved = UInt16(bigEndian: out.sin_port)
+            return resolved > 0 ? resolved : nil
+        } else {
+            var addr = sockaddr_in6()
+            addr.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+            addr.sin6_family = sa_family_t(AF_INET6)
+            addr.sin6_port = port.bigEndian
+            addr.sin6_addr = in6addr_any
+            rc = withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.bind(sock, $0, socklen_t(MemoryLayout<sockaddr_in6>.size))
+                }
+            }
+            guard rc == 0 else { return nil }
+            var len = socklen_t(MemoryLayout<sockaddr_in6>.size)
+            var out = sockaddr_in6()
+            let g = withUnsafeMutablePointer(to: &out) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.getsockname(sock, $0, &len)
+                }
+            }
+            guard g == 0 else { return nil }
+            let resolved = UInt16(bigEndian: out.sin6_port)
+            return resolved > 0 ? resolved : nil
+        }
+    }
+
+    private static func peerPort(from storage: sockaddr_storage) -> UInt16 {
+        if storage.ss_family == sa_family_t(AF_INET) {
+            return withUnsafePointer(to: storage) { ptr in
+                ptr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { UInt16(bigEndian: $0.pointee.sin_port) }
+            }
+        }
+        if storage.ss_family == sa_family_t(AF_INET6) {
+            return withUnsafePointer(to: storage) { ptr in
+                ptr.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { UInt16(bigEndian: $0.pointee.sin6_port) }
+            }
+        }
+        return 0
+    }
+
+    private static func sleepNanoseconds(_ ns: UInt64) {
+        guard ns > 0 else { return }
+        var req = timespec(tv_sec: Int(ns / 1_000_000_000), tv_nsec: Int(ns % 1_000_000_000))
+        var rem = timespec()
+        while Darwin.nanosleep(&req, &rem) != 0 && errno == EINTR {
+            req = rem
+        }
+    }
+
+    var isConfirmed: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return confirmed && !closed
+    }
+
+    func setOptions(addParity: Bool, paceBatches: Bool) {
+        stateLock.lock()
+        self.addParity = addParity
+        self.paceBatches = paceBatches
+        stateLock.unlock()
+    }
+
+    func enableV2(caps: UInt16) {
+        stateLock.lock()
+        v2Caps = caps & UDPMediaV2Control.capMacHostBase
+        stateLock.unlock()
+    }
+
+    func setTargetBitrate(_ bps: Int) {
+        guard bps > 0 else { return }
+        stateLock.lock()
+        rtxBitrateBps = bps
+        stateLock.unlock()
+    }
+
+    func markLossEvent(nowNs: UInt64 = DispatchTime.now().uptimeNanoseconds) {
+        stateLock.lock()
+        lastLossAtNs = nowNs
+        stateLock.unlock()
+    }
+
+    func setHandlers(
+        onDecodedAck: ((UInt64) -> Void)?,
+        onVSync: ((UInt32, UInt32) -> Void)?,
+        onInput: ((Data, InputMessage) -> Void)?
+    ) {
+        stateLock.lock()
+        self.onDecodedAck = onDecodedAck
+        self.onVSync = onVSync
+        self.onInput = onInput
+        stateLock.unlock()
+    }
+
+    func setOnInput(_ onInput: ((Data, InputMessage) -> Void)?) {
+        stateLock.lock()
+        self.onInput = onInput
+        stateLock.unlock()
+    }
+
+    func sendFrameV2(gopID: UInt32, frameIndex: UInt32, rawPacket: Data, isKeyframe: Bool) -> SendResult {
+        guard gopID > 0, (isKeyframe ? frameIndex == 0 : frameIndex != 0),
+              !rawPacket.isEmpty, rawPacket.count <= UDPMediaCodec.maximumFrameBytes else {
+            return .failed
+        }
+        let k = (rawPacket.count + UDPMediaCodec.v2PayloadBytes - 1) / UDPMediaCodec.v2PayloadBytes
+        if k > UDPMediaCodec.v2MaxDataShards {
+            return .tooLarge
+        }
+
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        stateLock.lock()
+        guard !closed, confirmed, let target = peerStorage else {
+            stateLock.unlock()
+            return .failed
+        }
+        let targetLen = peerStorageLen
+        let addParity = self.addParity
+        let paceBatches = self.paceBatches
+        let caps = self.v2Caps
+        let elevated = lastLossAtNs != 0 && nowNs >= lastLossAtNs && nowNs - lastLossAtNs < Self.elevatedLossWindowNs
+        currentGopID = gopID
+        stateLock.unlock()
+
+        if isKeyframe {
+            rtxCache.pruneOldGOP(currentGopID: gopID)
+        }
+
+        var parity = 0
+        if addParity && (caps & UDPMediaV2Control.capRSFEC) != 0 {
+            parity = UDPMediaCodec.v2ParityCount(dataShards: k, isKeyframe: isKeyframe, elevatedLoss: elevated)
+        }
+        var flags: UInt8 = isKeyframe ? UDPMediaCodec.flagKeyframe : 0
+        if parity > 0 { flags |= UDPMediaCodec.flagRSFEC }
+
+        let frameID = UDPMediaCodec.makeFrameID(gopID: gopID, pIndex: frameIndex)
+        let sealed: (wires: [Data], plainShards: [Data], dataCount: UInt16)
+        do {
+            sealerLock.lock()
+            defer { sealerLock.unlock() }
+            sealed = try sealer.sealV2WithShards(frameID: frameID, payload: rawPacket, parityCount: parity, flags: flags)
+        } catch {
+            return .failed
+        }
+
+        if (caps & UDPMediaV2Control.capNACKRTX) != 0 {
+            rtxCache.put(
+                frameID: frameID, gopID: gopID, dataCount: sealed.dataCount,
+                parityCount: UInt8(parity), flags: flags, totalBytes: UInt32(rawPacket.count),
+                shards: sealed.plainShards, nowNs: nowNs
+            )
+        }
+
+        let (batchSize, gapNs) = UDPMediaCodec.v2MicroPacePlan(totalDatagrams: sealed.wires.count)
+        var totalSentBytes = 0
+        for (i, wire) in sealed.wires.enumerated() {
+            if paceBatches && gapNs > 0 && batchSize > 0 && i > 0 && i % batchSize == 0 {
+                Self.sleepNanoseconds(gapNs)
+            }
+            guard sendSingleDatagram(wire, to: target, length: targetLen) else {
+                return .failed
+            }
+            totalSentBytes += wire.count
+        }
+
+        stateLock.lock()
+        framesSent &+= 1
+        datagramsSent &+= UInt64(sealed.wires.count)
+        bytesSent &+= UInt64(totalSentBytes)
+        stateLock.unlock()
+        return .sent(datagrams: sealed.wires.count, bytes: totalSentBytes)
+    }
+
+    func sendPFrameV1(gopID: UInt32, pIndex: UInt32, rawPacket: Data) -> SendResult {
+        guard gopID > 0, pIndex > 0, !rawPacket.isEmpty, rawPacket.count <= UDPMediaCodec.maximumFrameBytes else {
+            return .failed
+        }
+        stateLock.lock()
+        guard !closed, confirmed, let target = peerStorage else {
+            stateLock.unlock()
+            return .failed
+        }
+        let targetLen = peerStorageLen
+        let addParity = self.addParity
+        let paceBatches = self.paceBatches
+        stateLock.unlock()
+
+        let wires: [Data]
+        do {
+            sealerLock.lock()
+            defer { sealerLock.unlock() }
+            wires = try sealer.seal(frameID: UDPMediaCodec.makeFrameID(gopID: gopID, pIndex: pIndex), payload: rawPacket, addParity: addParity)
+        } catch {
+            return .failed
+        }
+
+        let total = wires.count
+        let minBatch = 10
+        let targetMaxBatch = 14
+        let baseSleeps = 3
+        let hardCapSleeps = 5
+        var maxSleeps = 0
+        var batchSize = total
+        if total > minBatch {
+            maxSleeps = baseSleeps
+            if total > targetMaxBatch * (baseSleeps + 1) {
+                maxSleeps = min(hardCapSleeps, max(baseSleeps, (total + targetMaxBatch - 1) / targetMaxBatch - 1))
+            }
+            batchSize = max(minBatch, (total + maxSleeps) / (maxSleeps + 1))
+        }
+
+        var totalSentBytes = 0
+        var sleeps = 0
+        for (i, wire) in wires.enumerated() {
+            if paceBatches && maxSleeps > 0 && i > 0 && i % batchSize == 0 && sleeps < maxSleeps {
+                sleeps += 1
+                Self.sleepNanoseconds(1_000_000)
+            }
+            guard sendSingleDatagram(wire, to: target, length: targetLen) else {
+                return .failed
+            }
+            totalSentBytes += wire.count
+        }
+        stateLock.lock()
+        framesSent &+= 1
+        datagramsSent &+= UInt64(wires.count)
+        bytesSent &+= UInt64(totalSentBytes)
+        stateLock.unlock()
+        return .sent(datagrams: wires.count, bytes: totalSentBytes)
+    }
+
+    private func sendSingleDatagram(_ wire: Data, to storage: sockaddr_storage, length: socklen_t) -> Bool {
+        for attempt in 0..<2 {
+            fdLock.lock()
+            let sock = fd
+            if sock < 0 {
+                fdLock.unlock()
+                return false
+            }
+            let sent: Int = wire.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return -1 }
+                return withUnsafePointer(to: storage) { addrPtr in
+                    addrPtr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                        Darwin.sendto(sock, base, raw.count, 0, sa, length)
+                    }
+                }
+            }
+            let err = sent < 0 ? errno : 0
+            fdLock.unlock()
+            if sent == wire.count { return true }
+            if attempt == 0 && (err == ENOBUFS || err == EAGAIN || err == EWOULDBLOCK) {
+                Self.sleepNanoseconds(200_000)
+                continue
+            }
+            return false
+        }
+        return false
+    }
+
+    func drainV2Stats() -> (rtxSent: UInt32, nackRecv: UInt32) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        let out = (rtxSent, nackRecv)
+        rtxSent = 0
+        nackRecv = 0
+        return out
+    }
+
+    func stats() -> (frames: UInt64, datagrams: UInt64, bytes: UInt64, rejected: UInt64) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return (framesSent, datagramsSent, bytesSent, rejectedProbes)
+    }
+
+    private func remainingRTXBudgetBytesLocked(nowNs: UInt64) -> Int {
+        let budget = max(512 * 1024, rtxBitrateBps / 32)
+        if rtxWindowStartNs == 0 || nowNs < rtxWindowStartNs || nowNs - rtxWindowStartNs >= 1_000_000_000 {
+            rtxWindowStartNs = nowNs
+            rtxWindowBytes = 0
+        }
+        return max(0, budget - rtxWindowBytes)
+    }
+
+    private func handleReadable() {
+        var buf = [UInt8](repeating: 0, count: UDPMediaCodec.maximumWireBytes + 64)
+        for _ in 0..<64 {
+            var src = sockaddr_storage()
+            var srcLen = socklen_t(MemoryLayout<sockaddr_storage>.size)
+            fdLock.lock()
+            let sock = fd
+            if sock < 0 {
+                fdLock.unlock()
+                return
+            }
+            let count: Int = buf.withUnsafeMutableBytes { raw in
+                withUnsafeMutablePointer(to: &src) { addrPtr in
+                    addrPtr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                        Darwin.recvfrom(sock, raw.baseAddress, raw.count, 0, sa, &srcLen)
+                    }
+                }
+            }
+            let err = count < 0 ? errno : 0
+            fdLock.unlock()
+            if count < 0 {
+                if err == EAGAIN || err == EWOULDBLOCK || err == EINTR { return }
+                return
+            }
+            guard count > 0, count <= UDPMediaCodec.maximumWireBytes, expectedPeer.matches(src) else {
+                stateLock.lock(); rejectedProbes &+= 1; stateLock.unlock()
+                continue
+            }
+            let wire = Data(buf[0..<count])
+            guard let frag = try? opener.open(wire) else {
+                stateLock.lock(); rejectedProbes &+= 1; stateLock.unlock()
+                continue
+            }
+            handleFragment(frag, from: src, length: srcLen)
+        }
+    }
+
+    private func handleFragment(_ frag: UDPMediaCodec.Fragment, from src: sockaddr_storage, length srcLen: socklen_t) {
+        if frag.frameID == UDPMediaCodec.probeFrameID && frag.count == 1 && frag.payload == sessionID {
+            let firstConfirm: Bool
+            let port = Self.peerPort(from: src)
+            stateLock.lock()
+            guard !closed else {
+                stateLock.unlock()
+                return
+            }
+            firstConfirm = !confirmed
+            confirmed = true
+            peerStorage = src
+            peerStorageLen = srcLen
+            stateLock.unlock()
+            if firstConfirm {
+                onConfirmed(port)
+            }
+            return
+        }
+
+        if frag.frameID == UDPMediaCodec.pingFrameID && frag.count == 1 && frag.payload.count == 8 {
+            stateLock.lock()
+            let ok = confirmed && !closed
+            stateLock.unlock()
+            guard ok else {
+                stateLock.lock(); rejectedProbes &+= 1; stateLock.unlock()
+                return
+            }
+            let echo: Data?
+            sealerLock.lock()
+            echo = try? sealer.seal(frameID: UDPMediaCodec.pingFrameID, payload: frag.payload, addParity: false).first
+            sealerLock.unlock()
+            if let echo {
+                _ = sendSingleDatagram(echo, to: src, length: srcLen)
+            }
+            return
+        }
+
+        if frag.frameID == UDPMediaCodec.ackFrameID && frag.count == 1 && frag.payload.count == 8 {
+            stateLock.lock()
+            let ok = confirmed && !closed
+            let cb = onDecodedAck
+            stateLock.unlock()
+            guard ok else {
+                stateLock.lock(); rejectedProbes &+= 1; stateLock.unlock()
+                return
+            }
+            let ts = frag.payload.reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
+            if ts > 0 { cb?(ts) }
+            return
+        }
+
+        if frag.frameID == UDPMediaCodec.nackFrameID && frag.count == 1 {
+            handleNACK(frag.payload, to: src, length: srcLen)
+            return
+        }
+
+        if frag.frameID == UDPMediaCodec.vsyncFrameID && frag.count == 1 {
+            stateLock.lock()
+            let ok = confirmed && !closed && (v2Caps & UDPMediaV2Control.capVSyncLock) != 0
+            let cb = onVSync
+            stateLock.unlock()
+            guard ok, let sample = UDPMediaCodec.decodeVSync(frag.payload) else {
+                stateLock.lock(); rejectedProbes &+= 1; stateLock.unlock()
+                return
+            }
+            cb?(sample.arrivalToVsyncUs, sample.periodUs)
+            return
+        }
+
+        if frag.frameID == UDPMediaCodec.inputFrameID && frag.count == 1 && frag.payload.count <= 4096 {
+            stateLock.lock()
+            let ok = confirmed && !closed
+            let cb = onInput
+            stateLock.unlock()
+            guard ok else {
+                stateLock.lock(); rejectedProbes &+= 1; stateLock.unlock()
+                return
+            }
+            guard let cb,
+                  let msg = try? JSONDecoder().decode(InputMessage.self, from: frag.payload),
+                  (try? msg.validate()) != nil else {
+                stateLock.lock(); rejectedProbes &+= 1; stateLock.unlock()
+                return
+            }
+            switch msg.kind {
+            case "relativeMove", "scroll":
+                break
+            case "move":
+                guard msg.seq > lastMoveSeq else { return }
+                lastMoveSeq = msg.seq
+            default:
+                stateLock.lock(); rejectedProbes &+= 1; stateLock.unlock()
+                return
+            }
+            cb(frag.payload, msg)
+            return
+        }
+
+        stateLock.lock(); rejectedProbes &+= 1; stateLock.unlock()
+    }
+
+    private func handleNACK(_ payload: Data, to target: sockaddr_storage, length targetLen: socklen_t) {
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        stateLock.lock()
+        let ok = confirmed && !closed && (v2Caps & UDPMediaV2Control.capNACKRTX) != 0
+        let gop = currentGopID
+        let remBudget: Int
+        if ok {
+            lastLossAtNs = nowNs
+            nackRecv &+= 1
+            remBudget = remainingRTXBudgetBytesLocked(nowNs: nowNs)
+        } else {
+            rejectedProbes &+= 1
+            remBudget = 0
+        }
+        stateLock.unlock()
+        guard ok, remBudget > 0, let decoded = UDPMediaCodec.decodeNACK(payload) else { return }
+        guard let take = rtxCache.takeForNACK(
+            frameID: decoded.frameID, currentGopID: gop, indices: decoded.missingIndices,
+            nowNs: nowNs, maxBudgetBytes: remBudget
+        ) else { return }
+
+        var sentBytes = 0
+        var sentCount: UInt32 = 0
+        for spec in take.shards {
+            let wire: Data?
+            sealerLock.lock()
+            wire = try? sealer.sealV2SingleShard(
+                frameID: decoded.frameID, index: spec.index, dataCount: take.dataCount,
+                parityCount: take.parityCount, flags: take.flags, totalBytes: take.totalBytes,
+                shard: spec.data
+            )
+            sealerLock.unlock()
+            guard let wire, sendSingleDatagram(wire, to: target, length: targetLen) else { break }
+            sentBytes += wire.count
+            sentCount &+= 1
+        }
+        if sentCount > 0 {
+            stateLock.lock()
+            rtxWindowBytes += sentBytes
+            rtxSent &+= sentCount
+            datagramsSent &+= UInt64(sentCount)
+            bytesSent &+= UInt64(sentBytes)
+            stateLock.unlock()
+        }
+    }
+
+    func close() {
+        let source: DispatchSourceRead?
+        stateLock.lock()
+        if closed {
+            stateLock.unlock()
+            return
+        }
+        closed = true
+        confirmed = false
+        onDecodedAck = nil
+        onVSync = nil
+        onInput = nil
+        source = readSource
+        readSource = nil
+        stateLock.unlock()
+        source?.cancel()
     }
 }

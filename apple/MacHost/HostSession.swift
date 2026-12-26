@@ -1287,6 +1287,12 @@ final class HostSession: ObservableObject {
     }
     private var activeLocalRoute: LocalConnectionRoute?
     private var peerRequestedHEVC = false
+    private var peerRequestedUDPMedia = false
+    private var peerRequestedUDPV2Caps: UInt16 = 0
+    private var peerRequestedUDPInput = false
+    private var peerRequestedHostTelemetry = false
+    private var activePeerAddress: UDPPeerAddress?
+    private var activeSessionInvite: ConnectionInvite?
     private var subscribedToLocalRoutes = false
     private var lastLocalRouteOffer: [LocalRouteCandidate]?
     private let fixedPortRetry = InitialFixedPortRetry()
@@ -1535,6 +1541,7 @@ final class HostSession: ObservableObject {
             HostLifecycleLog.record(.remoteInputChanged, allowed ? 1 : 0)
         }
         controlEnabled = allowed
+        capture?.setRemoteControlActive(allowed)
         if allowed, inputEventFailed { inputEventFailed = false }
         if !controlEnabled { input?.releaseAll() }
     }
@@ -2579,6 +2586,12 @@ final class HostSession: ObservableObject {
         candidateID = candidate
         activeLocalRoute = localRoute
         peerRequestedHEVC = false
+        peerRequestedUDPMedia = false
+        peerRequestedUDPV2Caps = 0
+        peerRequestedUDPInput = false
+        peerRequestedHostTelemetry = false
+        activePeerAddress = invite.relay ? nil : UDPPeerAddress.from(connection.endpoint)
+        activeSessionInvite = invite
         if invite.relay {
             channel.onRelayReady = { [weak self] in
                 DispatchQueue.main.async {
@@ -2602,6 +2615,11 @@ final class HostSession: ObservableObject {
         var admittedLocalCursorRequest = false
         var admittedCodecRequest = false
         var admittedRelativeMouseRequest = false
+        var admittedUDPV2Request = false
+        var lastUDPMediaRequestNs: UInt64 = 0
+        var admittedUDPInputRequest = false
+        var admittedTelemetryRequest = false
+        let isRelay = invite.relay
         channel.onPing = { [weak self, weak channel] data in
             if !admittedLocalRouteRequest, LocalRouteControl.matches(data),
                let request = try? LocalRouteControl.decode(data), case .request = request {
@@ -2645,6 +2663,72 @@ final class HostSession: ObservableObject {
                let request = try? RelativeMouseControl.decode(data), case .request = request {
                 admittedRelativeMouseRequest = true
                 channel?.send(.status(RelativeMouseControl.accepted.encode()))
+                return
+            }
+            if !isRelay, !admittedUDPV2Request, UDPMediaV2Control.matches(data),
+               let request = try? UDPMediaV2Control.decode(data), case .request(let caps) = request {
+                admittedUDPV2Request = true
+                DispatchQueue.main.async {
+                    guard inputDelivery.isActive(), let self, self.sessionID == id,
+                          self.candidateID == candidate else { return }
+                    self.peerRequestedUDPV2Caps = caps
+                    guard !self.syntheticVideoRequested else { return }
+                    #if DEBUG
+                    guard !self.liveMediaRequested, self.transportReplayConfiguration == nil else { return }
+                    #endif
+                    self.capture?.configureUDPV2(requestedCaps: caps)
+                }
+                return
+            }
+            if !isRelay, UDPMediaControl.matches(data),
+               let request = try? UDPMediaControl.decode(data), case .request = request {
+                let nowNs = DispatchTime.now().uptimeNanoseconds
+                guard lastUDPMediaRequestNs == 0 || (nowNs >= lastUDPMediaRequestNs && nowNs - lastUDPMediaRequestNs >= 1_000_000_000) else {
+                    return
+                }
+                lastUDPMediaRequestNs = nowNs
+                DispatchQueue.main.async {
+                    guard inputDelivery.isActive(), let self, self.sessionID == id,
+                          self.candidateID == candidate else { return }
+                    self.peerRequestedUDPMedia = true
+                    guard !self.syntheticVideoRequested, let peer = self.activePeerAddress,
+                          let currentInvite = self.activeSessionInvite, !currentInvite.relay else { return }
+                    #if DEBUG
+                    guard !self.liveMediaRequested, self.transportReplayConfiguration == nil else { return }
+                    #endif
+                    self.capture?.enableUDPMedia(
+                        secret: currentInvite.key,
+                        expectedPeer: peer,
+                        preferredPort: Self.preferredUDPPort(for: currentInvite)
+                    )
+                }
+                return
+            }
+            if !isRelay, !admittedUDPInputRequest, UDPInputControl.matches(data),
+               let request = try? UDPInputControl.decode(data), case .request = request {
+                admittedUDPInputRequest = true
+                DispatchQueue.main.async {
+                    guard inputDelivery.isActive(), let self, self.sessionID == id,
+                          self.candidateID == candidate else { return }
+                    self.peerRequestedUDPInput = true
+                    guard !self.syntheticVideoRequested else { return }
+                    #if DEBUG
+                    guard !self.liveMediaRequested, self.transportReplayConfiguration == nil else { return }
+                    #endif
+                    self.capture?.enableUDPInput()
+                }
+                return
+            }
+            if !admittedTelemetryRequest, HostTelemetryControl.matches(data),
+               let request = try? HostTelemetryControl.decode(data), case .request = request {
+                admittedTelemetryRequest = true
+                DispatchQueue.main.async {
+                    guard inputDelivery.isActive(), let self, self.sessionID == id,
+                          self.candidateID == candidate else { return }
+                    self.peerRequestedHostTelemetry = true
+                    self.capture?.enableHostTelemetry()
+                }
+                return
             }
         }
         channel.onHostInputReadResume = { inputDelivery.resumeReading() }
@@ -2684,6 +2768,30 @@ final class HostSession: ObservableObject {
                     return
                 case .main:
                     break
+                }
+            }
+            if case .status(let data) = message, UDPMediaControl.matches(data),
+               let control = try? UDPMediaControl.decode(data) {
+                if case .keyframeRequest = control {
+                    switch feedbackRoute.destination() {
+                    case .capture(let capture):
+                        capture.requestUDPKeyframe()
+                        return
+                    case .retired:
+                        return
+                    case .main:
+                        break
+                    }
+                } else if case .disable = control {
+                    switch feedbackRoute.destination() {
+                    case .capture(let capture):
+                        capture.disableUDPMediaFromPeer()
+                        return
+                    case .retired:
+                        return
+                    case .main:
+                        break
+                    }
                 }
             }
             DispatchQueue.main.sync {
@@ -2858,12 +2966,14 @@ final class HostSession: ObservableObject {
         let useHEVC = preferHEVC && peerRequestedHEVC && HostVideoEncoder.supportsHardwareHEVC
             && !syntheticVideoRequested
         #endif
+        let displayRefreshHz = Self.displayRefreshRate(for: display.displayID)
         let capture = HostCapture(display: display, quality: streamQuality, frameRate: streamFrameRate,
                                   lowerLatency: lowerLatency, adaptive: adaptive60,
                                   fastNativeEncoder: fastNativeEncoder,
                                   initialCodec: useHEVC ? .hevc : .h264,
                                   tcpTransport: tcpCaptureTransport,
-                                  syntheticVideo: syntheticVideoRequested) { [weak channel] data, completion in
+                                  syntheticVideo: syntheticVideoRequested,
+                                  displayRefreshHz: displayRefreshHz) { [weak channel] data, completion in
             #if DEBUG
             if let media {
                 guard let packet = try? VideoPacket.decode(data) else { completion(nil); return }
@@ -2953,6 +3063,56 @@ final class HostSession: ObservableObject {
             if codec == .hevc {
                 channel?.send(.status(VideoCodecControl.acceptedHEVC.encode()))
             }
+        }
+        capture.onControlStatus = { [weak channel] data in
+            channel?.send(.status(data))
+        }
+        capture.setRemoteControlActive(controlEnabled)
+        #if DEBUG
+        let allowUDPTransport = !syntheticVideoRequested && !liveMediaRequested && transportReplayConfiguration == nil
+        #else
+        let allowUDPTransport = !syntheticVideoRequested
+        #endif
+        if allowUDPTransport, let delivery = inputDelivery {
+            let udpInputLock = NSLock()
+            var udpInputPending = 0
+            capture.onUDPInput = { [weak self] data, _ in
+                let receivedAt = DispatchTime.now().uptimeNanoseconds
+                udpInputLock.lock()
+                guard udpInputPending < 8 else {
+                    udpInputLock.unlock()
+                    return
+                }
+                udpInputPending += 1
+                udpInputLock.unlock()
+                DispatchQueue.main.async {
+                    defer {
+                        udpInputLock.lock()
+                        udpInputPending = max(0, udpInputPending - 1)
+                        udpInputLock.unlock()
+                    }
+                    guard delivery.isActive(), let self, self.sessionID == id,
+                          self.candidateID == candidate else { return }
+                    self.receiveUDPInput(data, receivedAt: receivedAt)
+                }
+            }
+            if peerRequestedUDPV2Caps != 0 {
+                capture.configureUDPV2(requestedCaps: peerRequestedUDPV2Caps)
+            }
+            if peerRequestedUDPInput {
+                capture.enableUDPInput()
+            }
+            if peerRequestedUDPMedia, let peer = activePeerAddress,
+               let currentInvite = activeSessionInvite, !currentInvite.relay {
+                capture.enableUDPMedia(
+                    secret: currentInvite.key,
+                    expectedPeer: peer,
+                    preferredPort: Self.preferredUDPPort(for: currentInvite)
+                )
+            }
+        }
+        if peerRequestedHostTelemetry {
+            capture.enableHostTelemetry()
         }
         self.capture = capture
         #if DEBUG
@@ -3249,6 +3409,40 @@ final class HostSession: ObservableObject {
         if actualExecutedInputs < Int.max { actualExecutedInputs += 1 }
     }
 
+    private func receiveUDPInput(_ data: Data, receivedAt: UInt64) {
+        _ = receivedAt
+        guard authenticated, controlEnabled, hasSentFrame,
+              data.count <= 4096,
+              inputGuard.validateJSON(data),
+              let decoded = try? JSONDecoder().decode(InputMessage.self, from: data),
+              (try? decoded.validate()) != nil else { return }
+        switch decoded.kind {
+        case "move", "relativeMove", "scroll":
+            break
+        default:
+            return
+        }
+        guard HostInputPermission.granted() else {
+            canControl = false
+            setControlEnabled(false)
+            return
+        }
+        guard checkCapturedDisplay() else { return }
+        #if DEBUG
+        guard allowsScrollBenchmarkInput(decoded) else { return }
+        if decoded.kind == "scroll", floatingScrollFixtureRequested { return }
+        #endif
+        if decoded.kind == "move" {
+            capture?.noteRemotePointerEvent()
+        }
+        if input?.execute(decoded, repeatedBackspace: false) == false {
+            setControlEnabled(false)
+            inputEventFailed = true
+            return
+        }
+        if actualExecutedInputs < Int.max { actualExecutedInputs += 1 }
+    }
+
     private func receive(_ message: ChannelMessage) {
         switch message {
         case .input:
@@ -3260,6 +3454,19 @@ final class HostSession: ObservableObject {
                 return
             }
             #endif
+            if authenticated, UDPMediaControl.matches(data),
+               let control = try? UDPMediaControl.decode(data) {
+                switch control {
+                case .keyframeRequest:
+                    capture?.requestUDPKeyframe()
+                    return
+                case .disable:
+                    capture?.disableUDPMediaFromPeer()
+                    return
+                default:
+                    break
+                }
+            }
             guard authenticated, let feedback = try? VideoFeedback.decode(data) else {
                 candidateClosed(reason: "Viewer sent invalid video feedback")
                 return
@@ -3286,6 +3493,22 @@ final class HostSession: ObservableObject {
         default:
             break
         }
+    }
+
+    private static func preferredUDPPort(for invite: ConnectionInvite) -> UInt16 {
+        invite.port > 0 && invite.port < UInt16.max ? invite.port + 1 : 0
+    }
+
+    private static func displayRefreshRate(for displayID: CGDirectDisplayID) -> Double {
+        if let hz = CGDisplayCopyDisplayMode(displayID)?.refreshRate, hz.isFinite, hz > 1 {
+            return hz
+        }
+        if let screen = NSScreen.screens.first(where: {
+            ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID) == displayID
+        }) {
+            return Double(screen.maximumFramesPerSecond)
+        }
+        return 60.0
     }
 
     private static func isPrivateVPNAddress(_ address: String) -> Bool {

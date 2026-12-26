@@ -1001,9 +1001,8 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
     let width: Int
     let height: Int
     private let filter: SCContentFilter
-    #if DEBUG
     private let displayID: CGDirectDisplayID
-    #endif
+    private let displayRefreshHz: Double
     private var bitrate: Int
     private let frameRate: HostFrameRate
 
@@ -1041,12 +1040,15 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
     }()
 
     private let queue = DispatchQueue(label: "8Remote.capture", qos: .userInteractive)
+    private let udpSendQueue = DispatchQueue(label: "8Remote.udp-send", qos: .userInteractive)
     private let sendVideo: (Data, @escaping (Int?) -> Void) -> Void
     private let acceptVideoFeedback: (@escaping (Bool) -> Void) -> Void
     private let onTransportFailure: (String) -> Void
     private let onFirstFrame: () -> Void
     private let onFailure: (String) -> Void
     private let onMetrics: (Metrics) -> Void
+    var onControlStatus: ((Data) -> Void)?
+    var onUDPInput: ((Data, InputMessage) -> Void)?
     private var stream: SCStream?
     private static let latencyLogger = Logger(subsystem: "com.eightremote.host", category: "capture-latency")
     private let quality: HostStreamQuality
@@ -1059,6 +1061,42 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
     private var pendingCodec: VideoCodec?
     var onCodecChanged: ((VideoCodec) -> Void)?
     private var encoder: VTCompressionSession?
+    private var capturePhaseGate: MacCapturePhaseGate
+    private let vsyncPLL: VSyncPLL
+    private var highRateVSyncCaptureApplied = false
+    private var udpConfig: (secret: Data, expectedPeer: UDPPeerAddress, preferredPort: UInt16)?
+    private var udpRequested = false
+    private var udpV2Caps: UInt16 = 0
+    private var udpInputRequested = false
+    private var hostTelemetryEnabled = false
+    private var remoteControlActive = false
+    private var udpSender: UDPMediaHostSender?
+    private var udpReady = false
+    private var udpEnabled = false
+    private var udpLossTolerant = false
+    private var udpPeerPort: UInt16 = 0
+    private var udpGopID: UInt32 = 0
+    private var udpPIndex: UInt32 = 0
+    private var udpLastKeyframeTs: UInt64 = 0
+    private var udpLastKeyframeWasUDP = false
+    private var udpLastKeyframeAcked = false
+    private var firstKeyframeSent = false
+    private var needRecoveryIDR = false
+    private var recoverySkipped = 0
+    private var lastSentTimestamp: UInt64 = 0
+    private var clearedAckTimestamp: UInt64 = 0
+    private var telemetrySeq: UInt32 = 0
+    private var winEncMaxMs = 0.0
+    private var winCreditWaitMaxMs = 0.0
+    private var winHostGapMaxMs = 0.0
+    private var winLastSendAtNs: UInt64 = 0
+    private var winIDRSent: UInt32 = 0
+    private var winIDRSkip: UInt32 = 0
+    private var winUDPPkts: UInt32 = 0
+    private var winUDPMaxDg: UInt32 = 0
+    private var winMaxFrameBytes: UInt32 = 0
+    private var lastAckRttMs = 0.0
+    private var creditWaitStartedNs: UInt64 = 0
     #if DEBUG
     private let syntheticVideo: Bool
     private let burstLimitBytes: Int?
@@ -1204,6 +1242,7 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
           lowerLatency: Bool = false, adaptive: Bool = false,
           fastNativeEncoder: Bool = false, initialCodec: VideoCodec = .h264,
           tcpTransport: Bool = true, syntheticVideo: Bool = false,
+          displayRefreshHz: Double? = nil,
           sendVideo: @escaping (Data, @escaping (Int?) -> Void) -> Void,
           acceptVideoFeedback: @escaping (@escaping (Bool) -> Void) -> Void,
           onTransportFailure: @escaping (String) -> Void,
@@ -1212,9 +1251,18 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
         let filter = SCContentFilter(display: display, excludingWindows: [])
         self.filter = filter
         self.displayBounds = CGDisplayBounds(display.displayID)
-        #if DEBUG
-        displayID = display.displayID
-        #endif
+        self.displayID = display.displayID
+        let resolvedRefreshHz: Double
+        if let displayRefreshHz, displayRefreshHz.isFinite, displayRefreshHz > 1 {
+            resolvedRefreshHz = displayRefreshHz
+        } else if let modeHz = CGDisplayCopyDisplayMode(display.displayID)?.refreshRate, modeHz.isFinite, modeHz > 1 {
+            resolvedRefreshHz = modeHz
+        } else {
+            resolvedRefreshHz = 60.0
+        }
+        self.displayRefreshHz = resolvedRefreshHz
+        self.capturePhaseGate = MacCapturePhaseGate(targetFPS: frameRate.encoderHint, displayRefreshHz: resolvedRefreshHz)
+        self.vsyncPLL = VSyncPLL(targetFPS: frameRate.encoderHint, enabled: true)
         let settings = quality.settings
         let pixelScale = Double(filter.pointPixelScale)
         let pixelWidth = Double(filter.contentRect.width) * pixelScale
@@ -1598,6 +1646,19 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
             self.stopped = true
             self.onCursorUpdate = nil
             self.onCodecChanged = nil
+            self.onControlStatus = nil
+            self.onUDPInput = nil
+            self.udpSender?.close()
+            self.udpSender = nil
+            self.udpConfig = nil
+            self.udpRequested = false
+            self.udpReady = false
+            self.udpEnabled = false
+            self.udpLossTolerant = false
+            self.highRateVSyncCaptureApplied = false
+            self.capturePhaseGate.active = false
+            self.capturePhaseGate.reset()
+            self.vsyncPLL.reset()
             self.pendingCodec = nil
             self.activeConfiguration = nil
             DispatchQueue.main.async { [weak self] in
@@ -1763,6 +1824,250 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
         }
     }
 
+    func configureUDPV2(requestedCaps: UInt16) {
+        queue.async {
+            guard !self.stopped, !self.failed else { return }
+            let accepted = requestedCaps & UDPMediaV2Control.capMacHostBase
+            self.udpV2Caps = accepted
+            if accepted != 0 && self.udpEnabled {
+                self.creditWindow.setUDPCapacity(self.frameRate.encoderHint > 60 ? 8 : 6)
+            }
+            self.udpSender?.enableV2(caps: accepted)
+            self.emitControlStatus(UDPMediaV2Control.accepted(caps: accepted).encode())
+            Self.latencyLogger.notice("udpMedia=v2 accepted=\(accepted)")
+        }
+    }
+
+    func enableUDPMedia(secret: Data, expectedPeer: UDPPeerAddress, preferredPort: UInt16) {
+        queue.async {
+            guard !self.stopped, !self.failed, secret.count == 32 else { return }
+            self.udpConfig = (secret: secret, expectedPeer: expectedPeer, preferredPort: preferredPort)
+            self.udpRequested = true
+            if self.firstKeyframeSent {
+                self.setupUDPOfferLocked()
+            }
+        }
+    }
+
+    func enableUDPInput() {
+        queue.async {
+            guard !self.stopped, !self.failed else { return }
+            self.udpInputRequested = true
+            if let sender = self.udpSender {
+                let handler = self.onUDPInput
+                sender.setOnInput(handler)
+            }
+            self.emitControlStatus(UDPInputControl.accepted.encode())
+            Self.latencyLogger.notice("udpInput=accepted")
+        }
+    }
+
+    func enableHostTelemetry() {
+        queue.async {
+            guard !self.stopped, !self.failed else { return }
+            self.hostTelemetryEnabled = true
+        }
+    }
+
+    func setRemoteControlActive(_ active: Bool) {
+        queue.async {
+            guard !self.stopped else { return }
+            self.remoteControlActive = active
+        }
+    }
+
+    func requestUDPKeyframe() {
+        queue.async {
+            guard !self.stopped, !self.failed else { return }
+            self.udpSender?.markLossEvent()
+            self.needRecoveryIDR = true
+            self.recoverySkipped = 0
+            self.forceKeyframe = true
+            if self.udpLossTolerant {
+                if self.lastSentTimestamp > self.clearedAckTimestamp {
+                    self.clearedAckTimestamp = self.lastSentTimestamp
+                }
+                self.creditWindow.clearOutstanding()
+            }
+            self.encodedFrames.removeAll()
+            self.invalidatingEncodes = !self.pendingEncodes.isEmpty
+            self.drainEncodedCallbacks()
+            self.pump()
+        }
+    }
+
+    func disableUDPMediaFromPeer() {
+        queue.async {
+            guard !self.stopped, !self.failed else { return }
+            self.downgradeUDPToTCPLocked(notifyPeer: false)
+        }
+    }
+
+    private func emitControlStatus(_ data: Data) {
+        onControlStatus?(data)
+    }
+
+    private func setupUDPOfferLocked() {
+        guard !stopped, !failed, udpSender == nil, let config = udpConfig else { return }
+        guard let sessionID = try? randomBytes(count: 16) else { return }
+        guard let sender = try? UDPMediaHostSender(
+            secret: config.secret,
+            sessionID: sessionID,
+            expectedPeer: config.expectedPeer,
+            preferredPort: config.preferredPort,
+            onConfirmed: { [weak self] peerPort in
+                guard let self else { return }
+                self.queue.async {
+                    guard !self.stopped, !self.failed, self.udpSender != nil else { return }
+                    self.udpPeerPort = peerPort
+                    self.udpReady = true
+                    self.forceKeyframe = true
+                    Self.latencyLogger.notice("udpMedia=confirmed port=\(peerPort)")
+                    self.pump()
+                }
+            }
+        ) else {
+            Self.latencyLogger.error("udpMedia=bindFailed")
+            return
+        }
+        sender.setOptions(addParity: true, paceBatches: true)
+        sender.setTargetBitrate(bitrate)
+        if udpV2Caps != 0 {
+            sender.enableV2(caps: udpV2Caps)
+        }
+        sender.setHandlers(
+            onDecodedAck: { [weak self] timestampUs in
+                self?.acknowledgeUDPDecodedFrame(timestampUs: timestampUs)
+            },
+            onVSync: { [weak self] arrivalToVsyncUs, periodUs in
+                guard let self else { return }
+                self.vsyncPLL.observe(
+                    arrivalToVsyncUs: arrivalToVsyncUs,
+                    periodUs: periodUs,
+                    nowNs: DispatchTime.now().uptimeNanoseconds
+                )
+            },
+            onInput: udpInputRequested ? onUDPInput : nil
+        )
+        udpSender = sender
+        if let offer = try? UDPMediaControl.offer(port: sender.localPort, sessionID: sessionID).encode() {
+            emitControlStatus(offer)
+            Self.latencyLogger.notice("udpMedia=offer port=\(sender.localPort) v2Caps=\(self.udpV2Caps)")
+        }
+    }
+
+    private func downgradeUDPToTCPLocked(notifyPeer: Bool) {
+        let sender = udpSender
+        udpSender = nil
+        sender?.close()
+        let wasActive = udpEnabled || udpReady || udpLossTolerant
+        udpEnabled = false
+        udpReady = false
+        udpLossTolerant = false
+        udpPeerPort = 0
+        if lastSentTimestamp > clearedAckTimestamp {
+            clearedAckTimestamp = lastSentTimestamp
+        }
+        creditWindow.clearOutstanding()
+        creditWindow.setUDPCapacity(initialCreditWindow.maximumCount)
+        needRecoveryIDR = true
+        recoverySkipped = 0
+        forceKeyframe = true
+        restoreNormalCaptureIntervalLocked()
+        if notifyPeer, let msg = try? UDPMediaControl.disable.encode() {
+            emitControlStatus(msg)
+        }
+        if wasActive {
+            Self.latencyLogger.notice("udpMedia=downgrade notify=\(notifyPeer ? 1 : 0)")
+        }
+        schedulePump()
+    }
+
+    private func enableHighRateVSyncCaptureLocked() {
+        guard !stopped, !failed, !capturePhaseGate.vblankLocked, !highRateVSyncCaptureApplied,
+              udpEnabled, (udpV2Caps & UDPMediaV2Control.capVSyncLock) != 0,
+              let stream, let config = activeConfiguration else { return }
+        #if DEBUG
+        if syntheticVideo { return }
+        #endif
+        highRateVSyncCaptureApplied = true
+        let highTimescale = Int32(min(240, max(124, Int(displayRefreshHz.rounded()) + 4)))
+        let highInterval = CMTime(value: 1, timescale: highTimescale)
+        capturePhaseGate.reset()
+        capturePhaseGate.active = false
+        Task { @MainActor [weak self] in
+            config.minimumFrameInterval = highInterval
+            do {
+                try await stream.updateConfiguration(config)
+                self?.queue.async { [weak self] in
+                    guard let self, !self.stopped, !self.failed,
+                          self.highRateVSyncCaptureApplied, self.udpEnabled else { return }
+                    self.capturePhaseGate.reset()
+                    self.capturePhaseGate.active = true
+                    Self.latencyLogger.notice("udpMedia=vsyncGate active=1 hz=\(self.displayRefreshHz)")
+                }
+            } catch {
+                self?.queue.async { [weak self] in
+                    self?.highRateVSyncCaptureApplied = false
+                    self?.capturePhaseGate.active = false
+                }
+            }
+        }
+    }
+
+    private func restoreNormalCaptureIntervalLocked() {
+        let wasApplied = highRateVSyncCaptureApplied
+        highRateVSyncCaptureApplied = false
+        capturePhaseGate.active = false
+        capturePhaseGate.reset()
+        vsyncPLL.reset()
+        guard wasApplied, !stopped, let stream, let config = activeConfiguration else { return }
+        let normalInterval = captureInterval
+        Task { @MainActor in
+            config.minimumFrameInterval = normalInterval
+            try? await stream.updateConfiguration(config)
+        }
+    }
+
+    private func acknowledgeUDPDecodedFrame(timestampUs: UInt64) {
+        let started = DispatchTime.now().uptimeNanoseconds
+        queue.async { [weak self] in
+            guard let self, !self.stopped, !self.failed,
+                  self.feedbackState == .active, self.udpLossTolerant else { return }
+            self.acknowledgeLossTolerantLocked(timestampUs: timestampUs, started: started, rejectFuture: false)
+        }
+    }
+
+    private func acknowledgeLossTolerantLocked(timestampUs: UInt64, started: UInt64, rejectFuture: Bool) {
+        if timestampUs == 0 { return }
+        if let highest = creditWindow.highestSentTimestamp, timestampUs > highest {
+            if rejectFuture {
+                failTransport("Viewer sent an invalid video acknowledgement")
+            }
+            return
+        }
+        guard timestampUs > clearedAckTimestamp,
+              let oldest = creditWindow.oldestTimestamp,
+              timestampUs >= oldest else {
+            return
+        }
+        let now = DispatchTime.now().uptimeNanoseconds
+        guard let result = try? creditWindow.acknowledgeUpTo(timestampUs: timestampUs, at: now) else {
+            return
+        }
+        if udpLastKeyframeTs > 0 && timestampUs >= udpLastKeyframeTs {
+            udpLastKeyframeAcked = true
+        }
+        lastAckRttMs = result.elapsedMs
+        decodedACKRoundTrip.record(milliseconds: result.elapsedMs)
+        if adaptiveTimer != nil {
+            adaptiveACKCount += result.popped
+            adaptiveMaximumACKMs = max(adaptiveMaximumACKMs, result.elapsedMs)
+        }
+        schedulePump()
+        decodedACKValidation.record(from: started, to: DispatchTime.now().uptimeNanoseconds)
+    }
+
     func acknowledgeDecodedFrame(timestampUs: UInt64) {
         let started = DispatchTime.now().uptimeNanoseconds
         queue.sync {
@@ -1770,6 +2075,20 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
             guard feedbackState == .active else {
                 failTransport("Viewer acknowledged video before feedback was accepted")
                 return
+            }
+            if udpLossTolerant {
+                acknowledgeLossTolerantLocked(timestampUs: timestampUs, started: started, rejectFuture: true)
+                return
+            }
+            if clearedAckTimestamp > 0 {
+                if let highest = creditWindow.highestSentTimestamp, timestampUs > highest {
+                    failTransport("Viewer sent an invalid video acknowledgement")
+                    return
+                }
+                if timestampUs <= clearedAckTimestamp
+                    || creditWindow.oldestTimestamp.map({ timestampUs < $0 }) ?? true {
+                    return
+                }
             }
             do {
                 let elapsed = try creditWindow.acknowledge(timestampUs: timestampUs,
@@ -1783,6 +2102,7 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
                 #if DEBUG
                 fastRecovery?.acknowledge(at: DispatchTime.now().uptimeNanoseconds, milliseconds: elapsed)
                 #endif
+                lastAckRttMs = elapsed
                 decodedACKRoundTrip.record(milliseconds: elapsed)
                 if adaptiveTimer != nil {
                     adaptiveACKCount += 1
@@ -1916,6 +2236,11 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
             scheduleSilenceCheck()
         }
         #endif
+        if !capturePhaseGate.vblankLocked && capturePhaseGate.active {
+            let (adjNs, _, _) = vsyncPLL.adjustment(nowNs: capturedAt)
+            capturePhaseGate.setPhaseOffset(ns: adjNs)
+            guard capturePhaseGate.shouldAdmit(capturedAtNs: capturedAt) else { return }
+        }
         acceptRawFrame(image, pts: sampleBuffer.presentationTimeStamp,
                        duration: frameRate.encodeDuration(sampleDuration: sampleBuffer.duration), capturedAt: capturedAt)
     }
@@ -2090,7 +2415,19 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
         case .accepting:
             return
         case .active:
-            guard !creditWindow.isFull else { return }
+            if creditWindow.isFull {
+                if creditWaitStartedNs == 0 {
+                    creditWaitStartedNs = DispatchTime.now().uptimeNanoseconds
+                }
+                return
+            }
+            if creditWaitStartedNs > 0 {
+                let waitNow = DispatchTime.now().uptimeNanoseconds
+                if waitNow >= creditWaitStartedNs {
+                    winCreditWaitMaxMs = max(winCreditWaitMaxMs, Double(waitNow - creditWaitStartedNs) / 1_000_000)
+                }
+                creditWaitStartedNs = 0
+            }
         }
         // Continue sending all staged dependent pictures while a VT replacement
         // drains. Only new raw submissions pause; one newest capture is retained.
@@ -2271,6 +2608,7 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
 
         encodedSamples += 1
         self.encodeMilliseconds += encodeMilliseconds
+        winEncMaxMs = max(winEncMaxMs, encodeMilliseconds)
         encodeCallbackToQueue.record(milliseconds: queueMilliseconds)
         guard !forceKeyframe || isKeyframe else {
             #if DEBUG
@@ -2316,13 +2654,34 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
     private func send(_ frame: EncodedFrame) {
         let packet = frame.packet
         let timestamp = packet.timestampUs
+        if packet.isKeyframe {
+            needRecoveryIDR = false
+            recoverySkipped = 0
+        } else if needRecoveryIDR {
+            recoverySkipped += 1
+            if recoverySkipped == 2 || recoverySkipped == 5 {
+                forceKeyframe = true
+            }
+            if recoverySkipped <= 12 {
+                winIDRSkip &+= 1
+                schedulePump()
+                return
+            }
+            needRecoveryIDR = false
+            recoverySkipped = 0
+        }
         let sendStarted = DispatchTime.now().uptimeNanoseconds
+        if winLastSendAtNs > 0 && sendStarted >= winLastSendAtNs {
+            winHostGapMaxMs = max(winHostGapMaxMs, Double(sendStarted - winLastSendAtNs) / 1_000_000)
+        }
+        winLastSendAtNs = sendStarted
         guard let payload = try? packet.encode() else {
             failCapture(.serialization, details: FailureDetails(valueLength: packet.avcc.count,
                                                                 parameterSetCount: packet.parameterSets.count,
                                                                 keyframe: packet.isKeyframe ? 1 : 0))
             return
         }
+        winMaxFrameBytes = max(winMaxFrameBytes, UInt32(clamping: payload.count))
         if feedbackState == .active {
             do {
                 try creditWindow.sent(timestampUs: timestamp, at: sendStarted)
@@ -2331,6 +2690,7 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
                 return
             }
         }
+        lastSentTimestamp = max(lastSentTimestamp, timestamp)
         #if DEBUG
         if let outstanding = liveUnacknowledgedTimestamps {
             if packet.isKeyframe {
@@ -2349,6 +2709,7 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
         let submittedAt = DispatchTime.now().uptimeNanoseconds
         captureToSend.record(from: frame.capturedAt, to: submittedAt)
         if packet.isKeyframe {
+            winIDRSent &+= 1
             keyframes.count += 1
             keyframes.bytes += payload.count
             keyframes.peakBytes = max(keyframes.peakBytes, payload.count)
@@ -2372,37 +2733,141 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
             $0.h264EntropyProofStatus = entropyProof?.status
         }
         #endif
+        let maxUDPBytes = UDPMediaCodec.v2MaxDataShards * UDPMediaCodec.v2PayloadBytes
+        if packet.isKeyframe, udpEnabled, (udpV2Caps & UDPMediaV2Control.capUDPKeyframe) != 0,
+           payload.count <= maxUDPBytes, let sender = udpSender, sender.isConfirmed {
+            udpGopID = udpGopID == UInt32.max ? 1 : udpGopID &+ 1
+            udpPIndex = 0
+            udpLastKeyframeTs = timestamp
+            udpLastKeyframeWasUDP = true
+            udpLastKeyframeAcked = false
+            let gop = udpGopID
+            udpSendQueue.async { [weak self] in
+                let result = sender.sendFrameV2(gopID: gop, frameIndex: 0, rawPacket: payload, isKeyframe: true)
+                let completedAt = DispatchTime.now().uptimeNanoseconds
+                guard let self else { return }
+                self.queue.async {
+                    guard !self.stopped, !self.failed, self.sendingTimestamp == timestamp else { return }
+                    switch result {
+                    case .sent(let dg, _):
+                        self.finishSendCompletion(timestamp: timestamp, acceptedBytes: payload.count,
+                                                  completedAt: completedAt, sendStarted: sendStarted,
+                                                  udpDatagrams: dg, keyframeOverTCP: false)
+                    case .tooLarge:
+                        self.udpLastKeyframeWasUDP = false
+                        self.sendOverTCP(payload: payload, timestamp: timestamp, sendStarted: sendStarted, isKeyframe: true)
+                    case .failed:
+                        self.sendingTimestamp = nil
+                        self.downgradeUDPToTCPLocked(notifyPeer: true)
+                    }
+                }
+            }
+            return
+        }
+        if packet.isKeyframe {
+            if !udpLastKeyframeWasUDP || udpLastKeyframeAcked || udpGopID == 0 {
+                udpGopID = udpGopID == UInt32.max ? 1 : udpGopID &+ 1
+            }
+            udpPIndex = 0
+            udpLastKeyframeTs = timestamp
+            udpLastKeyframeWasUDP = false
+            udpLastKeyframeAcked = false
+            sendOverTCP(payload: payload, timestamp: timestamp, sendStarted: sendStarted, isKeyframe: true)
+            return
+        }
+        if udpEnabled, udpGopID > 0, let sender = udpSender, sender.isConfirmed {
+            udpPIndex = udpPIndex == UInt32.max ? 1 : udpPIndex &+ 1
+            let gop = udpGopID
+            let pIdx = udpPIndex
+            let useV2 = udpV2Caps != 0
+            udpSendQueue.async { [weak self] in
+                let result: UDPMediaHostSender.SendResult = useV2
+                    ? sender.sendFrameV2(gopID: gop, frameIndex: pIdx, rawPacket: payload, isKeyframe: false)
+                    : sender.sendPFrameV1(gopID: gop, pIndex: pIdx, rawPacket: payload)
+                let completedAt = DispatchTime.now().uptimeNanoseconds
+                guard let self else { return }
+                self.queue.async {
+                    guard !self.stopped, !self.failed, self.sendingTimestamp == timestamp else { return }
+                    switch result {
+                    case .sent(let dg, _):
+                        self.finishSendCompletion(timestamp: timestamp, acceptedBytes: payload.count,
+                                                  completedAt: completedAt, sendStarted: sendStarted,
+                                                  udpDatagrams: dg, keyframeOverTCP: false)
+                    case .tooLarge:
+                        self.sendOverTCP(payload: payload, timestamp: timestamp, sendStarted: sendStarted, isKeyframe: false)
+                    case .failed:
+                        self.sendingTimestamp = nil
+                        self.downgradeUDPToTCPLocked(notifyPeer: true)
+                    }
+                }
+            }
+            return
+        }
+        sendOverTCP(payload: payload, timestamp: timestamp, sendStarted: sendStarted, isKeyframe: false)
+    }
+
+    private func sendOverTCP(payload: Data, timestamp: UInt64, sendStarted: UInt64, isKeyframe: Bool) {
         sendVideo(payload) { [weak self] acceptedBytes in
             let completedAt = DispatchTime.now().uptimeNanoseconds
-            let elapsed = completedAt - sendStarted
             guard let self else { return }
             self.queue.async {
                 guard !self.stopped, !self.failed, self.sendingTimestamp == timestamp else { return }
-                #if DEBUG
-                self.frameTrace?.buffer.update(timestamp) {
-                    $0.localSendCompletionNs = completedAt
-                    $0.localSendHandledNs = DispatchTime.now().uptimeNanoseconds
-                    $0.localSendSucceeded = (acceptedBytes ?? 0) > 0 ? 1 : 0
-                }
-                #endif
-                if let acceptedBytes {
-                    self.sendingTimestamp = nil
-                    #if DEBUG
-                    self.sendingLiveCreditKeyframe = false
-                    #endif
-                    if acceptedBytes > 0 {
-                        self.sentFrames += 1
-                        self.localSendTiming.record(milliseconds: Double(elapsed) / 1_000_000)
-                        self.sentBytes += acceptedBytes
-                        if self.totalSentFrames < UInt64.max { self.totalSentFrames += 1 }
-                        if self.totalSentFrames == 1 { self.onFirstFrame() }
+                self.finishSendCompletion(timestamp: timestamp, acceptedBytes: acceptedBytes,
+                                          completedAt: completedAt, sendStarted: sendStarted,
+                                          udpDatagrams: 0, keyframeOverTCP: isKeyframe)
+            }
+        }
+    }
+
+    private func finishSendCompletion(timestamp: UInt64, acceptedBytes: Int?, completedAt: UInt64,
+                                      sendStarted: UInt64, udpDatagrams: Int, keyframeOverTCP: Bool) {
+        let elapsed = completedAt >= sendStarted ? completedAt - sendStarted : 0
+        #if DEBUG
+        frameTrace?.buffer.update(timestamp) {
+            $0.localSendCompletionNs = completedAt
+            $0.localSendHandledNs = DispatchTime.now().uptimeNanoseconds
+            $0.localSendSucceeded = (acceptedBytes ?? 0) > 0 ? 1 : 0
+        }
+        #endif
+        guard let acceptedBytes else {
+            failTransport("Video delivery failed")
+            return
+        }
+        sendingTimestamp = nil
+        #if DEBUG
+        sendingLiveCreditKeyframe = false
+        #endif
+        if acceptedBytes > 0 {
+            sentFrames += 1
+            localSendTiming.record(milliseconds: Double(elapsed) / 1_000_000)
+            sentBytes += acceptedBytes
+            if udpDatagrams > 0 {
+                winUDPPkts &+= UInt32(clamping: udpDatagrams)
+                winUDPMaxDg = max(winUDPMaxDg, UInt32(clamping: udpDatagrams))
+            }
+            if totalSentFrames < UInt64.max { totalSentFrames += 1 }
+            if totalSentFrames == 1 { onFirstFrame() }
+            if keyframeOverTCP {
+                firstKeyframeSent = true
+                if udpRequested && !udpReady && !udpEnabled && udpSender == nil {
+                    setupUDPOfferLocked()
+                } else if udpReady && !udpEnabled, let sender = udpSender, sender.isConfirmed {
+                    udpEnabled = true
+                    udpLossTolerant = true
+                    if udpV2Caps != 0 {
+                        creditWindow.setUDPCapacity(frameRate.encoderHint > 60 ? 8 : 6)
                     }
-                    self.pump()
-                } else {
-                    self.failTransport("Video delivery failed")
+                    if let activeMsg = try? UDPMediaControl.active(port: udpPeerPort).encode() {
+                        emitControlStatus(activeMsg)
+                    }
+                    if (udpV2Caps & UDPMediaV2Control.capVSyncLock) != 0 {
+                        enableHighRateVSyncCaptureLocked()
+                    }
+                    Self.latencyLogger.notice("udpMedia=active gop=\(self.udpGopID) v2Caps=\(self.udpV2Caps)")
                 }
             }
         }
+        pump()
     }
 
     #if DEBUG
@@ -2494,6 +2959,7 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
         let confirmed = HostVideoEncoder.updateBitrate(proposed, previous: bitrate, encoder: encoder)
         if let confirmed {
             bitrate = confirmed
+            udpSender?.setTargetBitrate(confirmed)
             adaptivePolicy?.didApply(confirmed, at: DispatchTime.now().uptimeNanoseconds)
         } else {
             adaptivePolicy = nil
@@ -2519,7 +2985,8 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
         fastRecoveryTrace?.publish()
         #endif
         let oldestOutstanding = creditWindow.oldestAgeMilliseconds(at: now.uptimeNanoseconds)
-        if let oldestOutstanding, oldestOutstanding >= 3_000 {
+        let ackTimeoutMs = udpLossTolerant ? 6_000.0 : 3_000.0
+        if let oldestOutstanding, oldestOutstanding >= ackTimeoutMs {
             failTransport("Viewer stopped acknowledging decoded video")
             return
         }
@@ -2569,6 +3036,61 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
                           oldestOutstandingAtSampleEndMs: oldestOutstanding,
                           decodedACKValidation: decodedACKValidation,
                           rawReplacements: busySkips, totalSentFrames: totalSentFrames))
+        if hostTelemetryEnabled {
+            let rtxSent = udpSender?.drainV2Stats().rtxSent ?? 0
+            let vsyncState: (adjNs: Int64, adjUs: Int32, locked: Bool) = capturePhaseGate.vblankLocked
+                ? (0, 0, false) : vsyncPLL.adjustment(nowNs: now.uptimeNanoseconds)
+            let round1: (Double) -> Double = { ($0.isFinite && $0 >= 0) ? ($0 * 10).rounded() / 10 : 0 }
+            let cwMax = creditWaitStartedNs > 0 && now.uptimeNanoseconds >= creditWaitStartedNs
+                ? max(winCreditWaitMaxMs, Double(now.uptimeNanoseconds - creditWaitStartedNs) / 1_000_000)
+                : winCreditWaitMaxMs
+            telemetrySeq &+= 1
+            let sample = HostTelemetrySample(
+                v: 1,
+                seq: telemetrySeq,
+                fps: round1(Double(sentFrames) / duration),
+                capAvgMs: round1(captureToEncode.meanMilliseconds ?? 0),
+                capMaxMs: round1(captureToEncode.maxMilliseconds),
+                encAvgMs: round1(encodedSamples > 0 ? encodeMilliseconds / Double(encodedSamples) : 0),
+                encMaxMs: round1(winEncMaxMs),
+                sendMaxMs: round1(sentFrames > 0 ? localSendTiming.maxMilliseconds : 0),
+                creditWaitMaxMs: round1(cwMax),
+                hostGapMaxMs: round1(winHostGapMaxMs),
+                ackRttMs: round1(lastAckRttMs),
+                out: feedbackState == .active ? creditWindow.count : 0,
+                brMbps: round1(Double(bitrate) / 1_000_000.0),
+                udp: udpEnabled,
+                gpuPrio: false,
+                noNew: UInt32(clamping: busySkips),
+                idrSent: winIDRSent,
+                idrSkip: winIDRSkip,
+                udpPkts: winUDPPkts,
+                udpMaxDg: winUDPMaxDg,
+                maxKB: (winMaxFrameBytes + 1023) / 1024,
+                allowIn: remoteControlActive,
+                keysRx: nil,
+                inErr: nil,
+                dispHz: round1(displayRefreshHz),
+                vblankLock: capturePhaseGate.vblankLocked,
+                udpV2: udpEnabled && udpV2Caps != 0,
+                rtxSent: rtxSent,
+                encDirect: true,
+                rpiSent: 0,
+                vsyncAdjUs: vsyncState.adjUs,
+                vsyncLock: vsyncState.locked
+            )
+            if let encoded = try? HostTelemetryControl.sample(sample).encode() {
+                emitControlStatus(encoded)
+            }
+        }
+        winEncMaxMs = 0
+        winCreditWaitMaxMs = 0
+        winHostGapMaxMs = 0
+        winIDRSent = 0
+        winIDRSkip = 0
+        winUDPPkts = 0
+        winUDPMaxDg = 0
+        winMaxFrameBytes = 0
         metricsStart = now
         capturedFrames = 0
         if captureDiagnostics != nil { captureDiagnostics = CaptureDiagnostics() }

@@ -1445,6 +1445,370 @@ func testTransportV2AndRSFEC() throws {
     try expect((rpiFrag.flags & UDPMediaCodec.flagRPI) != 0 && (rpiFrag.flags & UDPMediaCodec.flagRSFEC) != 0, "expected flagRPI|flagRSFEC")
 }
 
+func testUDPMediaV2ParityAndPacing() throws {
+    try expect(UDPMediaV2Control.capMacHostBase == 0x0017, "macOS host cap mask must omit capRPI")
+    try expect((UDPMediaV2Control.capMacHostBase & UDPMediaV2Control.capRPI) == 0, "macOS host must not advertise RPI")
+    try expect(UDPMediaCodec.v2ParityCount(dataShards: 0, isKeyframe: false, elevatedLoss: false) == 0, "0 shards parity")
+    try expect(UDPMediaCodec.v2ParityCount(dataShards: 161, isKeyframe: true, elevatedLoss: false) == 0, "over max shards parity")
+    try expect(UDPMediaCodec.v2ParityCount(dataShards: 1, isKeyframe: false, elevatedLoss: false) == 0, "normal 1 shard")
+    try expect(UDPMediaCodec.v2ParityCount(dataShards: 2, isKeyframe: false, elevatedLoss: false) == 1, "normal 2 shards")
+    try expect(UDPMediaCodec.v2ParityCount(dataShards: 3, isKeyframe: false, elevatedLoss: false) == 1, "normal 3 shards")
+    try expect(UDPMediaCodec.v2ParityCount(dataShards: 4, isKeyframe: false, elevatedLoss: false) == 2, "normal 4 shards")
+    try expect(UDPMediaCodec.v2ParityCount(dataShards: 100, isKeyframe: false, elevatedLoss: false) == 15, "normal 100 shards")
+    try expect(UDPMediaCodec.v2ParityCount(dataShards: 1, isKeyframe: false, elevatedLoss: true) == 1, "elevated 1 shard")
+    try expect(UDPMediaCodec.v2ParityCount(dataShards: 100, isKeyframe: false, elevatedLoss: true) == 25, "elevated 100 shards")
+    try expect(UDPMediaCodec.v2ParityCount(dataShards: 1, isKeyframe: true, elevatedLoss: false) == 1, "keyframe 1 shard")
+    try expect(UDPMediaCodec.v2ParityCount(dataShards: 2, isKeyframe: true, elevatedLoss: false) == 2, "keyframe 2 shards")
+    try expect(UDPMediaCodec.v2ParityCount(dataShards: 4, isKeyframe: true, elevatedLoss: false) == 4, "keyframe 4 shards")
+    try expect(UDPMediaCodec.v2ParityCount(dataShards: 100, isKeyframe: true, elevatedLoss: false) == 28, "keyframe 100 shards")
+    try expect(UDPMediaCodec.v2ParityCount(dataShards: 160, isKeyframe: true, elevatedLoss: false) == 45, "keyframe 160 shards")
+
+    let small = UDPMediaCodec.v2MicroPacePlan(totalDatagrams: 8)
+    try expect(small.batchSize == 8 && small.gapNs == 0, "small frame must not sleep")
+    let medium = UDPMediaCodec.v2MicroPacePlan(totalDatagrams: 20)
+    try expect(medium.batchSize == 7 && medium.gapNs == 380_000, "medium micro-pace plan mismatch")
+    for total in [41, 80, 120, 205] {
+        let plan = UDPMediaCodec.v2MicroPacePlan(totalDatagrams: total)
+        let batches = (total + plan.batchSize - 1) / plan.batchSize
+        let totalSpread = UInt64(max(0, batches - 1)) * plan.gapNs
+        try expect(totalSpread <= 4_000_000, "micro-pace spread exceeded 4 ms for \(total) datagrams: \(totalSpread)")
+    }
+}
+
+func testUDPRTXCache() throws {
+    let cache = UDPRTXCache()
+    let shards = (0..<4).map { Data(repeating: UInt8($0 + 1), count: 100) }
+    let t0: UInt64 = 1_000_000_000
+    cache.put(frameID: UDPMediaCodec.makeFrameID(gopID: 1, pIndex: 1), gopID: 1,
+              dataCount: 4, parityCount: 0, flags: 0, totalBytes: 400, shards: shards, nowNs: t0)
+    let fid = UDPMediaCodec.makeFrameID(gopID: 1, pIndex: 1)
+
+    let take1 = cache.takeForNACK(frameID: fid, currentGopID: 1, indices: [1, 1, 3], nowNs: t0 + 1_000_000, maxBudgetBytes: 1000)
+    try expect(take1?.shards.count == 2 && take1?.shards[0].index == 1 && take1?.shards[1].index == 3, "RTX dedup failed")
+    try expect(take1?.shards[0].data == shards[1], "RTX data mismatch")
+
+    let take2 = cache.takeForNACK(frameID: fid, currentGopID: 1, indices: [1], nowNs: t0 + 2_000_000, maxBudgetBytes: 150)
+    try expect(take2?.shards.count == 1, "2nd RTX attempt should succeed")
+    let take3 = cache.takeForNACK(frameID: fid, currentGopID: 1, indices: [1], nowNs: t0 + 3_000_000, maxBudgetBytes: 1000)
+    try expect(take3 == nil, "3rd RTX attempt for same shard must be capped")
+
+    let capped = cache.takeForNACK(frameID: fid, currentGopID: 1, indices: [0, 2], nowNs: t0 + 3_000_000, maxBudgetBytes: 150)
+    try expect(capped?.shards.count == 1 && capped?.shards[0].index == 0, "RTX budget cap failed")
+
+    let expired = cache.takeForNACK(frameID: fid, currentGopID: 1, indices: [2], nowNs: t0 + UDPRTXCache.maxAgeNs + 1, maxBudgetBytes: 1000)
+    try expect(expired == nil, "expired RTX entry must be evicted")
+
+    // Test GOP prune and 16-frame capacity eviction
+    for i in 1...18 {
+        let gop: UInt32 = i <= 4 ? 1 : 2
+        cache.put(frameID: UDPMediaCodec.makeFrameID(gopID: gop, pIndex: UInt32(i)), gopID: gop,
+                  dataCount: 1, parityCount: 0, flags: 0, totalBytes: 100, shards: [shards[0]], nowNs: t0 + UInt64(i) * 1_000_000)
+    }
+    try expect(cache.countAndBytes().0 == UDPRTXCache.maxFrames, "RTX frame count cap mismatch")
+    cache.pruneOldGOP(currentGopID: 2)
+    try expect(cache.takeForNACK(frameID: UDPMediaCodec.makeFrameID(gopID: 1, pIndex: 4), currentGopID: 2,
+                                 indices: [0], nowNs: t0 + 20_000_000, maxBudgetBytes: 1000) == nil, "old GOP must be pruned")
+
+    // Test 4 MB byte budget eviction
+    let bigShard = Data(repeating: 0xaa, count: 1_000_000)
+    let bigCache = UDPRTXCache()
+    for i in 1...5 {
+        bigCache.put(frameID: UDPMediaCodec.makeFrameID(gopID: 1, pIndex: UInt32(i)), gopID: 1,
+                     dataCount: 1, parityCount: 0, flags: 0, totalBytes: 1_000_000, shards: [bigShard], nowNs: t0 + UInt64(i) * 1000)
+    }
+    let (_, storedBytes) = bigCache.countAndBytes()
+    try expect(storedBytes <= UDPRTXCache.maxBytes && storedBytes == 4_000_000, "RTX 4 MB cap mismatch: \(storedBytes)")
+}
+
+func testVSyncPLLAndPhaseGate() throws {
+    try expect(VSyncPLL.targetLeadUs(periodUs: 16_667) == 4_166, "60 Hz target lead")
+    try expect(VSyncPLL.targetLeadUs(periodUs: 8_333) == 2_500, "120 Hz target lead clamped")
+    try expect(VSyncPLL.targetLeadUs(periodUs: 33_333) == 4_500, "30 Hz target lead clamped")
+    try expect(VSyncPLL.wrappedPhaseErrorUs(arrivalToVsyncUs: 16_000, targetLeadUs: 4_166, periodUs: 16_667) == -4_833, "circular wrap")
+    try expect(VSyncPLL.isPeriodCompatible(targetFPS: 60, periodUs: 16_667), "60/60 compatible")
+    try expect(VSyncPLL.isPeriodCompatible(targetFPS: 60, periodUs: 8_333), "60/120 compatible")
+    try expect(!VSyncPLL.isPeriodCompatible(targetFPS: 60, periodUs: 13_333), "60/75 incompatible")
+
+    let pll60 = VSyncPLL(targetFPS: 60, enabled: true)
+    let t0: UInt64 = 10_000_000_000
+    try expect(pll60.observe(arrivalToVsyncUs: 4_400, periodUs: 16_667, nowNs: t0), "deadband observe")
+    let dead = pll60.adjustment(nowNs: t0 + 1_000)
+    try expect(dead.adjUs == 0 && dead.locked, "deadband must keep zero proportional adj and report locked")
+    for i in 1...40 {
+        _ = pll60.observe(arrivalToVsyncUs: 12_000, periodUs: 16_667, nowNs: t0 + UInt64(i) * 100_000_000)
+    }
+    let clamped = pll60.adjustment(nowNs: t0 + 4_100_000_000)
+    try expect(abs(clamped.adjUs) <= 350, "60 fps PLL step cap exceeded: \(clamped.adjUs)")
+    let stale = pll60.adjustment(nowNs: t0 + 6_000_000_000)
+    try expect(stale.adjNs == 0 && stale.adjUs == 0 && !stale.locked, "stale PLL must fail closed to 0")
+
+    let pll120 = VSyncPLL(targetFPS: 120, enabled: true)
+    for i in 1...40 {
+        _ = pll120.observe(arrivalToVsyncUs: 7_000, periodUs: 8_333, nowNs: t0 + UInt64(i) * 100_000_000)
+    }
+    let clamped120 = pll120.adjustment(nowNs: t0 + 4_050_000_000)
+    try expect(abs(clamped120.adjUs) <= 200, "120 fps PLL step cap exceeded: \(clamped120.adjUs)")
+
+    // VBlank-locked gates never drop frames
+    var locked60 = MacCapturePhaseGate(targetFPS: 60, displayRefreshHz: 60)
+    locked60.active = true
+    locked60.setPhaseOffset(ns: 350_000)
+    try expect(locked60.vblankLocked && locked60.phaseOffsetNs == 0, "60 Hz must stay vblankLocked")
+    for k in 0..<20 {
+        try expect(locked60.shouldAdmit(capturedAtNs: UInt64(k) * 16_666_667), "vblankLocked must never drop")
+    }
+    let locked120 = MacCapturePhaseGate(targetFPS: 120, displayRefreshHz: 120)
+    try expect(locked120.vblankLocked, "120->120 must stay vblankLocked")
+
+    // 120 Hz -> 60 fps steady pacing with +/- 1 ms jitter
+    var gate = MacCapturePhaseGate(targetFPS: 60, displayRefreshHz: 120)
+    gate.active = true
+    let slot: UInt64 = 8_333_333
+    var admittedSlots: [Int] = []
+    for s in 0..<30 {
+        let jitter: Int64 = s % 2 == 0 ? 1_000_000 : -1_000_000
+        let ts = UInt64(max(0, Int64(UInt64(s) * slot) + jitter + 5_000_000))
+        if gate.shouldAdmit(capturedAtNs: ts) { admittedSlots.append(s) }
+    }
+    try expect(admittedSlots == Array(stride(from: 0, to: 30, by: 2)), "jittered 120->60 must admit even slots only: \(admittedSlots)")
+
+    // Advance slip (-350 us) slips cleanly once and re-centers without flickering
+    gate.reset()
+    gate.setPhaseOffset(ns: -350_000)
+    var advDeltas: [Int] = []
+    var lastAdvSlot: Int?
+    for s in 0..<30 {
+        if gate.shouldAdmit(capturedAtNs: 5_000_000 + UInt64(s) * slot) {
+            if let last = lastAdvSlot { advDeltas.append(s - last) }
+            lastAdvSlot = s
+        }
+    }
+    let advSlips = advDeltas.filter { $0 == 1 }.count
+    try expect(advSlips == 1 && advDeltas.allSatisfy { $0 == 1 || $0 == 2 }, "advance slip must re-center cleanly: \(advDeltas)")
+
+    // Retard slip (+350 us) skips one slot cleanly and re-centers without flickering
+    gate.reset()
+    gate.setPhaseOffset(ns: 350_000)
+    var retDeltas: [Int] = []
+    var lastRetSlot: Int?
+    for s in 0..<30 {
+        if gate.shouldAdmit(capturedAtNs: 5_000_000 + UInt64(s) * slot) {
+            if let last = lastRetSlot { retDeltas.append(s - last) }
+            lastRetSlot = s
+        }
+    }
+    let retSlips = retDeltas.filter { $0 == 3 }.count
+    try expect(retSlips == 1 && retDeltas.allSatisfy { $0 == 2 || $0 == 3 }, "retard slip must re-center cleanly: \(retDeltas)")
+
+    // Idle gap re-anchors immediately
+    try expect(gate.shouldAdmit(capturedAtNs: 500_000_000), "idle gap must admit immediately")
+}
+
+func testCreditWindowLossTolerant() throws {
+    var cw = VideoCreditWindow(nativePipelineCapacity: 2)
+    cw.setUDPCapacity(8)
+    try expect(cw.maximumCount == 8, "UDP credit window should expand to 8")
+    for i in 1...8 {
+        try cw.sent(timestampUs: UInt64(i * 1000), at: UInt64(i) * 1_000_000)
+    }
+    try expect(cw.isFull, "window must be full at 8")
+    let cum = try cw.acknowledgeUpTo(timestampUs: 5000, at: 9_000_000)
+    try expect(cum.popped == 5 && cum.elapsedMs == 4.0 && cw.count == 3, "cumulative ACK mismatch")
+    try rejects("rejects unknown timestamp in acknowledgeUpTo") {
+        _ = try cw.acknowledgeUpTo(timestampUs: 9999, at: 10_000_000)
+    }
+    cw.clearOutstanding()
+    try expect(cw.count == 0 && cw.highestSentTimestamp == 8000, "clearOutstanding must preserve highestSentTimestamp")
+    try cw.sent(timestampUs: 9000, at: 11_000_000)
+    try cw.sent(timestampUs: 10000, at: 12_000_000)
+    try rejects("strict FIFO acknowledge still rejects out-of-order") {
+        _ = try cw.acknowledge(timestampUs: 10000, at: 13_000_000)
+    }
+}
+
+func testUDPMediaHostSenderLoopback() throws {
+    let sessID = Data(repeating: 0xab, count: 16)
+    let clientFd = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+    guard clientFd >= 0 else { throw TestFailure.expectation("client UDP socket failed") }
+    defer { Darwin.close(clientFd) }
+    let flags = Darwin.fcntl(clientFd, F_GETFL, 0)
+    _ = Darwin.fcntl(clientFd, F_SETFL, flags | O_NONBLOCK)
+    var recvBuf: Int32 = 262_144
+    _ = Darwin.setsockopt(clientFd, SOL_SOCKET, SO_RCVBUF, &recvBuf, socklen_t(MemoryLayout<Int32>.size))
+    var bindAddr = sockaddr_in()
+    bindAddr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    bindAddr.sin_family = sa_family_t(AF_INET)
+    bindAddr.sin_port = 0
+    bindAddr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+    let brc = withUnsafePointer(to: &bindAddr) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+            Darwin.bind(clientFd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+        }
+    }
+    guard brc == 0 else { throw TestFailure.expectation("client UDP bind failed") }
+
+    let confirmedSem = DispatchSemaphore(value: 0)
+    let ackSem = DispatchSemaphore(value: 0)
+    let vsyncSem = DispatchSemaphore(value: 0)
+    let lock = NSLock()
+    var confirmedPort: UInt16 = 0
+    var receivedAck: UInt64 = 0
+    var receivedVSync: (UInt32, UInt32)?
+    var receivedInputs: [String] = []
+
+    let sender = try UDPMediaHostSender(
+        secret: secret, sessionID: sessID, expectedPeer: .ipv4([127, 0, 0, 1]), preferredPort: 0
+    ) { port in
+        lock.withLock { confirmedPort = port }
+        confirmedSem.signal()
+    }
+    defer { sender.close() }
+    sender.enableV2(caps: UDPMediaV2Control.capMacHostBase)
+    sender.setOptions(addParity: true, paceBatches: false)
+    sender.setTargetBitrate(16_000_000)
+    sender.setHandlers(
+        onDecodedAck: { ts in
+            lock.withLock { receivedAck = ts }
+            ackSem.signal()
+        },
+        onVSync: { lead, period in
+            lock.withLock { receivedVSync = (lead, period) }
+            vsyncSem.signal()
+        },
+        onInput: { _, msg in
+            lock.withLock { receivedInputs.append("\(msg.kind):\(msg.seq)") }
+        }
+    )
+
+    var hostAddr = sockaddr_in()
+    hostAddr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    hostAddr.sin_family = sa_family_t(AF_INET)
+    hostAddr.sin_port = sender.localPort.bigEndian
+    hostAddr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+
+    func sendRaw(_ wire: Data) {
+        _ = wire.withUnsafeBytes { raw in
+            withUnsafePointer(to: &hostAddr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    Darwin.sendto(clientFd, raw.baseAddress, raw.count, 0, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+        }
+    }
+
+    func recvOne(timeoutMs: Int) -> Data? {
+        let deadline = DispatchTime.now().uptimeNanoseconds + UInt64(timeoutMs) * 1_000_000
+        var buf = [UInt8](repeating: 0, count: 1400)
+        while DispatchTime.now().uptimeNanoseconds < deadline {
+            let n = buf.withUnsafeMutableBytes { raw in
+                Darwin.recv(clientFd, raw.baseAddress, raw.count, 0)
+            }
+            if n > 0 { return Data(buf[0..<n]) }
+            usleep(500)
+        }
+        return nil
+    }
+
+    var clientSealer = try UDPMediaCodec.Sealer(secret: secret, sessionID: sessID, direction: .viewerToHost)
+    var clientOpener = try UDPMediaCodec.Opener(secret: secret, sessionID: sessID, direction: .hostToViewer, permitsParity: true)
+
+    // 1. Probe handshake
+    let probe = try clientSealer.seal(frameID: UDPMediaCodec.probeFrameID, payload: sessID, addParity: false)[0]
+    sendRaw(probe)
+    try expect(confirmedSem.wait(timeout: .now() + .seconds(2)) == .success, "UDP probe not confirmed")
+    try expect(lock.withLock({ confirmedPort > 0 }) && sender.isConfirmed, "confirmed state invalid")
+
+    // 2. Ping echo
+    let pingPayload = Data([0, 1, 2, 3, 4, 5, 6, 7])
+    let pingWire = try clientSealer.seal(frameID: UDPMediaCodec.pingFrameID, payload: pingPayload, addParity: false)[0]
+    sendRaw(pingWire)
+    guard let pongWire = recvOne(timeoutMs: 1000) else { throw TestFailure.expectation("missing ping echo") }
+    let pongFrag = try clientOpener.open(pongWire)
+    try expect(pongFrag.frameID == UDPMediaCodec.pingFrameID && pongFrag.payload == pingPayload, "ping echo mismatch")
+
+    // 3. sendFrameV2 RS-FEC recovery (drop 2 data shards)
+    let keyPayload = Data((0..<12_000).map { UInt8(($0 &* 29 + 7) & 0xff) })
+    let kfResult = sender.sendFrameV2(gopID: 1, frameIndex: 0, rawPacket: keyPayload, isKeyframe: true)
+    guard case .sent(let kfDg, _) = kfResult else { throw TestFailure.expectation("sendFrameV2 keyframe failed") }
+    var kfFrags: [UDPMediaCodec.Fragment] = []
+    for _ in 0..<kfDg {
+        guard let wire = recvOne(timeoutMs: 1000) else { throw TestFailure.expectation("missing keyframe datagram") }
+        kfFrags.append(try clientOpener.open(wire))
+    }
+    var kfReasm = UDPMediaCodec.Reassembler()
+    var kfAssembled: Data?
+    var kfNow: UInt64 = 1_000_000
+    for frag in kfFrags where frag.index != 1 && frag.index != 4 {
+        kfNow += 1_000
+        if let out = try kfReasm.assemble(frag, at: kfNow) {
+            kfAssembled = out
+            break
+        }
+    }
+    try expect(kfAssembled == keyPayload && kfReasm.lastParityRecoveryFrameID != nil, "RS-FEC recovery failed on loopback")
+
+    // 4. Over-the-wire NACK/RTX recovery (drop parityCount + 1 data shards, NACK 1 shard)
+    let pPayload = Data((0..<18_000).map { UInt8(($0 &* 13 + 3) & 0xff) })
+    let pResult = sender.sendFrameV2(gopID: 1, frameIndex: 1, rawPacket: pPayload, isKeyframe: false)
+    guard case .sent(let pDg, _) = pResult else { throw TestFailure.expectation("sendFrameV2 P-frame failed") }
+    var pFrags: [UDPMediaCodec.Fragment] = []
+    for _ in 0..<pDg {
+        guard let wire = recvOne(timeoutMs: 1000) else { throw TestFailure.expectation("missing P-frame datagram") }
+        pFrags.append(try clientOpener.open(wire))
+    }
+    let pc = pFrags[0].parityCount
+    let dropCount = pc + 1
+    var pReasm = UDPMediaCodec.Reassembler()
+    var pAssembled: Data?
+    var pNow: UInt64 = 2_000_000
+    for frag in pFrags where frag.index >= dropCount {
+        pNow += 1_000
+        if let out = try pReasm.assemble(frag, at: pNow) { pAssembled = out }
+    }
+    try expect(pAssembled == nil, "frame should be incomplete before NACK/RTX")
+    let pFID = UDPMediaCodec.makeFrameID(gopID: 1, pIndex: 1)
+    let nackPayload = try UDPMediaCodec.encodeNACK(frameID: pFID, missingIndices: [0])
+    let nackWire = try clientSealer.seal(frameID: UDPMediaCodec.nackFrameID, payload: nackPayload, addParity: false)[0]
+    sendRaw(nackWire)
+    guard let rtxWire = recvOne(timeoutMs: 1000) else { throw TestFailure.expectation("missing RTX datagram") }
+    let rtxFrag = try clientOpener.open(rtxWire)
+    try expect((rtxFrag.flags & UDPMediaCodec.flagRTX) != 0 && rtxFrag.index == 0, "RTX flag or index mismatch")
+    let recovered = try pReasm.assemble(rtxFrag, at: pNow + 1_000)
+    try expect(recovered == pPayload && pReasm.lastRTXRecoveryFrameID == pFID, "over-the-wire NACK/RTX recovery failed")
+
+    // 5. UDP ACK, VSync hint, and fail-closed input whitelist
+    var ackBytes = Data(count: 8)
+    let expectedAck: UInt64 = 42_000
+    for i in 0..<8 { ackBytes[i] = UInt8((expectedAck >> UInt64((7 - i) * 8)) & 0xff) }
+    sendRaw(try clientSealer.seal(frameID: UDPMediaCodec.ackFrameID, payload: ackBytes, addParity: false)[0])
+    try expect(ackSem.wait(timeout: .now() + .seconds(2)) == .success && lock.withLock({ receivedAck == expectedAck }), "UDP ACK failed")
+
+    let vsyncPayload = try UDPMediaCodec.encodeVSync(arrivalToVsyncUs: 4166, periodUs: 16667)
+    sendRaw(try clientSealer.seal(frameID: UDPMediaCodec.vsyncFrameID, payload: vsyncPayload, addParity: false)[0])
+    try expect(vsyncSem.wait(timeout: .now() + .seconds(2)) == .success, "UDP VSync failed")
+    try expect(lock.withLock({ receivedVSync?.0 == 4166 && receivedVSync?.1 == 16667 }), "UDP VSync values mismatch")
+
+    let enc = JSONEncoder()
+    let inputs: [InputMessage] = [
+        InputMessage(kind: "relativeMove", seq: 1, dx: 4, dy: -2),
+        InputMessage(kind: "scroll", seq: 2, dx: 0, dy: 12),
+        InputMessage(kind: "move", seq: 5, x: 0.5, y: 0.5),
+        InputMessage(kind: "move", seq: 3, x: 0.1, y: 0.1), // stale -> rejected
+        InputMessage(kind: "keyDown", seq: 6, keyCode: 0), // forbidden -> rejected
+        InputMessage(kind: "down", seq: 7, x: 0.5, y: 0.5, button: 0), // forbidden -> rejected
+        InputMessage(kind: "releaseAll", seq: 8), // forbidden -> rejected
+    ]
+    for msg in inputs {
+        let data = try enc.encode(msg)
+        sendRaw(try clientSealer.seal(frameID: UDPMediaCodec.inputFrameID, payload: data, addParity: false)[0])
+    }
+    usleep(80_000)
+    let gotInputs = lock.withLock { receivedInputs }
+    try expect(gotInputs == ["relativeMove:1", "scroll:2", "move:5"], "UDP input whitelist mismatch: \(gotInputs)")
+    let v2Stats = sender.drainV2Stats()
+    try expect(v2Stats.rtxSent >= 1 && v2Stats.nackRecv >= 1, "RTX/NACK stats mismatch")
+}
+
 var tests: [(String, () throws -> Void)] = [
     ("Handshake authentication", testHandshake),
     ("AEAD direction and sequence", testCipher),
@@ -1465,6 +1829,11 @@ var tests: [(String, () throws -> Void)] = [
     ("Relative mouse control and coalescing", testRelativeMouseControlAndCoalescing),
     ("v1.8 UDP FEC, audio, and gamepad protocols", testV18ProtocolsAndUDPMediaCodec),
     ("Transport v2 (8RU2, 8RDG v2, RS-FEC, NACK/RTX)", testTransportV2AndRSFEC),
+    ("UDP v2 parity schedule and micro-pacing", testUDPMediaV2ParityAndPacing),
+    ("UDP RTX cache bounds and eviction", testUDPRTXCache),
+    ("VSync PLL and 120->60 capture phase gate", testVSyncPLLAndPhaseGate),
+    ("VideoCreditWindow loss-tolerant extensions", testCreditWindowLossTolerant),
+    ("UDPMediaHostSender real loopback (FEC, NACK/RTX, ACK, VSync, input)", testUDPMediaHostSenderLoopback),
 ]
 
 guard CommandLine.arguments.dropFirst().allSatisfy({ $0 == "--network" }) else {
@@ -1494,7 +1863,7 @@ for (name, test) in tests {
     } catch TestFailure.expectation(let message) {
         print("FAIL \(name): \(message)")
     } catch {
-        print("FAIL \(name): unexpected error type \(type(of: error))")
+        print("FAIL \(name): unexpected error \(error)")
     }
 }
 print("\(passed)/\(tests.count) passed")
