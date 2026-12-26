@@ -83,7 +83,7 @@ func mapWindowsCursorKind(hCursor uintptr) LocalCursorKind {
 	}
 }
 
-func QueryWindowsCursor(srcW, srcH int) (x, y float32, kind LocalCursorKind, visible, ok bool) {
+func QueryWindowsCursor(originX, originY, srcW, srcH int) (x, y float32, kind LocalCursorKind, visible, ok bool) {
 	if srcW <= 0 || srcH <= 0 || procGetCursorInfo.Find() != nil {
 		return 0, 0, CursorArrow, false, false
 	}
@@ -103,8 +103,8 @@ func QueryWindowsCursor(srcW, srcH int) (x, y float32, kind LocalCursorKind, vis
 		}
 	}
 	visible = !isCursorLockedByGame(ci.flags, ci.hCursor, clipW, clipH, hasClip)
-	fx := float32(ci.ptX) / float32(srcW)
-	fy := float32(ci.ptY) / float32(srcH)
+	fx := float32(ci.ptX-int32(originX)) / float32(srcW)
+	fy := float32(ci.ptY-int32(originY)) / float32(srcH)
 	if fx < 0 {
 		fx = 0
 	} else if fx > 1 {

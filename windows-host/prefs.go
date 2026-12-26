@@ -17,8 +17,10 @@ type HostPreferences struct {
 	Quality     string `json:"quality,omitempty"`
 	FPS         int    `json:"fps,omitempty"`
 	Codec       string `json:"codec,omitempty"`
-	LowPing     bool   `json:"lowPing,omitempty"`
-	BitrateMbps int    `json:"bitrateMbps,omitempty"`
+	LowPing      bool   `json:"lowPing,omitempty"`
+	BitrateMbps  int    `json:"bitrateMbps,omitempty"`
+	DisplayIndex int    `json:"displayIndex,omitempty"`
+	MatchDisplay bool   `json:"matchDisplay,omitempty"`
 }
 
 func hostPreferencesPath() string {
@@ -69,6 +71,9 @@ func LoadHostPreferences() HostPreferences {
 	if loaded.BitrateMbps != 0 && (loaded.BitrateMbps < 2 || loaded.BitrateMbps > 48) {
 		loaded.BitrateMbps = 0
 	}
+	if loaded.DisplayIndex < 0 || loaded.DisplayIndex >= 16 {
+		loaded.DisplayIndex = 0
+	}
 	return loaded
 }
 
@@ -98,6 +103,9 @@ func SaveHostPreferences(p HostPreferences) {
 	}
 	if p.BitrateMbps != 0 && (p.BitrateMbps < 2 || p.BitrateMbps > 48) {
 		p.BitrateMbps = 0
+	}
+	if p.DisplayIndex < 0 || p.DisplayIndex >= 16 {
+		p.DisplayIndex = 0
 	}
 	data, err := json.Marshal(p)
 	if err != nil {

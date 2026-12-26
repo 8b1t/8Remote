@@ -429,3 +429,19 @@ func TestInputEngineScrollNotchesAndMovePersistence(t *testing.T) {
 		t.Fatalf("scroll remainders not cleared by releaseAll: x=%v y=%v", e.scrollRemX, e.scrollRemY)
 	}
 }
+
+func TestInputEngineMultiMonitorVirtualDesktopMapping(t *testing.T) {
+	e := newInputEngine(testScanCode)
+	// Primary 3440x1440 at (0,0), virtual iPad display 2360x1640 at (3440,0) -> total width 5800, height 1640.
+	e.setDisplayBounds(
+		desktopRect{left: 3440, top: 0, width: 2360, height: 1640},
+		desktopRect{left: 0, top: 0, width: 5800, height: 1640},
+	)
+	got := e.apply(InputMessage{Kind: "move", X: f64Ptr(0.5), Y: f64Ptr(0.5)})
+	wantX := normToAbs((3440.0 + 1180.0) / 5800.0)
+	wantY := normToAbs(0.5)
+	want := []inputOp{{inputType: inputMouse, dx: wantX, dy: wantY, flags: mouseEventMove | mouseEventAbsolute | mouseEventVirtualDesk}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("multi-monitor move = %+v, want %+v", got, want)
+	}
+}

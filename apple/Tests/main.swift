@@ -1268,14 +1268,14 @@ func testV18ProtocolsAndUDPMediaCodec() throws {
         hostGapMaxMs: 20.5, ackRttMs: 7.2, out: 2, brMbps: 11.5,
         udp: true, gpuPrio: true, noNew: 1, idrSent: 2, idrSkip: 1,
         udpPkts: 120, udpMaxDg: 16, maxKB: 48,
-        allowIn: true, keysRx: 4, inErr: 1
+        allowIn: true, keysRx: 4, inErr: 1, dispHz: 60.0, vblankLock: true
     )
     let teleKbEncoded = try HostTelemetryControl.sample(teleKbSample).encode()
     try expect(teleKbEncoded.count <= HostTelemetryControl.maximumBytes, "8RTM kb sample exceeded bound")
     try expect(HostTelemetryControl.matches(teleKbEncoded) && (try HostTelemetryControl.decode(teleKbEncoded)) == .sample(teleKbSample), "8RTM kb sample round trip differs")
     let legacyTeleWire = Data([0x38, 0x52, 0x54, 0x4d, 1, 2]) + Data(#"{"v":1,"seq":1,"fps":60,"capAvgMs":1,"capMaxMs":2,"encAvgMs":1,"encMaxMs":2,"sendMaxMs":1,"creditWaitMaxMs":0,"hostGapMaxMs":16,"ackRttMs":5,"out":1,"brMbps":12,"udp":true,"gpuPrio":true,"noNew":0,"idrSent":0,"idrSkip":0,"udpPkts":10,"udpMaxDg":2,"maxKB":20}"#.utf8)
     if case .sample(let legacyTele) = try HostTelemetryControl.decode(legacyTeleWire) {
-        try expect(legacyTele.allowIn == nil && legacyTele.keysRx == nil && legacyTele.inErr == nil, "8RTM legacy defaults differ")
+        try expect(legacyTele.allowIn == nil && legacyTele.keysRx == nil && legacyTele.inErr == nil && legacyTele.dispHz == nil && legacyTele.vblankLock == nil, "8RTM legacy defaults differ")
     } else {
         try expect(false, "8RTM legacy sample decode failed")
     }
@@ -1283,6 +1283,15 @@ func testV18ProtocolsAndUDPMediaCodec() throws {
     try rejects("accepts oversized 8RTM sample") { _ = try HostTelemetryControl.decode(badTeleOversized) }
     try rejects("accepts invalid 8RTM version") { _ = try HostTelemetryControl.decode(Data([0x38, 0x52, 0x54, 0x4d, 1, 2]) + Data(#"{"v":2}"#.utf8)) }
     try rejects("accepts malformed 8RTM request") { _ = try HostTelemetryControl.decode(Data([0x38, 0x52, 0x54, 0x4d, 1, 1, 0])) }
+
+    let dp = DisplayProfileControl.profile(width: 2360, height: 1640, refreshHz: 60, flags: 1)
+    let dpEncoded = try dp.encode()
+    try expect(dpEncoded.count == 14 && DisplayProfileControl.matches(dpEncoded) && (try DisplayProfileControl.decode(dpEncoded)) == dp, "8RDP profile round trip differs")
+    let dpAck = try DisplayProfileControl.accepted.encode()
+    try expect(DisplayProfileControl.matches(dpAck) && (try DisplayProfileControl.decode(dpAck)) == .accepted, "8RDP accepted round trip differs")
+    try rejects("accepts invalid 8RDP width") { _ = try DisplayProfileControl.profile(width: 100, height: 1640, refreshHz: 60, flags: 1).encode() }
+    try rejects("accepts invalid 8RDP refresh") { _ = try DisplayProfileControl.profile(width: 2360, height: 1640, refreshHz: 300, flags: 1).encode() }
+    try rejects("accepts truncated 8RDP") { _ = try DisplayProfileControl.decode(dpEncoded.prefix(13)) }
 }
 
 var tests: [(String, () throws -> Void)] = [

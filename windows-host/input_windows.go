@@ -119,6 +119,31 @@ func (w *WindowsInput) ReleaseAll() {
 	sendInputOps(ops)
 }
 
+const (
+	smXVirtualScreen  = 76
+	smYVirtualScreen  = 77
+	smCXVirtualScreen = 78
+	smCYVirtualScreen = 79
+)
+
+func (w *WindowsInput) SetDisplayBounds(left, top, width, height int) {
+	vl, _, _ := procGetSystemMetrics.Call(smXVirtualScreen)
+	vt, _, _ := procGetSystemMetrics.Call(smYVirtualScreen)
+	vw, _, _ := procGetSystemMetrics.Call(smCXVirtualScreen)
+	vh, _, _ := procGetSystemMetrics.Call(smCYVirtualScreen)
+	disp := desktopRect{left: left, top: top, width: width, height: height}
+	virt := desktopRect{left: int(int32(vl)), top: int(int32(vt)), width: int(int32(vw)), height: int(int32(vh))}
+	w.mu.Lock()
+	w.engine.setDisplayBounds(disp, virt)
+	w.mu.Unlock()
+}
+
+func (w *WindowsInput) ResetDisplayBounds() {
+	w.mu.Lock()
+	w.engine.setDisplayBounds(desktopRect{}, desktopRect{})
+	w.mu.Unlock()
+}
+
 func (w *WindowsInput) SendInputErrors() uint64 {
 	return sendInputErrCount.Load()
 }

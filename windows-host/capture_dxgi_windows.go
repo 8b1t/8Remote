@@ -105,8 +105,12 @@ var (
 )
 
 type DXGICapturer struct {
-	srcW, srcH int
-	dstW, dstH int
+	srcW, srcH  int
+	dstW, dstH  int
+	originX     int
+	originY     int
+	deviceName  string
+	displayHz   float64
 
 	device     unsafe.Pointer
 	context    unsafe.Pointer
@@ -141,6 +145,10 @@ type DXGICapturer struct {
 }
 
 func NewDXGICapturer(maxW, maxH int) (*DXGICapturer, error) {
+	return NewDXGICapturerForDisplay(0, maxW, maxH)
+}
+
+func NewDXGICapturerForDisplay(displayIndex, maxW, maxH int) (*DXGICapturer, error) {
 	if err := procD3D11CreateDevice.Find(); err != nil {
 		return nil, fmt.Errorf("d3d11.dll unavailable: %w", err)
 	}
@@ -148,11 +156,45 @@ func NewDXGICapturer(maxW, maxH int) (*DXGICapturer, error) {
 	c := &DXGICapturer{}
 	cleanup := func() { c.Close() }
 
+	outputs := enumDXGIOutputsOrdered(true)
+	var selectedAdapter, selectedOutput unsafe.Pointer
+	var selectedInfo DisplayInfo
+	if len(outputs) > 0 {
+		pick := displayIndex
+		if pick < 0 || pick >= len(outputs) {
+			pick = 0
+		}
+		for i, entry := range outputs {
+			if i == pick {
+				selectedAdapter = entry.adapter
+				selectedOutput = entry.output
+				selectedInfo = entry.info
+			} else {
+				comRelease(entry.output)
+				comRelease(entry.adapter)
+			}
+		}
+		defer func() {
+			if selectedOutput != nil {
+				comRelease(selectedOutput)
+			}
+			if selectedAdapter != nil {
+				comRelease(selectedAdapter)
+			}
+		}()
+	}
+
+	// CRITICAL: When passing an explicit IDXGIAdapter*, D3D_DRIVER_TYPE must be 0 (UNKNOWN), not HARDWARE.
+	driverType := uintptr(d3dDriverTypeHardware)
+	if selectedAdapter != nil {
+		driverType = 0
+	}
+
 	var device, ctx unsafe.Pointer
 	var featureLevel uint32
 	hr, _, _ := procD3D11CreateDevice.Call(
-		0, // default adapter
-		d3dDriverTypeHardware,
+		uintptr(selectedAdapter),
+		driverType,
 		0, // no software rasterizer
 		d3d11CreateDeviceBGRADefine|d3d11CreateDeviceVideoSupport,
 		0, // default feature levels
@@ -165,8 +207,8 @@ func NewDXGICapturer(maxW, maxH int) (*DXGICapturer, error) {
 	if hrFailed(hr) || device == nil || ctx == nil {
 		// Retry without video support flag for CPU NV12 fallback compatibility.
 		hr, _, _ = procD3D11CreateDevice.Call(
-			0,
-			d3dDriverTypeHardware,
+			uintptr(selectedAdapter),
+			driverType,
 			0,
 			d3d11CreateDeviceBGRADefine,
 			0,
@@ -219,21 +261,25 @@ func NewDXGICapturer(maxW, maxH int) (*DXGICapturer, error) {
 		hostLogf("DXGI GPU thread priority +7 unavailable (hr=0x%08x; using default GPU priority)", uint32(hrPrio))
 	}
 
-	var adapter unsafe.Pointer
-	hr, _, _ = syscall.SyscallN(comSlot(dxgiDev, 7), uintptr(dxgiDev), uintptr(unsafe.Pointer(&adapter))) // GetAdapter
-	if hrFailed(hr) || adapter == nil {
-		cleanup()
-		return nil, fmt.Errorf("IDXGIDevice::GetAdapter failed: 0x%08x", uint32(hr))
-	}
-	defer comRelease(adapter)
-
 	var output unsafe.Pointer
-	hr, _, _ = syscall.SyscallN(comSlot(adapter, 7), uintptr(adapter), 0, uintptr(unsafe.Pointer(&output))) // EnumOutputs(0)
-	if hrFailed(hr) || output == nil {
-		cleanup()
-		return nil, fmt.Errorf("IDXGIAdapter::EnumOutputs(0) failed: 0x%08x", uint32(hr))
+	if selectedOutput != nil {
+		output = selectedOutput
+	} else {
+		var adapter unsafe.Pointer
+		hr, _, _ = syscall.SyscallN(comSlot(dxgiDev, 7), uintptr(dxgiDev), uintptr(unsafe.Pointer(&adapter))) // GetAdapter
+		if hrFailed(hr) || adapter == nil {
+			cleanup()
+			return nil, fmt.Errorf("IDXGIDevice::GetAdapter failed: 0x%08x", uint32(hr))
+		}
+		defer comRelease(adapter)
+
+		hr, _, _ = syscall.SyscallN(comSlot(adapter, 7), uintptr(adapter), 0, uintptr(unsafe.Pointer(&output))) // EnumOutputs(0)
+		if hrFailed(hr) || output == nil {
+			cleanup()
+			return nil, fmt.Errorf("IDXGIAdapter::EnumOutputs(0) failed: 0x%08x", uint32(hr))
+		}
+		defer comRelease(output)
 	}
-	defer comRelease(output)
 
 	var output1 unsafe.Pointer
 	hr, _, _ = syscall.SyscallN(
@@ -247,6 +293,9 @@ func NewDXGICapturer(maxW, maxH int) (*DXGICapturer, error) {
 		return nil, fmt.Errorf("QueryInterface(IDXGIOutput1) failed: 0x%08x", uint32(hr))
 	}
 	c.output1 = output1
+	c.originX = selectedInfo.Left
+	c.originY = selectedInfo.Top
+	c.deviceName = selectedInfo.DeviceName
 
 	if err := c.createDuplication(); err != nil {
 		cleanup()
@@ -258,6 +307,11 @@ func NewDXGICapturer(maxW, maxH int) (*DXGICapturer, error) {
 	if desc.rotation > dxgiRotationMaxOK {
 		cleanup()
 		return nil, fmt.Errorf("unsupported display rotation %d for DXGI duplication", desc.rotation)
+	}
+	if desc.modeDesc.refreshDen > 0 && desc.modeDesc.refreshNum > 0 {
+		c.displayHz = float64(desc.modeDesc.refreshNum) / float64(desc.modeDesc.refreshDen)
+	} else if cur, ok := queryCurrentDisplayMode(c.deviceName); ok && cur.RefreshHz > 0 {
+		c.displayHz = float64(cur.RefreshHz)
 	}
 	srcW := int(desc.modeDesc.width)
 	srcH := int(desc.modeDesc.height)
@@ -353,9 +407,11 @@ func (c *DXGICapturer) ensureStagingTexture(desc d3d11Texture2DDesc) error {
 	return nil
 }
 
-func (c *DXGICapturer) Size() (int, int)       { return c.dstW, c.dstH }
-func (c *DXGICapturer) SourceSize() (int, int) { return c.srcW, c.srcH }
-func (c *DXGICapturer) GPUPriorityRaised() bool { return c.gpuPriorityRaised }
+func (c *DXGICapturer) Size() (int, int)          { return c.dstW, c.dstH }
+func (c *DXGICapturer) SourceSize() (int, int)    { return c.srcW, c.srcH }
+func (c *DXGICapturer) DesktopOrigin() (int, int) { return c.originX, c.originY }
+func (c *DXGICapturer) DisplayHz() float64        { return c.displayHz }
+func (c *DXGICapturer) GPUPriorityRaised() bool   { return c.gpuPriorityRaised }
 func (c *DXGICapturer) BackendName() string {
 	if c.gpuProc != nil {
 		return "DXGI Zero-Copy GPU"
@@ -395,7 +451,7 @@ func (c *DXGICapturer) maybeEmitCursor() {
 		return
 	}
 	c.lastCursorPoll = time.Now()
-	x, y, kind, vis, ok := QueryWindowsCursor(c.srcW, c.srcH)
+	x, y, kind, vis, ok := QueryWindowsCursor(c.originX, c.originY, c.srcW, c.srcH)
 	if !ok {
 		return
 	}

@@ -43,6 +43,9 @@ type HostStatusSnapshot struct {
 	Reusable            bool
 	LowPing             bool
 	BitrateOverrideMbps int
+	Displays            []DisplayInfo
+	DisplayIndex        int
+	MatchDisplay        bool
 	PairingNotice       string
 	InviteURL        string
 	QRMatrix         [][]bool
@@ -118,7 +121,7 @@ func inferQualityKey(maxW, maxH int) string {
 		return "720p"
 	case maxW <= 1920 && maxH <= 1080:
 		return "1080p"
-	case maxW <= 2360 && maxH <= 1534:
+	case maxW <= 2360 && maxH <= 1640:
 		return "ipad"
 	case maxW <= 2560 && maxH <= 1440:
 		return "1440p"
@@ -159,6 +162,11 @@ func NewHostController(cfg HostConfig, onChange func()) *HostController {
 	if initTCPPort <= 0 {
 		initTCPPort = 48732
 	}
+	displays := EnumWindowsDisplays()
+	dispIdx := cfg.DisplayIndex
+	if dispIdx < 0 || (len(displays) > 0 && dispIdx >= len(displays)) {
+		dispIdx = 0
+	}
 	c := &HostController{
 		baseCfg:      cfg,
 		onChange:     onChange,
@@ -190,6 +198,9 @@ func NewHostController(cfg HostConfig, onChange func()) *HostController {
 			Reusable:            cfg.Reusable && cfg.RelayAddress == "",
 			LowPing:             cfg.LowPing,
 			BitrateOverrideMbps: bitrateOverride,
+			Displays:            displays,
+			DisplayIndex:        dispIdx,
+			MatchDisplay:        cfg.MatchDisplay,
 			LogPath:             hostLogPath(),
 		},
 	}
@@ -297,16 +308,18 @@ func (c *HostController) persistPrefsLocked() {
 		return
 	}
 	p := HostPreferences{
-		Reusable:    c.snap.Reusable,
-		KeepAwake:   c.snap.KeepAwake,
-		AllowPublic: c.allowPublic,
-		PublicHost:  c.publicHost,
-		UDPPort:     c.udpPort,
-		Quality:     c.snap.Quality,
-		FPS:         c.snap.FPS,
-		Codec:       c.snap.Codec,
-		LowPing:     c.snap.LowPing,
-		BitrateMbps: c.snap.BitrateOverrideMbps,
+		Reusable:     c.snap.Reusable,
+		KeepAwake:    c.snap.KeepAwake,
+		AllowPublic:  c.allowPublic,
+		PublicHost:   c.publicHost,
+		UDPPort:      c.udpPort,
+		Quality:      c.snap.Quality,
+		FPS:          c.snap.FPS,
+		Codec:        c.snap.Codec,
+		LowPing:      c.snap.LowPing,
+		BitrateMbps:  c.snap.BitrateOverrideMbps,
+		DisplayIndex: c.snap.DisplayIndex,
+		MatchDisplay: c.snap.MatchDisplay,
 	}
 	go SaveHostPreferences(p)
 }
@@ -511,6 +524,36 @@ func (c *HostController) SetLowPing(enabled bool) {
 	c.notify()
 }
 
+func (c *HostController) SetMatchDisplay(enabled bool) {
+	c.mu.Lock()
+	if c.snap.IsSharing() {
+		c.mu.Unlock()
+		return
+	}
+	c.snap.MatchDisplay = enabled
+	c.persistPrefsLocked()
+	c.mu.Unlock()
+	c.notify()
+}
+
+func (c *HostController) CycleDisplay() {
+	displays := EnumWindowsDisplays()
+	c.mu.Lock()
+	if c.snap.IsSharing() {
+		c.mu.Unlock()
+		return
+	}
+	c.snap.Displays = displays
+	if len(displays) > 0 {
+		c.snap.DisplayIndex = (c.snap.DisplayIndex + 1) % len(displays)
+	} else {
+		c.snap.DisplayIndex = 0
+	}
+	c.persistPrefsLocked()
+	c.mu.Unlock()
+	c.notify()
+}
+
 func (c *HostController) SetBitrateMbps(mbps int) {
 	if mbps != 0 && (mbps < 2 || mbps > 48) {
 		return
@@ -554,10 +597,15 @@ func (c *HostController) SwitchAddressMode() {
 }
 
 func (c *HostController) Start() {
+	displays := EnumWindowsDisplays()
 	c.mu.Lock()
 	if c.snap.IsSharing() {
 		c.mu.Unlock()
 		return
+	}
+	c.snap.Displays = displays
+	if len(displays) > 0 && c.snap.DisplayIndex >= len(displays) {
+		c.snap.DisplayIndex = 0
 	}
 	c.runGen++
 	gen := c.runGen
@@ -582,11 +630,14 @@ func (c *HostController) Start() {
 	cfg := c.baseCfg
 	cfg.MaxWidth = maxW
 	cfg.MaxHeight = maxH
+	cfg.Quality = qKey
 	cfg.FPS = fps
 	cfg.Codec = c.snap.Codec
 	cfg.ForceH264 = (c.snap.Codec == "h264")
 	cfg.LowPing = c.snap.LowPing
 	cfg.BitrateOverrideMbps = c.snap.BitrateOverrideMbps
+	cfg.DisplayIndex = c.snap.DisplayIndex
+	cfg.MatchDisplay = c.snap.MatchDisplay
 	cfg.Bitrate = bitrate
 	cfg.AllowPublic = c.allowPublic && c.baseCfg.RelayAddress == ""
 	cfg.UDPPort = c.udpPort
@@ -1107,6 +1158,7 @@ func (c *HostController) finishError(gen uint64, msg string) {
 func (c *HostController) Stop() {
 	c.allowInput.Store(false)
 	c.input.ReleaseAll()
+	RestoreAnyMatchedDisplay()
 	c.mu.Lock()
 	c.runGen++
 	ln := c.activeLn

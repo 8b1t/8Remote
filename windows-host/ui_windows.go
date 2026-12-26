@@ -469,6 +469,10 @@ func (a *guiApp) handleClick(hwnd uintptr, ctl uiControlID) {
 		a.ctrl.SetAllowPublic(!a.ctrl.Snapshot().AllowPublic)
 	case ctlToggleLowPing:
 		a.ctrl.SetLowPing(!a.ctrl.Snapshot().LowPing)
+	case ctlToggleMatchDisplay:
+		a.ctrl.SetMatchDisplay(!a.ctrl.Snapshot().MatchDisplay)
+	case ctlCycleDisplay:
+		a.ctrl.CycleDisplay()
 	case ctlPastePublicIP:
 		raw := getTextFromClipboard(hwnd)
 		if a.ctrl.SetPublicHost(raw) {

@@ -235,15 +235,18 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 		}
 	}()
 
-	capturer, err := NewBestCapturer(cfg.MaxWidth, cfg.MaxHeight, cfg.ForceGDI)
-	if err != nil {
-		hostLogf("Screen capture init failed: %v", err)
-		ch.Close("screen capture failed: " + err.Error())
-		return
-	}
-	srcW, srcH := capturer.SourceSize()
-	w, h := capturer.Size()
-	dxgiCap, isDXGI := capturer.(*DXGICapturer)
+	// Register display restore BEFORE capturer close so LIFO closes DXGI first, then restores mode.
+	var restoreDisplay func()
+	defer func() {
+		if restoreDisplay != nil {
+			restoreDisplay()
+		}
+	}()
+
+	var capturer DesktopCapturer
+	var dxgiCap *DXGICapturer
+	var isDXGI bool
+	var srcW, srcH, w, h int
 	var capMu sync.Mutex
 	defer func() {
 		capMu.Lock()
@@ -315,6 +318,9 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 
 	var wantHEVC, wantCursor, wantUDP, wantUDPInput, wantAudio, wantTelemetry atomic.Bool
 	hevcArrivedCh := make(chan struct{}, 1)
+	var profileMu sync.Mutex
+	var viewerProfile ViewerDisplayProfile
+	var hasViewerProfile bool
 	var audioMuted atomic.Bool
 	var audioAccepted atomic.Bool
 	var firstKeyframeSent atomic.Bool
@@ -576,6 +582,14 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 			OnTelemetryReq: func() {
 				wantTelemetry.Store(true)
 			},
+			OnDisplayProfile: func(prof ViewerDisplayProfile) {
+				profileMu.Lock()
+				viewerProfile = prof
+				hasViewerProfile = true
+				profileMu.Unlock()
+				sendControl(EncodeDisplayProfileAccepted())
+				hostLogf("8RDP viewer display profile: %dx%d @ %dHz", prof.Width, prof.Height, prof.RefreshHz)
+			},
 		})
 	}
 
@@ -587,12 +601,69 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 		return
 	}
 
+	profileMu.Lock()
+	profCopy, hasProfCopy := viewerProfile, hasViewerProfile
+	profileMu.Unlock()
+	effectiveFPS := effectiveStreamFPS(cfg.FPS, cfg.MatchDisplay, profCopy, hasProfCopy)
+	effectiveMaxW, effectiveMaxH := effectiveCaptureBounds(cfg.Quality, cfg.MaxWidth, cfg.MaxHeight, profCopy, hasProfCopy)
+
+	if cfg.MatchDisplay {
+		displays := EnumWindowsDisplays()
+		if len(displays) > 0 {
+			pick := cfg.DisplayIndex
+			if pick < 0 || pick >= len(displays) {
+				pick = 0
+			}
+			disp := displays[pick]
+			allowResChange := normalizeQualityKey(cfg.Quality) == "ipad" && hasProfCopy
+			var appliedMode DisplayMode
+			var changed bool
+			restoreDisplay, appliedMode, changed = applyTemporaryDisplayMode(
+				disp.DeviceName, int(profCopy.Width), int(profCopy.Height), effectiveFPS, allowResChange,
+			)
+			if changed {
+				hostLogf("Matched display %s -> %dx%d @ %dHz (auto-restores on disconnect)",
+					disp.DeviceName, appliedMode.Width, appliedMode.Height, appliedMode.RefreshHz)
+				tSettle := time.NewTimer(150 * time.Millisecond)
+				select {
+				case <-stopCh:
+					stopAndDrainTimer(tSettle)
+					return
+				case <-tSettle.C:
+				}
+			}
+		}
+	}
+
+	var capInitErr error
+	capturer, capInitErr = NewBestCapturerForDisplay(cfg.DisplayIndex, effectiveMaxW, effectiveMaxH, cfg.ForceGDI)
+	if capInitErr != nil {
+		hostLogf("Screen capture init failed: %v", capInitErr)
+		ch.Close("screen capture failed: " + capInitErr.Error())
+		return
+	}
+	srcW, srcH = capturer.SourceSize()
+	w, h = capturer.Size()
+	dxgiCap, isDXGI = capturer.(*DXGICapturer)
+	displayHz := 0.0
+	if isDXGI && dxgiCap != nil {
+		displayHz = dxgiCap.DisplayHz()
+		if cfg.SetInputDisplayBounds != nil {
+			ox, oy := dxgiCap.DesktopOrigin()
+			cfg.SetInputDisplayBounds(ox, oy, srcW, srcH)
+			defer cfg.SetInputDisplayBounds(0, 0, 0, 0)
+		}
+	}
+	pacer := newFramePacer(effectiveFPS, displayHz, isDXGI)
+	hostLogf("Frame pacing: display=%.2fHz target=%dfps vblankLocked=%v (capture max=%dx%d)",
+		displayHz, effectiveFPS, pacer.VBlankLocked(), effectiveMaxW, effectiveMaxH)
+
 	strictHEVC := false
 	buildEncoderForCapturer := func(d *DXGICapturer, dxgiOK bool, outW, outH, targetBitrate int, allowHEVC bool) (*MFH264Encoder, bool, error) {
 		var dxgiMgr unsafe.Pointer
 		gpuZC := false
 		if dxgiOK && d != nil && !cfg.ForceCPUNV12 && !cfg.ForceSW {
-			if mgr, gerr := d.EnableGPUZeroCopy(cfg.FPS); gerr == nil && mgr != nil {
+			if mgr, gerr := d.EnableGPUZeroCopy(effectiveFPS); gerr == nil && mgr != nil {
 				dxgiMgr = mgr
 				gpuZC = true
 			} else if gerr != nil {
@@ -620,7 +691,7 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 
 		var initErr error
 		for _, att := range attempts {
-			candidate, cerr := NewMFEncoder(outW, outH, cfg.FPS, targetBitrate, att.codec, cfg.Profile, att.mgr, att.sw, strictHEVC)
+			candidate, cerr := NewMFEncoder(outW, outH, effectiveFPS, targetBitrate, att.codec, cfg.Profile, att.mgr, att.sw, strictHEVC)
 			if cerr == nil {
 				if att.mgr == nil && dxgiOK && d != nil {
 					d.DisableGPUZeroCopy()
@@ -669,7 +740,7 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 	hostLogf("Screen capture ready (%s): %dx%d -> %dx%d", capturer.BackendName(), srcW, srcH, w, h)
 	streamInfo := enc.ShortSummary() + " · " + capturer.BackendName()
 	hostLogf("Media Foundation encoder ready: %s | capture=%s | streaming %dx%d @ %d fps (%d Mbps)",
-		enc.Summary(), capturer.BackendName(), w, h, cfg.FPS, cfg.Bitrate/1_000_000)
+		enc.Summary(), capturer.BackendName(), w, h, effectiveFPS, cfg.Bitrate/1_000_000)
 	if cfg.OnStreamInfo != nil {
 		cfg.OnStreamInfo(w, h, streamInfo)
 	}
@@ -887,11 +958,9 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 		senderWG.Wait()
 	}()
 
-	minInterval := streamMinInterval(cfg.FPS)
-	durationUs := uint64((time.Second / time.Duration(cfg.FPS)) / time.Microsecond)
+	durationUs := uint64((time.Second / time.Duration(effectiveFPS)) / time.Microsecond)
 	started := time.Now()
 	var lastTs uint64
-	var lastFrameStart time.Time
 	var framesEncoded uint64
 	var gotFirstPacket bool
 	var statFrames uint64
@@ -1009,7 +1078,7 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 			targetBitrate = cfg.Bitrate
 		}
 		for attempt := 1; attempt <= 8; attempt++ {
-			newCap, cerr := NewBestCapturer(cfg.MaxWidth, cfg.MaxHeight, cfg.ForceGDI)
+			newCap, cerr := NewBestCapturerForDisplay(cfg.DisplayIndex, effectiveMaxW, effectiveMaxH, cfg.ForceGDI)
 			if cerr == nil {
 				newSrcW, newSrcH := newCap.SourceSize()
 				newW, newH := newCap.Size()
@@ -1029,7 +1098,16 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 					w, h = newW, newH
 					appliedBitrate = targetBitrate
 					abrSupported = cfg.AdaptiveBitrate
-					lastFrameStart = time.Time{}
+					if newIsDXGI && newDXGI != nil {
+						displayHz = newDXGI.DisplayHz()
+						if cfg.SetInputDisplayBounds != nil {
+							ox, oy := newDXGI.DesktopOrigin()
+							cfg.SetInputDisplayBounds(ox, oy, newSrcW, newSrcH)
+						}
+					} else {
+						displayHz = 0
+					}
+					pacer = newFramePacer(effectiveFPS, displayHz, newIsDXGI)
 					if wantCursor.Load() && newIsDXGI {
 						attachLocalCursor(newDXGI)
 					}
@@ -1180,6 +1258,8 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 				AllowIn:         allowIn,
 				KeysRx:          keysRx,
 				InErr:           inErr,
+				DispHz:          round1(displayHz),
+				VBlankLock:      pacer.VBlankLocked(),
 			}
 			winFrames, winCapNs, winCapMaxNs, winEncNs, winEncMaxNs, winCreditWaitMaxNs, winHostGapMaxUs, winNoNew = 0, 0, 0, 0, 0, 0, 0, 0
 			if payload, terr := EncodeHostTelemetrySample(sample); terr == nil {
@@ -1210,11 +1290,9 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 			continue
 		}
 
-		if !lastFrameStart.IsZero() {
-			if rem := minInterval - time.Since(lastFrameStart); rem > 0 {
-				if !waitPacing(rem) {
-					return
-				}
+		if rem := pacer.WaitDuration(time.Now()); rem > 0 {
+			if !waitPacing(rem) {
+				return
 			}
 		}
 
@@ -1241,6 +1319,7 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 
 		var pkts []VideoPacket
 		var capNs, nv12Ns, encNs int64
+		var err error
 		forceFrame := !gotFirstPacket || forceKeyPending.Load() || needRecoveryIDR.Load()
 		capTimeoutMs := uint32(16)
 		if gotFirstPacket && (forceKeyPending.Load() || needRecoveryIDR.Load()) {
@@ -1282,7 +1361,7 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 				return
 			}
 			capNs = cns
-			lastFrameStart = iterStart
+			pacer.OnFrameCaptured(iterStart)
 			if forceKeyPending.Swap(false) {
 				enc.ForceKeyframe()
 			}
@@ -1302,14 +1381,14 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 				var nerr error
 				if failedHEVC {
 					hostLogf("GPU zero-copy HEVC encoder failed before first frame (%v); trying CPU NV12 HW HEVC", err)
-					newEnc, nerr = NewMFEncoder(w, h, cfg.FPS, cfg.Bitrate, CodecHEVC, cfg.Profile, nil, false, strictHEVC)
+					newEnc, nerr = NewMFEncoder(w, h, effectiveFPS, cfg.Bitrate, CodecHEVC, cfg.Profile, nil, false, strictHEVC)
 					if nerr != nil {
 						hostLogf("CPU NV12 HW HEVC fallback failed (%v); falling back to CPU NV12 H.264", nerr)
-						newEnc, nerr = NewMFH264EncoderWithOptions(w, h, cfg.FPS, cfg.Bitrate, cfg.Profile, false)
+						newEnc, nerr = NewMFH264EncoderWithOptions(w, h, effectiveFPS, cfg.Bitrate, cfg.Profile, false)
 					}
 				} else {
 					hostLogf("GPU zero-copy encoder failed before first frame (%v); falling back to CPU NV12 H.264", err)
-					newEnc, nerr = NewMFH264EncoderWithOptions(w, h, cfg.FPS, cfg.Bitrate, cfg.Profile, false)
+					newEnc, nerr = NewMFH264EncoderWithOptions(w, h, effectiveFPS, cfg.Bitrate, cfg.Profile, false)
 				}
 				if nerr != nil {
 					hostLogf("CPU NV12 fallback encoder init failed: %v", nerr)
@@ -1364,7 +1443,7 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 				ch.Close("capture error: " + err.Error())
 				return
 			}
-			lastFrameStart = iterStart
+			pacer.OnFrameCaptured(iterStart)
 			if forceKeyPending.Swap(false) {
 				enc.ForceKeyframe()
 			}
@@ -1377,7 +1456,7 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 				enc.Close()
 				enc = nil
 				encMu.Unlock()
-				newEnc, nerr := NewMFH264EncoderWithOptions(w, h, cfg.FPS, cfg.Bitrate, cfg.Profile, true)
+				newEnc, nerr := NewMFH264EncoderWithOptions(w, h, effectiveFPS, cfg.Bitrate, cfg.Profile, true)
 				if nerr != nil {
 					hostLogf("Software fallback encoder init failed: %v", nerr)
 					ch.Close("H.264 encoder failed: " + nerr.Error())

@@ -16,9 +16,10 @@ const (
 	mouseEventRightUp    = 0x0010
 	mouseEventMiddleDown = 0x0020
 	mouseEventMiddleUp   = 0x0040
-	mouseEventWheel      = 0x0800
-	mouseEventHWheel     = 0x1000
-	mouseEventAbsolute   = 0x8000
+	mouseEventWheel       = 0x0800
+	mouseEventHWheel      = 0x1000
+	mouseEventVirtualDesk = 0x4000
+	mouseEventAbsolute    = 0x8000
 
 	keyEventExtended = 0x0001
 	keyEventKeyUp    = 0x0002
@@ -74,6 +75,10 @@ func normToAbs(v float64) int32 {
 	return int32(math.Round(v * 65535.0))
 }
 
+type desktopRect struct {
+	left, top, width, height int
+}
+
 type inputEngine struct {
 	heldButtons  map[int]bool
 	heldKeys     map[uint16]bool
@@ -82,7 +87,42 @@ type inputEngine struct {
 	scrollRemY   float64
 	mouseRemX    float64
 	mouseRemY    float64
+	dispRect     desktopRect
+	virtRect     desktopRect
+	multiMon     bool
 	scanCode     func(vk uint16) uint16
+}
+
+func (e *inputEngine) setDisplayBounds(disp, virt desktopRect) {
+	if disp.width > 0 && disp.height > 0 && virt.width > 0 && virt.height > 0 &&
+		(disp.left != 0 || disp.top != 0 || disp.width != virt.width || disp.height != virt.height) {
+		e.dispRect = disp
+		e.virtRect = virt
+		e.multiMon = true
+	} else {
+		e.dispRect = desktopRect{}
+		e.virtRect = desktopRect{}
+		e.multiMon = false
+	}
+}
+
+func (e *inputEngine) absMousePoint(x, y float64) (int32, int32, uint32) {
+	if x < 0 {
+		x = 0
+	} else if x > 1 {
+		x = 1
+	}
+	if y < 0 {
+		y = 0
+	} else if y > 1 {
+		y = 1
+	}
+	if !e.multiMon {
+		return normToAbs(x), normToAbs(y), mouseEventAbsolute
+	}
+	vx := (float64(e.dispRect.left) + x*float64(e.dispRect.width) - float64(e.virtRect.left)) / float64(e.virtRect.width)
+	vy := (float64(e.dispRect.top) + y*float64(e.dispRect.height) - float64(e.virtRect.top)) / float64(e.virtRect.height)
+	return normToAbs(vx), normToAbs(vy), mouseEventAbsolute | mouseEventVirtualDesk
 }
 
 func newInputEngine(scanCode func(vk uint16) uint16) *inputEngine {
@@ -382,7 +422,8 @@ func (e *inputEngine) apply(msg InputMessage) []inputOp {
 	switch msg.Kind {
 	case "move":
 		e.mouseRemX, e.mouseRemY = 0, 0
-		batch = append(batch, mouseOp(normToAbs(*msg.X), normToAbs(*msg.Y), 0, mouseEventMove|mouseEventAbsolute))
+		ax, ay, absFlag := e.absMousePoint(*msg.X, *msg.Y)
+		batch = append(batch, mouseOp(ax, ay, 0, mouseEventMove|absFlag))
 	case "relativeMove":
 		e.mouseRemX += *msg.Dx
 		e.mouseRemY += *msg.Dy
@@ -407,7 +448,8 @@ func (e *inputEngine) apply(msg InputMessage) []inputOp {
 		}
 		e.heldButtons[*msg.Button] = true
 		if msg.X != nil && msg.Y != nil {
-			batch = append(batch, mouseOp(normToAbs(*msg.X), normToAbs(*msg.Y), 0, mouseEventMove|mouseEventAbsolute|flag))
+			ax, ay, absFlag := e.absMousePoint(*msg.X, *msg.Y)
+			batch = append(batch, mouseOp(ax, ay, 0, mouseEventMove|absFlag|flag))
 		} else {
 			batch = append(batch, mouseOp(0, 0, 0, flag))
 		}
@@ -425,7 +467,8 @@ func (e *inputEngine) apply(msg InputMessage) []inputOp {
 		}
 		delete(e.heldButtons, *msg.Button)
 		if msg.X != nil && msg.Y != nil {
-			batch = append(batch, mouseOp(normToAbs(*msg.X), normToAbs(*msg.Y), 0, mouseEventMove|mouseEventAbsolute|flag))
+			ax, ay, absFlag := e.absMousePoint(*msg.X, *msg.Y)
+			batch = append(batch, mouseOp(ax, ay, 0, mouseEventMove|absFlag|flag))
 		} else {
 			batch = append(batch, mouseOp(0, 0, 0, flag))
 		}

@@ -41,6 +41,9 @@ type HostConfig struct {
 	LowPing             bool
 	CreditWindow        int
 	BitrateOverrideMbps int
+	DisplayIndex        int
+	MatchDisplay        bool
+	Quality             string
 	IsRelay             bool
 	CLI                bool
 	RelayAddress       string
@@ -57,6 +60,7 @@ type HostConfig struct {
 	HookV18Controls    func(h StreamV18Hooks)
 	AllowInputCheck        func() bool
 	InputTelemetrySnapshot func() (allowIn bool, keysRx uint32, inErr uint32)
+	SetInputDisplayBounds  func(left, top, w, h int)
 	OnStreamInfo           func(w, h int, encoderSummary string)
 	OnFramesSent       func(frames uint64)
 	OnChannelReady     func(ch *HostChannel)
@@ -76,6 +80,7 @@ type StreamV18Hooks struct {
 	OnAudioReq       func()
 	OnAudioMute      func(bool)
 	OnTelemetryReq   func()
+	OnDisplayProfile func(ViewerDisplayProfile)
 }
 
 func base64RawURL(data []byte) string {
@@ -92,7 +97,7 @@ func presetDimensionsAndBitrate(quality string, fps int) (int, int, int, error) 
 	case "1440p", "sharper":
 		w, h, baseMbps = 2560, 1440, 12
 	case "ipad":
-		w, h, baseMbps = 2360, 1534, 16
+		w, h, baseMbps = 2360, 1640, 16
 	case "native", "4k":
 		w, h, baseMbps = 3840, 2160, 24
 	default:
@@ -177,6 +182,8 @@ func main() {
 	noFECFlag := flag.Bool("no-fec", false, "Disable single-shard XOR FEC parity on UDP P-frames")
 	lowPingFlag := flag.Bool("low-ping", false, "Enable Lowest Ping mode (50% auto bitrate, 2-frame window, UDP micro-pacing, FEC off)")
 	creditWindowFlag := flag.Int("credit-window", 0, "Optional credit window override (1..6; 0 uses preset default)")
+	displayFlag := flag.Int("display", 0, "Capture display index (0 = primary, 1+ = secondary or virtual display)")
+	matchDisplayFlag := flag.Bool("match-display", false, "Temporarily match selected display refresh rate/mode to viewer (auto-restores)")
 	noAudioFlag := flag.Bool("no-audio", false, "Disable WASAPI loopback PCM audio forwarding")
 	cliFlag := flag.Bool("cli", false, "Run in console mode instead of the desktop window on Windows")
 	relayFlag := flag.String("relay", "", "Optional 8Remote relay host:port instead of direct TCP listener")
@@ -223,6 +230,10 @@ func main() {
 	}
 	if *creditWindowFlag < 0 || *creditWindowFlag > 6 {
 		fmt.Fprintln(os.Stderr, "Error: --credit-window must be 0..6")
+		os.Exit(2)
+	}
+	if *displayFlag < 0 || *displayFlag > 15 {
+		fmt.Fprintln(os.Stderr, "Error: --display must be 0..15")
 		os.Exit(2)
 	}
 	if *bitrateFlag != 0 && (*bitrateFlag < 2 || *bitrateFlag > 48) {
@@ -311,6 +322,9 @@ func main() {
 		LowPing:             *lowPingFlag,
 		CreditWindow:        *creditWindowFlag,
 		BitrateOverrideMbps: *bitrateFlag,
+		DisplayIndex:        *displayFlag,
+		MatchDisplay:        *matchDisplayFlag,
+		Quality:             normalizeQualityKey(*qualityFlag),
 		IsRelay:             strings.TrimSpace(*relayFlag) != "",
 		CLI:            isCLI,
 		RelayAddress:   strings.TrimSpace(*relayFlag),
@@ -341,12 +355,19 @@ func main() {
 		if !explicitFlags["low-ping"] {
 			cfg.LowPing = prefs.LowPing
 		}
+		if !explicitFlags["display"] && prefs.DisplayIndex >= 0 && prefs.DisplayIndex < 16 {
+			cfg.DisplayIndex = prefs.DisplayIndex
+		}
+		if !explicitFlags["match-display"] {
+			cfg.MatchDisplay = prefs.MatchDisplay
+		}
 		if !explicitFlags["bitrate"] && prefs.BitrateMbps >= 2 && prefs.BitrateMbps <= 48 {
 			cfg.BitrateOverrideMbps = prefs.BitrateMbps
 		}
 		if !explicitFlags["quality"] && prefs.Quality != "" {
 			if qw, qh, _, qerr := presetDimensionsAndBitrate(prefs.Quality, cfg.FPS); qerr == nil {
 				cfg.MaxWidth, cfg.MaxHeight = qw, qh
+				cfg.Quality = normalizeQualityKey(prefs.Quality)
 			}
 		}
 		if !explicitFlags["fps"] && (prefs.FPS == 30 || prefs.FPS == 60 || prefs.FPS == 120) {
@@ -506,6 +527,7 @@ func runDirectHost(cfg HostConfig, secret []byte, input *WindowsInput, awake *Ke
 	go func() {
 		<-sigCh
 		hostLogf("Stopping host on interrupt and releasing any held inputs...")
+		RestoreAnyMatchedDisplay()
 		input.ReleaseAll()
 		awake.Release()
 		_ = ln.Close()
@@ -631,6 +653,7 @@ func runRelayHost(cfg HostConfig, secret []byte, input *WindowsInput, awake *Kee
 	go func() {
 		<-sigCh
 		hostLogf("Stopping relay host on interrupt and releasing inputs...")
+		RestoreAnyMatchedDisplay()
 		input.ReleaseAll()
 		awake.Release()
 		_ = conn.Close()
@@ -668,10 +691,16 @@ func serveConnectionWithAuth(cfg HostConfig, conn net.Conn, secret []byte, relay
 	var fbRequested bool
 	var v18 StreamV18Hooks
 	var hevcReq, cursorReq, udpReq, udpInputReq, audioReq, telemetryReq bool
+	var displayProfile ViewerDisplayProfile
+	var hasDisplayProfile bool
 
 	cfgCopy := cfg
 	cfgCopy.IsRelay = relayPrelude != ""
 	cfgCopy.SessionSecret = append([]byte(nil), secret...)
+	if input != nil {
+		cfgCopy.SetInputDisplayBounds = input.SetDisplayBounds
+		defer input.ResetDisplayBounds()
+	}
 	cfgCopy.HookStreamControls = func(req func(), ack func(uint64)) {
 		mu.Lock()
 		onFeedbackReq = req
@@ -686,7 +715,11 @@ func serveConnectionWithAuth(cfg HostConfig, conn net.Conn, secret []byte, relay
 		mu.Lock()
 		v18 = h
 		pHEVC, pCur, pUDP, pUDPIn, pAud, pTele := hevcReq, cursorReq, udpReq, udpInputReq, audioReq, telemetryReq
+		pProf, pHasProf := displayProfile, hasDisplayProfile
 		mu.Unlock()
+		if pHasProf && h.OnDisplayProfile != nil {
+			h.OnDisplayProfile(pProf)
+		}
 		if pHEVC && h.OnHEVCReq != nil {
 			h.OnHEVCReq()
 		}
@@ -876,6 +909,16 @@ func serveConnectionWithAuth(cfg HostConfig, conn net.Conn, secret []byte, relay
 			mu.Unlock()
 			if fn != nil {
 				fn()
+			}
+		},
+		OnDisplayProfile: func(prof ViewerDisplayProfile) {
+			mu.Lock()
+			displayProfile = prof
+			hasDisplayProfile = true
+			fn := v18.OnDisplayProfile
+			mu.Unlock()
+			if fn != nil {
+				fn(prof)
 			}
 		},
 		OnDecodedACK: func(ts uint64) {

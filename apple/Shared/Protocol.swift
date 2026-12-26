@@ -1718,6 +1718,8 @@ struct HostTelemetrySample: Codable, Equatable, Sendable {
     let allowIn: Bool?
     let keysRx: UInt32?
     let inErr: UInt32?
+    let dispHz: Double?
+    let vblankLock: Bool?
 
     init(
         v: Int,
@@ -1743,7 +1745,9 @@ struct HostTelemetrySample: Codable, Equatable, Sendable {
         maxKB: UInt32,
         allowIn: Bool? = nil,
         keysRx: UInt32? = nil,
-        inErr: UInt32? = nil
+        inErr: UInt32? = nil,
+        dispHz: Double? = nil,
+        vblankLock: Bool? = nil
     ) {
         self.v = v
         self.seq = seq
@@ -1769,11 +1773,66 @@ struct HostTelemetrySample: Codable, Equatable, Sendable {
         self.allowIn = allowIn
         self.keysRx = keysRx
         self.inErr = inErr
+        self.dispHz = dispHz
+        self.vblankLock = vblankLock
     }
 
     fileprivate var isFiniteAndNonNegative: Bool {
         let values = [fps, capAvgMs, capMaxMs, encAvgMs, encMaxMs, sendMaxMs, creditWaitMaxMs, hostGapMaxMs, ackRttMs, brMbps]
-        return values.allSatisfy { $0.isFinite && $0 >= 0 }
+        return values.allSatisfy { $0.isFinite && $0 >= 0 } && (dispHz.map { $0.isFinite && $0 >= 0 } ?? true)
+    }
+}
+
+enum DisplayProfileControl: Equatable, Sendable {
+    case profile(width: UInt16, height: UInt16, refreshHz: UInt16, flags: UInt16)
+    case accepted
+
+    private static let magic = Data([0x38, 0x52, 0x44, 0x50, 1]) // 8RDP v1
+
+    static func matches(_ data: Data) -> Bool { data.starts(with: magic) }
+
+    func encode() throws -> Data {
+        var out = Self.magic
+        switch self {
+        case .profile(let width, let height, let refreshHz, let flags):
+            guard (320...8192).contains(width), (240...8192).contains(height), (24...240).contains(refreshHz) else {
+                throw RemoteError.invalid("Invalid viewer display profile.")
+            }
+            out.append(1)
+            out.append(contentsOf: [UInt8(width >> 8), UInt8(width & 0xff)])
+            out.append(contentsOf: [UInt8(height >> 8), UInt8(height & 0xff)])
+            out.append(contentsOf: [UInt8(refreshHz >> 8), UInt8(refreshHz & 0xff)])
+            out.append(contentsOf: [UInt8(flags >> 8), UInt8(flags & 0xff)])
+            return out
+        case .accepted:
+            out.append(2)
+            return out
+        }
+    }
+
+    static func decode(_ data: Data) throws -> Self {
+        guard data.count >= 6, matches(data) else {
+            throw RemoteError.invalid("Invalid display profile message.")
+        }
+        let cmd = data[data.index(data.startIndex, offsetBy: 5)]
+        switch cmd {
+        case 1:
+            guard data.count == 14 else { throw RemoteError.invalid("Invalid display profile payload size.") }
+            let bytes = [UInt8](data)
+            let w = (UInt16(bytes[6]) << 8) | UInt16(bytes[7])
+            let h = (UInt16(bytes[8]) << 8) | UInt16(bytes[9])
+            let hz = (UInt16(bytes[10]) << 8) | UInt16(bytes[11])
+            let flags = (UInt16(bytes[12]) << 8) | UInt16(bytes[13])
+            guard (320...8192).contains(w), (240...8192).contains(h), (24...240).contains(hz) else {
+                throw RemoteError.invalid("Out-of-range display profile values.")
+            }
+            return .profile(width: w, height: h, refreshHz: hz, flags: flags)
+        case 2:
+            guard data.count == 6 else { throw RemoteError.invalid("Invalid display profile ack size.") }
+            return .accepted
+        default:
+            throw RemoteError.invalid("Unknown display profile command.")
+        }
     }
 }
 

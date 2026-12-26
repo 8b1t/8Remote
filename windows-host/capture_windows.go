@@ -200,8 +200,12 @@ func (c *ScreenCapturer) CaptureNV12() ([]byte, error) {
 }
 
 func NewBestCapturer(maxW, maxH int, forceGDI bool) (DesktopCapturer, error) {
+	return NewBestCapturerForDisplay(0, maxW, maxH, forceGDI)
+}
+
+func NewBestCapturerForDisplay(displayIndex, maxW, maxH int, forceGDI bool) (DesktopCapturer, error) {
 	if !forceGDI {
-		dxgi, err := NewDXGICapturer(maxW, maxH)
+		dxgi, err := NewDXGICapturerForDisplay(displayIndex, maxW, maxH)
 		if err == nil {
 			return dxgi, nil
 		}

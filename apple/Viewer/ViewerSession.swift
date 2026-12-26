@@ -220,6 +220,34 @@ final class ViewerSession: ObservableObject {
         }
     }
 
+    private static func currentViewerDisplayProfile() -> (width: UInt16, height: UInt16, refreshHz: UInt16)? {
+        #if os(iOS)
+        let scene = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .first { $0.activationState == .foregroundActive }
+            ?? UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        let screen = scene?.screen ?? UIScreen.main
+        let scale = screen.nativeScale > 0 ? screen.nativeScale : screen.scale
+        let rawW = Int((screen.bounds.width * scale).rounded()) & ~1
+        let rawH = Int((screen.bounds.height * scale).rounded()) & ~1
+        // Report landscape full-screen pixel dimensions so the PC performs all scaling to match 1:1.
+        let w = max(rawW, rawH)
+        let h = min(rawW, rawH)
+        let hz = screen.maximumFramesPerSecond
+        #elseif os(macOS)
+        guard let screen = NSApplication.shared.keyWindow?.screen ?? NSScreen.main else { return nil }
+        let scale = screen.backingScaleFactor > 0 ? screen.backingScaleFactor : 1
+        let w = Int((screen.frame.width * scale).rounded()) & ~1
+        let h = Int((screen.frame.height * scale).rounded()) & ~1
+        let hz = screen.maximumFramesPerSecond
+        #else
+        return nil
+        #endif
+        guard (320...8192).contains(w), (240...8192).contains(h) else { return nil }
+        let clampedHz = UInt16(min(240, max(24, hz > 0 ? hz : 60)))
+        return (UInt16(w), UInt16(h), clampedHz)
+    }
+
     private func cancelSavedIntent() {
         savedIntent = nil
         pendingHEVCFallbackRetry = nil
@@ -585,6 +613,7 @@ final class ViewerSession: ObservableObject {
         let pipelineStartUptime = ProcessInfo.processInfo.systemUptime
         self.pipelineStartUptime = pipelineStartUptime
         pipelineRecorder.beginSession(generation: generation, startedAt: pipelineStartUptime)
+        let viewerDisplayProfile = Self.currentViewerDisplayProfile()
         scrollDiag = ""
         cancelUDPRecovery(resetAttempts: true)
         #if DEBUG && os(iOS)
@@ -720,6 +749,15 @@ final class ViewerSession: ObservableObject {
             let allowsHEVC = true
             let allowsV18 = true
             #endif
+            if let viewerDisplayProfile,
+               let dpReq = try? DisplayProfileControl.profile(
+                   width: viewerDisplayProfile.width,
+                   height: viewerDisplayProfile.height,
+                   refreshHz: viewerDisplayProfile.refreshHz,
+                   flags: 1
+               ).encode() {
+                channel?.send(.ping(dpReq))
+            }
             if allowsHEVC, allowHEVCForHost, VideoDecoder.supportsHardwareHEVC {
                 channel?.send(.ping(VideoCodecControl.requestHEVC.encode()))
             }
@@ -1393,6 +1431,12 @@ final class ViewerSession: ObservableObject {
                         self.gamepadBridge = bridge
                         bridge.start()
                     }
+                }
+                return
+            }
+            if DisplayProfileControl.matches(data) {
+                if let msg = try? DisplayProfileControl.decode(data), case .accepted = msg {
+                    return
                 }
                 return
             }

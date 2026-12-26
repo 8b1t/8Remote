@@ -302,6 +302,12 @@ if allow_vals and not all(allow_vals):
 if pc_in_err > 0:
     print("  Action: Windows UIPI blocked SendInput — check if the game runs as Administrator.")
 
+disp_hz_vals = [float(p["dispHz"]) for p in pcs if p.get("dispHz") is not None and float(p["dispHz"]) > 0]
+if disp_hz_vals:
+    vb_vals = [bool(p.get("vblankLock", False)) for p in pcs if p.get("dispHz") is not None and float(p["dispHz"]) > 0]
+    vb_str = "ON" if (vb_vals and all(vb_vals)) else ("OFF" if (vb_vals and not any(vb_vals)) else "mixed")
+    print(f"  PC Display: latest={disp_hz_vals[-1]:.1f}Hz avg={avg(disp_hz_vals):.1f}Hz | vblankLock={vb_str}")
+
 has_pc = any(e.get("pc") for e in shown)
 if not has_pc:
     print("\nNote: No 8RTM host telemetry received from PC yet (update Windows Host to v0.1.31-windows).")

@@ -653,6 +653,8 @@ func TestHostTelemetryControlRoundTripAndBounds(t *testing.T) {
 		AllowIn:         true,
 		KeysRx:          4,
 		InErr:           1,
+		DispHz:          60.0,
+		VBlankLock:      true,
 	}
 	wire, err := EncodeHostTelemetrySample(sample)
 	if err != nil {
@@ -674,7 +676,7 @@ func TestHostTelemetryControlRoundTripAndBounds(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DecodeHostTelemetrySample legacy failed: %v", err)
 	}
-	if legacy.AllowIn || legacy.KeysRx != 0 || legacy.InErr != 0 {
+	if legacy.AllowIn || legacy.KeysRx != 0 || legacy.InErr != 0 || legacy.DispHz != 0 || legacy.VBlankLock {
 		t.Fatalf("unexpected legacy defaults: %+v", legacy)
 	}
 
@@ -688,6 +690,11 @@ func TestHostTelemetryControlRoundTripAndBounds(t *testing.T) {
 	if _, err := EncodeHostTelemetrySample(badMetric); err == nil {
 		t.Fatal("accepted negative metric on encode")
 	}
+	badHz := sample
+	badHz.DispHz = -1
+	if _, err := EncodeHostTelemetrySample(badHz); err == nil {
+		t.Fatal("accepted negative dispHz on encode")
+	}
 	oversized := make([]byte, MaxHostTelemetryBytes+1)
 	copy(oversized[:6], []byte{'8', 'R', 'T', 'M', 1, 2})
 	if _, err := DecodeHostTelemetrySample(oversized); err == nil {
@@ -696,5 +703,30 @@ func TestHostTelemetryControlRoundTripAndBounds(t *testing.T) {
 	badWire := []byte{'8', 'R', 'T', 'M', 1, 2, '{', '"', 'v', '"', ':', '2', '}'}
 	if _, err := DecodeHostTelemetrySample(badWire); err == nil {
 		t.Fatal("accepted wrong version on decode")
+	}
+}
+
+func TestDisplayProfileControlRoundTripAndBounds(t *testing.T) {
+	req := []byte{'8', 'R', 'D', 'P', 1, 1, 0x09, 0x38, 0x06, 0x68, 0x00, 0x3C, 0x00, 0x01} // 2360x1640@60 flags=1
+	prof, ok := DecodeDisplayProfile(req)
+	if !ok || prof != (ViewerDisplayProfile{Width: 2360, Height: 1640, RefreshHz: 60, Flags: 1}) {
+		t.Fatalf("DecodeDisplayProfile = (%+v, %v)", prof, ok)
+	}
+	acc := EncodeDisplayProfileAccepted()
+	if string(acc) != "8RDP\x01\x02" {
+		t.Fatalf("EncodeDisplayProfileAccepted = %q", acc)
+	}
+	if _, ok := DecodeDisplayProfile(req[:13]); ok {
+		t.Fatal("accepted truncated 8RDP")
+	}
+	badW := append([]byte(nil), req...)
+	badW[6], badW[7] = 0x00, 0x64 // 100 < 320
+	if _, ok := DecodeDisplayProfile(badW); ok {
+		t.Fatal("accepted width < 320")
+	}
+	badHz := append([]byte(nil), req...)
+	badHz[10], badHz[11] = 0x01, 0x2C // 300 > 240
+	if _, ok := DecodeDisplayProfile(badHz); ok {
+		t.Fatal("accepted refreshHz > 240")
 	}
 }

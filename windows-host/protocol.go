@@ -313,16 +313,42 @@ func EncodeRelativeMouseAccepted() []byte {
 }
 
 const (
-	videoCodecHeader = "8RVC\x01"
-	localCursorHeader = "8RCU\x01"
-	udpMediaHeader    = "8RUD\x01"
-	udpInputHeader    = "8RUI\x01"
+	videoCodecHeader     = "8RVC\x01"
+	localCursorHeader    = "8RCU\x01"
+	udpMediaHeader       = "8RUD\x01"
+	udpInputHeader       = "8RUI\x01"
 	audioControlHeader   = "8RAU\x01"
 	gamepadControlHeader = "8RGP\x01"
 	hostTelemetryHeader  = "8RTM\x01"
+	displayProfileHeader = "8RDP\x01"
 	MaxAudioPCMBytes     = 8192
 	MaxHostTelemetryBytes = 1024
 )
+
+type ViewerDisplayProfile struct {
+	Width     uint16
+	Height    uint16
+	RefreshHz uint16
+	Flags     uint16
+}
+
+func DecodeDisplayProfile(data []byte) (ViewerDisplayProfile, bool) {
+	if len(data) != 14 || string(data[:5]) != displayProfileHeader || data[5] != 1 {
+		return ViewerDisplayProfile{}, false
+	}
+	w := binary.BigEndian.Uint16(data[6:8])
+	h := binary.BigEndian.Uint16(data[8:10])
+	hz := binary.BigEndian.Uint16(data[10:12])
+	flags := binary.BigEndian.Uint16(data[12:14])
+	if w < 320 || w > 8192 || h < 240 || h > 8192 || hz < 24 || hz > 240 {
+		return ViewerDisplayProfile{}, false
+	}
+	return ViewerDisplayProfile{Width: w, Height: h, RefreshHz: hz, Flags: flags}, true
+}
+
+func EncodeDisplayProfileAccepted() []byte {
+	return []byte{'8', 'R', 'D', 'P', 1, 2}
+}
 
 type HostTelemetrySample struct {
 	V               int     `json:"v"`
@@ -349,6 +375,8 @@ type HostTelemetrySample struct {
 	AllowIn         bool    `json:"allowIn"`
 	KeysRx          uint32  `json:"keysRx,omitempty"`
 	InErr           uint32  `json:"inErr,omitempty"`
+	DispHz          float64 `json:"dispHz,omitempty"`
+	VBlankLock      bool    `json:"vblankLock,omitempty"`
 }
 
 func IsHostTelemetryRequest(data []byte) bool {
@@ -359,7 +387,7 @@ func EncodeHostTelemetrySample(s HostTelemetrySample) ([]byte, error) {
 	if s.V != 1 {
 		return nil, errors.New("invalid host telemetry version")
 	}
-	for _, f := range []float64{s.FPS, s.CapAvgMs, s.CapMaxMs, s.EncAvgMs, s.EncMaxMs, s.SendMaxMs, s.CreditWaitMaxMs, s.HostGapMaxMs, s.AckRttMs, s.BrMbps} {
+	for _, f := range []float64{s.FPS, s.CapAvgMs, s.CapMaxMs, s.EncAvgMs, s.EncMaxMs, s.SendMaxMs, s.CreditWaitMaxMs, s.HostGapMaxMs, s.AckRttMs, s.BrMbps, s.DispHz} {
 		if math.IsNaN(f) || math.IsInf(f, 0) || f < 0 {
 			return nil, errors.New("invalid host telemetry metric")
 		}
@@ -392,7 +420,7 @@ func DecodeHostTelemetrySample(data []byte) (HostTelemetrySample, error) {
 	if s.V != 1 || s.Out < 0 {
 		return HostTelemetrySample{}, errors.New("invalid host telemetry payload")
 	}
-	for _, f := range []float64{s.FPS, s.CapAvgMs, s.CapMaxMs, s.EncAvgMs, s.EncMaxMs, s.SendMaxMs, s.CreditWaitMaxMs, s.HostGapMaxMs, s.AckRttMs, s.BrMbps} {
+	for _, f := range []float64{s.FPS, s.CapAvgMs, s.CapMaxMs, s.EncAvgMs, s.EncMaxMs, s.SendMaxMs, s.CreditWaitMaxMs, s.HostGapMaxMs, s.AckRttMs, s.BrMbps, s.DispHz} {
 		if math.IsNaN(f) || math.IsInf(f, 0) || f < 0 {
 			return HostTelemetrySample{}, errors.New("invalid host telemetry metric")
 		}

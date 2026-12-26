@@ -132,6 +132,10 @@ func TestUILayoutDPIAndBounds(t *testing.T) {
 				{"PastePublicBtn", l.PastePublicBtn},
 				{"LowPingRow", l.LowPingRow},
 				{"LowPingToggle", l.LowPingToggle},
+				{"MatchDisplayRow", l.MatchDisplayRow},
+				{"MatchDisplayToggle", l.MatchDisplayToggle},
+				{"DisplayRow", l.DisplayRow},
+				{"DisplayCycleBtn", l.DisplayCycleBtn},
 				{"QualityTrack", l.QualityTrack},
 				{"BitrateTrack", l.BitrateTrack},
 				{"FPSTrack", l.FPSTrack},
@@ -148,7 +152,7 @@ func TestUILayoutDPIAndBounds(t *testing.T) {
 			if l.LeftCard.Overlaps(l.RightCard) {
 				t.Fatalf("dpi=%d cards overlap", dpi)
 			}
-			if l.InputRow.Overlaps(l.AwakeRow) || l.AwakeRow.Overlaps(l.ReusableRow) || l.ReusableRow.Overlaps(l.PublicRow) || l.PublicRow.Overlaps(l.LowPingRow) || l.LowPingRow.Overlaps(l.QualityTrack) || l.QualityTrack.Overlaps(l.BitrateTrack) || l.BitrateTrack.Overlaps(l.FPSTrack) || l.FPSTrack.Overlaps(l.CodecTrack) {
+			if l.InputRow.Overlaps(l.AwakeRow) || l.AwakeRow.Overlaps(l.ReusableRow) || l.ReusableRow.Overlaps(l.PublicRow) || l.PublicRow.Overlaps(l.LowPingRow) || l.LowPingRow.Overlaps(l.MatchDisplayRow) || l.MatchDisplayRow.Overlaps(l.DisplayRow) || l.DisplayRow.Overlaps(l.QualityTrack) || l.QualityTrack.Overlaps(l.BitrateTrack) || l.BitrateTrack.Overlaps(l.FPSTrack) || l.FPSTrack.Overlaps(l.CodecTrack) {
 				t.Fatalf("dpi=%d left card rows overlap", dpi)
 			}
 			if l.PastePublicBtn.Overlaps(l.PublicToggle) {
@@ -213,6 +217,18 @@ func TestUIHitTestControls(t *testing.T) {
 	if got := hit(l, l.LowPingToggle, idle); got != ctlToggleLowPing {
 		t.Fatalf("LowPingToggle hit=%v", got)
 	}
+	if got := hit(l, l.MatchDisplayToggle, idle); got != ctlToggleMatchDisplay {
+		t.Fatalf("MatchDisplayToggle hit=%v", got)
+	}
+	multiDisp := idle
+	multiDisp.Displays = []DisplayInfo{
+		{Index: 0, Width: 3440, Height: 1440, RefreshHz: 144, IsPrimary: true},
+		{Index: 1, Width: 2360, Height: 1640, RefreshHz: 60, IsPrimary: false},
+	}
+	lm := computeUILayout(uiLogicalW, uiLogicalH, 96, multiDisp)
+	if got := hit(lm, lm.DisplayCycleBtn, multiDisp); got != ctlCycleDisplay {
+		t.Fatalf("DisplayCycleBtn hit=%v", got)
+	}
 	for i, btn := range l.BitrateBtns {
 		if got := hit(l, btn, idle); got != ctlBitrate0+uiControlID(i) {
 			t.Fatalf("BitrateBtn[%d] hit=%v", i, got)
@@ -259,6 +275,9 @@ func TestUIHitTestControls(t *testing.T) {
 	}
 	if got := hit(lw, lw.LowPingToggle, waiting); got != ctlNone {
 		t.Fatalf("LowPingToggle must be locked while waiting, got=%v", got)
+	}
+	if got := hit(lw, lw.MatchDisplayToggle, waiting); got != ctlNone {
+		t.Fatalf("MatchDisplayToggle must be locked while waiting, got=%v", got)
 	}
 	if got := hit(lw, lw.BitrateBtns[0], waiting); got != ctlNone {
 		t.Fatalf("BitrateBtn must be locked while waiting, got=%v", got)

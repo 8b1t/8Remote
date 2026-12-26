@@ -390,6 +390,8 @@ final class VideoRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
     private let commandQueue: MTLCommandQueue
     private let pipeline: MTLRenderPipelineState
     private let nv12Pipeline: MTLRenderPipelineState?
+    private let directPipeline: MTLRenderPipelineState?
+    private let nv12DirectPipeline: MTLRenderPipelineState?
     var supportsNV12: Bool { nv12Pipeline != nil }
     private let textureCache: CVMetalTextureCache
     private let textureCacheLock = NSLock()
@@ -649,6 +651,10 @@ final class VideoRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
         fragment half4 videoFragment(Vertex samplePoint [[stage_in]], texture2d<half> video [[texture(0)]]) {
             return half4(sampleMitchell5RGB(video, samplePoint.uv).rgb, half(1));
         }
+        fragment half4 videoDirectFragment(Vertex samplePoint [[stage_in]], texture2d<half> video [[texture(0)]]) {
+            constexpr sampler directSampler(filter::nearest, address::clamp_to_edge);
+            return half4(video.sample(directSampler, samplePoint.uv).rgb, half(1));
+        }
         struct ColorConversion { float4 red; float4 green; float4 blue; float4 chromaUV; };
         fragment float4 nv12Fragment(
             Vertex samplePoint [[stage_in]], texture2d<half> luma [[texture(0)]],
@@ -656,6 +662,19 @@ final class VideoRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
         ) {
             constexpr sampler linearSampler(filter::linear, address::clamp_to_edge);
             const float y = float(sampleMitchell5Luma(luma, samplePoint.uv));
+            const float2 chromaPoint = samplePoint.uv * conversion.chromaUV.xy + conversion.chromaUV.zw;
+            const float2 cbcr = chroma.sample(linearSampler, chromaPoint).rg;
+            const float4 sample = float4(y, cbcr, 1);
+            return float4(saturate(float3(dot(conversion.red, sample), dot(conversion.green, sample),
+                                         dot(conversion.blue, sample))), 1);
+        }
+        fragment float4 nv12DirectFragment(
+            Vertex samplePoint [[stage_in]], texture2d<half> luma [[texture(0)]],
+            texture2d<float> chroma [[texture(1)]], constant ColorConversion &conversion [[buffer(0)]]
+        ) {
+            constexpr sampler directSampler(filter::nearest, address::clamp_to_edge);
+            constexpr sampler linearSampler(filter::linear, address::clamp_to_edge);
+            const float y = float(luma.sample(directSampler, samplePoint.uv).r);
             const float2 chromaPoint = samplePoint.uv * conversion.chromaUV.xy + conversion.chromaUV.zw;
             const float2 cbcr = chroma.sample(linearSampler, chromaPoint).rg;
             const float4 sample = float4(y, cbcr, 1);
@@ -671,6 +690,10 @@ final class VideoRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
         guard let pipeline = try? device.makeRenderPipelineState(descriptor: descriptor) else { return nil }
         descriptor.fragmentFunction = library.makeFunction(name: "nv12Fragment")
         let nv12Pipeline = try? device.makeRenderPipelineState(descriptor: descriptor)
+        descriptor.fragmentFunction = library.makeFunction(name: "videoDirectFragment")
+        let directPipeline = try? device.makeRenderPipelineState(descriptor: descriptor)
+        descriptor.fragmentFunction = library.makeFunction(name: "nv12DirectFragment")
+        let nv12DirectPipeline = try? device.makeRenderPipelineState(descriptor: descriptor)
         var cache: CVMetalTextureCache?
         guard CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, device, nil, &cache) == kCVReturnSuccess,
               let cache else { return nil }
@@ -678,6 +701,8 @@ final class VideoRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
         self.commandQueue = queue
         self.pipeline = pipeline
         self.nv12Pipeline = nv12Pipeline
+        self.directPipeline = directPipeline
+        self.nv12DirectPipeline = nv12DirectPipeline
         self.textureCache = cache
         #if os(iOS)
         #if DEBUG
@@ -993,14 +1018,14 @@ final class VideoRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
         return Plane(image: image, texture: texture)
     }
 
-    private func encode(_ content: FrameContent, rect: SIMD4<Float>, into encoder: MTLRenderCommandEncoder) {
+    private func encode(_ content: FrameContent, rect: SIMD4<Float>, exact1to1: Bool = false, into encoder: MTLRenderCommandEncoder) {
         switch content {
         case .bgra(let plane):
-            encoder.setRenderPipelineState(pipeline)
+            encoder.setRenderPipelineState((exact1to1 ? directPipeline : nil) ?? pipeline)
             encoder.setFragmentTexture(plane.texture, index: 0)
         case .nv12(let luma, let chroma, var conversion):
-            guard let nv12Pipeline else { return }
-            encoder.setRenderPipelineState(nv12Pipeline)
+            guard let targetPipeline = (exact1to1 ? nv12DirectPipeline : nil) ?? nv12Pipeline else { return }
+            encoder.setRenderPipelineState(targetPipeline)
             encoder.setFragmentTexture(luma.texture, index: 0)
             encoder.setFragmentTexture(chroma.texture, index: 1)
             encoder.setFragmentBytes(&conversion, length: MemoryLayout<NV12Conversion>.stride, index: 0)
@@ -1674,7 +1699,8 @@ final class VideoRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
                     Float(image.minX / canvas.width), Float(image.minY / canvas.height),
                     Float(image.width / canvas.width), Float(image.height / canvas.height)
                 )
-                encode(frame.content, rect: rect, into: encoder)
+                let isExact1to1 = abs(image.width - remote.width) < 0.75 && abs(image.height - remote.height) < 0.75
+                encode(frame.content, rect: rect, exact1to1: isExact1to1, into: encoder)
             }
         }
         encoder.endEncoding()

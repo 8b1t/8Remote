@@ -9,7 +9,7 @@ import (
 
 const (
 	uiLogicalW = 740
-	uiLogicalH = 760
+	uiLogicalH = 848
 )
 
 var (
@@ -36,6 +36,8 @@ const (
 	ctlTogglePublic
 	ctlPastePublicIP
 	ctlToggleLowPing
+	ctlToggleMatchDisplay
+	ctlCycleDisplay
 	ctlCopyInvite
 	ctlQuality0
 	ctlQuality1
@@ -139,8 +141,12 @@ type uiLayout struct {
 	PublicRow       uiRect
 	PublicToggle    uiRect
 	PastePublicBtn  uiRect
-	LowPingRow      uiRect
-	LowPingToggle   uiRect
+	LowPingRow         uiRect
+	LowPingToggle      uiRect
+	MatchDisplayRow    uiRect
+	MatchDisplayToggle uiRect
+	DisplayRow         uiRect
+	DisplayCycleBtn    uiRect
 
 	QualityLabel uiRect
 	QualityTrack uiRect
@@ -191,8 +197,8 @@ func computeUILayout(w, h, dpi int, snap HostStatusSnapshot) uiLayout {
 		BadgeBox:  r(152, 18, 96, 20),
 		StatusBox: r(516, 14, 204, 28),
 
-		LeftCard:  r(20, 62, 384, 660),
-		RightCard: r(420, 62, 300, 660),
+		LeftCard:  r(20, 62, 384, 748),
+		RightCard: r(420, 62, 300, 748),
 
 		// Left card internal layout (x: 38..386, width 348)
 		StartStopBtn: r(38, 78, 348, 42),
@@ -212,20 +218,24 @@ func computeUILayout(w, h, dpi int, snap HostStatusSnapshot) uiLayout {
 		PublicToggle:   r(342, 350, 44, 24),
 		PastePublicBtn: r(264, 349, 70, 26),
 
-		LowPingRow:    r(38, 392, 348, 44),
-		LowPingToggle: r(342, 402, 44, 24),
+		LowPingRow:         r(38, 392, 348, 44),
+		LowPingToggle:      r(342, 402, 44, 24),
+		MatchDisplayRow:    r(38, 444, 348, 44),
+		MatchDisplayToggle: r(342, 454, 44, 24),
+		DisplayRow:         r(38, 496, 348, 38),
+		DisplayCycleBtn:    r(314, 502, 64, 26),
 
-		QualityLabel: r(38, 452, 348, 18),
-		QualityTrack: r(38, 472, 348, 32),
+		QualityLabel: r(38, 548, 348, 18),
+		QualityTrack: r(38, 568, 348, 32),
 
-		BitrateLabel: r(38, 514, 348, 18),
-		BitrateTrack: r(38, 534, 348, 30),
+		BitrateLabel: r(38, 610, 348, 18),
+		BitrateTrack: r(38, 630, 348, 30),
 
-		FPSLabel: r(38, 574, 348, 18),
-		FPSTrack: r(38, 594, 348, 30),
+		FPSLabel: r(38, 670, 348, 18),
+		FPSTrack: r(38, 690, 348, 30),
 
-		CodecLabel: r(38, 634, 348, 18),
-		CodecTrack: r(38, 654, 348, 30),
+		CodecLabel: r(38, 730, 348, 18),
+		CodecTrack: r(38, 750, 348, 30),
 
 		// Right card internal layout (x: 438..702, width 264)
 		RightTitle: r(438, 82, 264, 26),
@@ -241,8 +251,8 @@ func computeUILayout(w, h, dpi int, snap HostStatusSnapshot) uiLayout {
 			r(576, 248, 126, 76),
 		},
 
-		FooterLeft:  r(22, 730, 420, 22),
-		FooterRight: r(450, 730, 268, 22),
+		FooterLeft:  r(22, 818, 420, 22),
+		FooterRight: r(450, 818, 268, 22),
 	}
 
 	// Address row segments.
@@ -334,6 +344,12 @@ func (l uiLayout) HitTest(x, y int, snap HostStatusSnapshot) uiControlID {
 	if !snap.IsSharing() {
 		if l.LowPingRow.Contains(x, y) {
 			return ctlToggleLowPing
+		}
+		if l.MatchDisplayRow.Contains(x, y) {
+			return ctlToggleMatchDisplay
+		}
+		if len(snap.Displays) > 1 && l.DisplayCycleBtn.Contains(x, y) {
+			return ctlCycleDisplay
 		}
 		for i, btn := range l.QualityBtns {
 			if btn.Contains(x, y) {
@@ -638,6 +654,52 @@ func renderUI(canvas *uiCanvas, l uiLayout, snap HostStatusSnapshot, ui uiIntera
 	addText(lpTitleRect, "Lowest ping mode", fontLabel, lpTitleCol, alignLeft, true)
 	addText(lpSubRect, lpSub, fontCaption, lpSubCol, alignLeft, true)
 	canvas.DrawToggle(l.LowPingToggle.X, l.LowPingToggle.Y, l.LowPingToggle.W, l.LowPingToggle.H, snap.LowPing, !snap.IsSharing() && ui.Hovered == ctlToggleLowPing)
+
+	canvas.FillRect(l.LeftCard.X+p(18), l.MatchDisplayRow.Y-p(4), l.LeftCard.W-p(36), 1, colDivider)
+
+	// Toggle 6: Match iPad Hz (Apollo/Sunshine style temporary display mode match)
+	mdTitleRect := uiRect{X: l.MatchDisplayRow.X, Y: l.MatchDisplayRow.Y + p(3), W: l.MatchDisplayToggle.X - l.MatchDisplayRow.X - p(10), H: p(20)}
+	mdSubRect := uiRect{X: l.MatchDisplayRow.X, Y: l.MatchDisplayRow.Y + p(23), W: l.MatchDisplayToggle.X - l.MatchDisplayRow.X - p(10), H: p(18)}
+	mdSub := "Sync display Hz & 1:1 mode (auto-restores)"
+	mdSubCol := colTextSecondary
+	if snap.MatchDisplay {
+		mdSubCol = colLive
+		if snap.IsSharing() {
+			mdSubCol = colAccentTint
+		}
+	}
+	mdTitleCol := colTextPrimary
+	if snap.IsSharing() {
+		mdTitleCol = colTextSecondary
+	}
+	addText(mdTitleRect, "Match iPad Hz", fontLabel, mdTitleCol, alignLeft, true)
+	addText(mdSubRect, mdSub, fontCaption, mdSubCol, alignLeft, true)
+	canvas.DrawToggle(l.MatchDisplayToggle.X, l.MatchDisplayToggle.Y, l.MatchDisplayToggle.W, l.MatchDisplayToggle.H, snap.MatchDisplay, !snap.IsSharing() && ui.Hovered == ctlToggleMatchDisplay)
+
+	// Display selector row
+	canvas.FillRoundedRect(l.DisplayRow.X, l.DisplayRow.Y, l.DisplayRow.W, l.DisplayRow.H, p(9), colWell)
+	canvas.StrokeRoundedRect(l.DisplayRow.X, l.DisplayRow.Y, l.DisplayRow.W, l.DisplayRow.H, p(9), colCardBorder)
+	dispText := "Primary display"
+	if len(snap.Displays) > 0 {
+		idx := snap.DisplayIndex
+		if idx < 0 || idx >= len(snap.Displays) {
+			idx = 0
+		}
+		dispText = snap.Displays[idx].Label()
+	}
+	dispTextRight := l.DisplayRow.X + l.DisplayRow.W - p(12)
+	if len(snap.Displays) > 1 && !snap.IsSharing() {
+		dispTextRight = l.DisplayCycleBtn.X - p(8)
+		swBg := colInset
+		if ui.Hovered == ctlCycleDisplay || ui.Pressed == ctlCycleDisplay {
+			swBg = colInsetHover
+		}
+		canvas.FillRoundedRect(l.DisplayCycleBtn.X, l.DisplayCycleBtn.Y, l.DisplayCycleBtn.W, l.DisplayCycleBtn.H, p(7), swBg)
+		canvas.StrokeRoundedRect(l.DisplayCycleBtn.X, l.DisplayCycleBtn.Y, l.DisplayCycleBtn.W, l.DisplayCycleBtn.H, p(7), colCardBorder)
+		addText(l.DisplayCycleBtn, "Switch", fontPill, colTextSecondary, alignCenter, true)
+	}
+	dispTextRect := uiRect{X: l.DisplayRow.X + p(12), Y: l.DisplayRow.Y, W: dispTextRight - (l.DisplayRow.X + p(12)), H: l.DisplayRow.H}
+	addText(dispTextRect, dispText, fontCaption, colTextPrimary, alignLeft, true)
 
 	canvas.FillRect(l.LeftCard.X+p(18), l.QualityLabel.Y-p(8), l.LeftCard.W-p(36), 1, colDivider)
 
