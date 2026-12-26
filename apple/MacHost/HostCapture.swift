@@ -2432,7 +2432,7 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
         // Continue sending all staged dependent pictures while a VT replacement
         // drains. Only new raw submissions pause; one newest capture is retained.
         guard pendingLatencyEncoder == nil, pendingCodec == nil else { return }
-        if lowerLatency, !quality.isBalanced60(at: frameRate), feedbackState == .active,
+        if lowerLatency, !udpLossTolerant, !quality.isBalanced60(at: frameRate), feedbackState == .active,
            let oldest = creditWindow.oldestAgeMilliseconds(at: DispatchTime.now().uptimeNanoseconds),
            oldest > Self.freshnessAdmissionThresholdMilliseconds(for: frameRate) {
             return
@@ -2733,9 +2733,9 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
             $0.h264EntropyProofStatus = entropyProof?.status
         }
         #endif
-        let maxUDPBytes = UDPMediaCodec.v2MaxDataShards * UDPMediaCodec.v2PayloadBytes
+        let maxUDPKeyframeBytes = 72 * UDPMediaCodec.v2PayloadBytes
         if packet.isKeyframe, udpEnabled, (udpV2Caps & UDPMediaV2Control.capUDPKeyframe) != 0,
-           payload.count <= maxUDPBytes, let sender = udpSender, sender.isConfirmed {
+           payload.count <= maxUDPKeyframeBytes, let sender = udpSender, sender.isConfirmed {
             udpGopID = udpGopID == UInt32.max ? 1 : udpGopID &+ 1
             udpPIndex = 0
             udpLastKeyframeTs = timestamp
