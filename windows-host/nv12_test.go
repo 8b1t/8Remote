@@ -168,6 +168,51 @@ func TestDrawNV12CursorBoundsSafe(t *testing.T) {
 	DrawNV12Cursor(make([]byte, 10), w, h, 0, 0)
 }
 
+func TestCursorSpansAndClipping(t *testing.T) {
+	for _, scale := range []int{1, 2} {
+		spans := buildArrowCursorSpans(scale)
+		if len(spans) == 0 {
+			t.Fatalf("buildArrowCursorSpans(%d) returned empty slice", scale)
+		}
+		for _, sp := range spans {
+			wantLen := (sp.x1 - sp.x0) * 4
+			if sp.x1 <= sp.x0 || len(sp.bgra) != wantLen {
+				t.Fatalf("scale=%d invalid span %+v (len=%d want=%d)", scale, sp, len(sp.bgra), wantLen)
+			}
+		}
+	}
+	if len(buildArrowCursorSpans(2)) != 2*len(buildArrowCursorSpans(1)) {
+		t.Fatal("expected scale=2 to double span count")
+	}
+
+	sp := bgraCursorSpan{
+		dy:   2,
+		x0:   1,
+		x1:   5,
+		bgra: []byte{0, 0, 0, 255, 10, 10, 10, 255, 20, 20, 20, 255, 30, 30, 30, 255},
+	}
+	l, top, r, bot, px, ok := clipCursorSpan(sp, 10, 20, 100, 100)
+	if !ok || l != 11 || top != 22 || r != 15 || bot != 23 || len(px) != 16 {
+		t.Fatalf("inside clip got ok=%v (%d,%d)-(%d,%d) len=%d", ok, l, top, r, bot, len(px))
+	}
+	// Left edge clip.
+	l, top, r, bot, px, ok = clipCursorSpan(sp, -3, 20, 100, 100)
+	if !ok || l != 0 || top != 22 || r != 2 || bot != 23 || len(px) != 8 || px[0] != 20 {
+		t.Fatalf("left clip got ok=%v (%d,%d)-(%d,%d) len=%d px0=%v", ok, l, top, r, bot, len(px), px)
+	}
+	// Right edge clip.
+	l, top, r, bot, px, ok = clipCursorSpan(sp, 97, 20, 100, 100)
+	if !ok || l != 98 || top != 22 || r != 100 || bot != 23 || len(px) != 8 || px[4] != 10 {
+		t.Fatalf("right clip got ok=%v (%d,%d)-(%d,%d) len=%d px=%v", ok, l, top, r, bot, len(px), px)
+	}
+	// Top/bottom/completely outside/invalid image dimensions.
+	for _, tc := range [][4]int{{10, -3, 100, 100}, {10, 98, 100, 100}, {-20, 20, 100, 100}, {100, 20, 100, 100}, {10, 20, 0, 100}, {10, 20, 100, 0}} {
+		if _, _, _, _, _, ok := clipCursorSpan(sp, tc[0], tc[1], tc[2], tc[3]); ok {
+			t.Fatalf("expected clip out of bounds for %v", tc)
+		}
+	}
+}
+
 func BenchmarkBGRAToNV12_1440p(b *testing.B) {
 	const w, h = 2560, 1440
 	stride := w * 4

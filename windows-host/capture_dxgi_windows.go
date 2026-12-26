@@ -5,6 +5,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"sync"
 	"syscall"
 	"time"
 	"unsafe"
@@ -133,6 +134,7 @@ type DXGICapturer struct {
 	gpuPriorityRaised bool
 	accessLostSince   time.Time
 
+	cursorMu        sync.Mutex
 	localCursorMode bool
 	onCursorUpdate  func(x, y float32, kind LocalCursorKind, visible bool, priority bool)
 	lastCursorPoll  time.Time
@@ -420,11 +422,34 @@ func (c *DXGICapturer) BackendName() string {
 }
 
 func (c *DXGICapturer) SetLocalCursorMode(enabled bool) {
+	c.cursorMu.Lock()
 	c.localCursorMode = enabled
+	c.cursorMu.Unlock()
+}
+
+func (c *DXGICapturer) isLocalCursorMode() bool {
+	c.cursorMu.Lock()
+	v := c.localCursorMode
+	c.cursorMu.Unlock()
+	return v
 }
 
 func (c *DXGICapturer) SetOnCursorUpdate(fn func(x, y float32, kind LocalCursorKind, visible bool, priority bool)) {
+	c.cursorMu.Lock()
 	c.onCursorUpdate = fn
+	c.cursorMu.Unlock()
+}
+
+func (c *DXGICapturer) cursorPollState() (localMode, lastEmitVis, hasEmitted bool, sinceLastPoll time.Duration) {
+	c.cursorMu.Lock()
+	localMode = c.localCursorMode
+	lastEmitVis = c.lastEmitVis
+	hasEmitted = c.hasEmittedCur
+	if !c.lastCursorPoll.IsZero() {
+		sinceLastPoll = time.Since(c.lastCursorPoll)
+	}
+	c.cursorMu.Unlock()
+	return
 }
 
 func (c *DXGICapturer) EnableGPUZeroCopy(fps int) (unsafe.Pointer, error) {
@@ -447,31 +472,56 @@ func (c *DXGICapturer) DisableGPUZeroCopy() {
 }
 
 func (c *DXGICapturer) maybeEmitCursor() {
+	c.cursorMu.Lock()
 	if !c.localCursorMode || c.onCursorUpdate == nil {
+		c.cursorMu.Unlock()
 		return
 	}
 	c.lastCursorPoll = time.Now()
-	x, y, kind, vis, ok := QueryWindowsCursor(c.originX, c.originY, c.srcW, c.srcH)
+	originX, originY, srcW, srcH := c.originX, c.originY, c.srcW, c.srcH
+	c.cursorMu.Unlock()
+
+	x, y, kind, vis, ok := QueryWindowsCursor(originX, originY, srcW, srcH)
 	if !ok {
 		return
 	}
+
+	c.cursorMu.Lock()
+	if !c.localCursorMode || c.onCursorUpdate == nil {
+		c.cursorMu.Unlock()
+		return
+	}
 	if c.hasEmittedCur && !c.lastEmitVis && !vis {
+		c.cursorMu.Unlock()
 		return
 	}
 	priority := !c.hasEmittedCur || vis != c.lastEmitVis
-	if priority || x != c.lastEmitX || y != c.lastEmitY || kind != c.lastEmitKind {
+	emit := priority || x != c.lastEmitX || y != c.lastEmitY || kind != c.lastEmitKind
+	var cb func(x, y float32, kind LocalCursorKind, visible bool, priority bool)
+	if emit {
 		c.hasEmittedCur = true
 		c.lastEmitX = x
 		c.lastEmitY = y
 		c.lastEmitKind = kind
 		c.lastEmitVis = vis
-		c.onCursorUpdate(x, y, kind, vis, priority)
+		cb = c.onCursorUpdate
 	}
+	c.cursorMu.Unlock()
+	if emit && cb != nil {
+		cb(x, y, kind, vis, priority)
+	}
+}
+
+func (c *DXGICapturer) EmitCursorNow() {
+	c.cursorMu.Lock()
+	c.hasEmittedCur = false
+	c.cursorMu.Unlock()
+	c.maybeEmitCursor()
 }
 
 func (c *DXGICapturer) composeOutputWithCursor() []byte {
 	copy(c.nv12Buf, c.cleanNV12Buf)
-	if !c.localCursorMode && c.lastPointerVis {
+	if !c.isLocalCursorMode() && c.lastPointerVis {
 		px := int(c.lastPointerX) * c.dstW / c.srcW
 		py := int(c.lastPointerY) * c.dstH / c.srcH
 		DrawNV12Cursor(c.nv12Buf, c.dstW, c.dstH, px, py)
@@ -510,12 +560,14 @@ func (c *DXGICapturer) captureNextNV12SlotInternal(timeoutMs uint32, forceFrame 
 
 	deadline := time.Now().Add(time.Duration(timeoutMs) * time.Millisecond)
 	const maxDrain = 64
+	cursorDirty := false
 
 	var desktopRes unsafe.Pointer
 	var frameInfo dxgiOutduplFrameInfo
 	var hr uintptr
 	acquired := false
 	for attempt := 0; attempt < maxDrain; attempt++ {
+		localMode, lastEmitVis, hasEmitted, sincePoll := c.cursorPollState()
 		var waitMs uint32
 		rem := time.Until(deadline)
 		if rem > 0 {
@@ -531,8 +583,13 @@ func (c *DXGICapturer) captureNextNV12SlotInternal(timeoutMs uint32, forceFrame 
 			uintptr(unsafe.Pointer(&desktopRes)),
 		)
 		if uint32(hr) == dxgiErrorWaitTime {
-			if shouldPollCursor(false, false, c.lastEmitVis, c.hasEmittedCur, time.Since(c.lastCursorPoll)) {
+			if shouldPollCursor(false, false, lastEmitVis, hasEmitted, sincePoll) {
 				c.maybeEmitCursor()
+			}
+			if !localMode && cursorDirty && c.hasFrame {
+				if idx, rerr := c.gpuProc.RecompositeCursor(c.lastPointerVis, int(c.lastPointerX), int(c.lastPointerY)); rerr == nil {
+					return idx, false, time.Since(t0).Nanoseconds(), nil
+				}
 			}
 			if forceFrame && c.hasFrame {
 				if idx, ok := c.gpuProc.LastNV12Slot(); ok {
@@ -563,15 +620,20 @@ func (c *DXGICapturer) captureNextNV12SlotInternal(timeoutMs uint32, forceFrame 
 
 		if frameInfo.lastMouseUpdateTime != 0 {
 			vis := frameInfo.pointerPosition.visible != 0
+			x := frameInfo.pointerPosition.x
+			y := frameInfo.pointerPosition.y
 			visChanged := !c.hasPointerVis || vis != c.lastPointerVis
-			c.lastPointerX = frameInfo.pointerPosition.x
-			c.lastPointerY = frameInfo.pointerPosition.y
+			if !localMode && cursorStateChanged(c.lastPointerVis, c.lastPointerX, c.lastPointerY, vis, x, y) {
+				cursorDirty = true
+			}
+			c.lastPointerX = x
+			c.lastPointerY = y
 			c.lastPointerVis = vis
 			c.hasPointerVis = true
-			if shouldPollCursor(true, visChanged, c.lastEmitVis, c.hasEmittedCur, time.Since(c.lastCursorPoll)) {
+			if shouldPollCursor(true, visChanged, lastEmitVis, hasEmitted, sincePoll) {
 				c.maybeEmitCursor()
 			}
-		} else if shouldPollCursor(false, false, c.lastEmitVis, c.hasEmittedCur, time.Since(c.lastCursorPoll)) {
+		} else if shouldPollCursor(false, false, lastEmitVis, hasEmitted, sincePoll) {
 			c.maybeEmitCursor()
 		}
 
@@ -582,8 +644,13 @@ func (c *DXGICapturer) captureNextNV12SlotInternal(timeoutMs uint32, forceFrame 
 				desktopRes = nil
 			}
 			_, _, _ = syscall.SyscallN(comSlot(c.dupl, 14), uintptr(c.dupl))
-			if attempt+1 < maxDrain && time.Now().Before(deadline) {
+			if attempt+1 < maxDrain && ((!localMode && cursorDirty) || time.Now().Before(deadline)) {
 				continue
+			}
+			if !localMode && cursorDirty && c.hasFrame {
+				if idx, rerr := c.gpuProc.RecompositeCursor(c.lastPointerVis, int(c.lastPointerX), int(c.lastPointerY)); rerr == nil {
+					return idx, false, time.Since(t0).Nanoseconds(), nil
+				}
 			}
 			if forceFrame && c.hasFrame {
 				if idx, ok := c.gpuProc.LastNV12Slot(); ok {
@@ -596,6 +663,12 @@ func (c *DXGICapturer) captureNextNV12SlotInternal(timeoutMs uint32, forceFrame 
 		break
 	}
 	if !acquired {
+		localMode := c.isLocalCursorMode()
+		if !localMode && cursorDirty && c.hasFrame {
+			if idx, rerr := c.gpuProc.RecompositeCursor(c.lastPointerVis, int(c.lastPointerX), int(c.lastPointerY)); rerr == nil {
+				return idx, false, time.Since(t0).Nanoseconds(), nil
+			}
+		}
 		if forceFrame && c.hasFrame {
 			if idx, ok := c.gpuProc.LastNV12Slot(); ok {
 				return idx, true, time.Since(t0).Nanoseconds(), nil
@@ -637,7 +710,8 @@ func (c *DXGICapturer) captureNextNV12SlotInternal(timeoutMs uint32, forceFrame 
 		return -1, false, 0, fmt.Errorf("%w (%dx%d -> %dx%d)", errDisplayModeChanged, c.srcW, c.srcH, texDesc.width, texDesc.height)
 	}
 
-	idx, convErr := c.gpuProc.ConvertToNV12Slot(tex)
+	localMode := c.isLocalCursorMode()
+	idx, convErr := c.gpuProc.ConvertToNV12SlotWithCursor(tex, !localMode && c.lastPointerVis, int(c.lastPointerX), int(c.lastPointerY))
 	comRelease(tex)
 	comRelease(desktopRes)
 	releaseFrame()
@@ -692,8 +766,9 @@ func (c *DXGICapturer) CaptureNext(timeoutMs uint32, forceFrame bool) ([]byte, i
 	var hr uintptr
 	acquired := false
 	for attempt := 0; attempt < maxDrain; attempt++ {
+		localMode, lastEmitVis, hasEmitted, sincePoll := c.cursorPollState()
 		var waitMs uint32
-		if shouldWaitFullDeadline(cursorDirty, c.localCursorMode, false) {
+		if shouldWaitFullDeadline(cursorDirty, localMode, false) {
 			rem := time.Until(deadline)
 			if rem > 0 {
 				waitMs = uint32((rem + time.Millisecond - 1) / time.Millisecond)
@@ -709,10 +784,10 @@ func (c *DXGICapturer) CaptureNext(timeoutMs uint32, forceFrame bool) ([]byte, i
 			uintptr(unsafe.Pointer(&desktopRes)),
 		)
 		if uint32(hr) == dxgiErrorWaitTime {
-			if shouldPollCursor(false, false, c.lastEmitVis, c.hasEmittedCur, time.Since(c.lastCursorPoll)) {
+			if shouldPollCursor(false, false, lastEmitVis, hasEmitted, sincePoll) {
 				c.maybeEmitCursor()
 			}
-			if c.localCursorMode {
+			if localMode {
 				if forceFrame && c.hasFrame {
 					return c.composeOutputWithCursor(), time.Since(t0).Nanoseconds(), 0, nil
 				}
@@ -749,17 +824,17 @@ func (c *DXGICapturer) CaptureNext(timeoutMs uint32, forceFrame bool) ([]byte, i
 			x := frameInfo.pointerPosition.x
 			y := frameInfo.pointerPosition.y
 			visChanged := !c.hasPointerVis || vis != c.lastPointerVis
-			if !c.localCursorMode && cursorStateChanged(c.lastPointerVis, c.lastPointerX, c.lastPointerY, vis, x, y) {
+			if !localMode && cursorStateChanged(c.lastPointerVis, c.lastPointerX, c.lastPointerY, vis, x, y) {
 				cursorDirty = true
 			}
 			c.lastPointerX = x
 			c.lastPointerY = y
 			c.lastPointerVis = vis
 			c.hasPointerVis = true
-			if shouldPollCursor(true, visChanged, c.lastEmitVis, c.hasEmittedCur, time.Since(c.lastCursorPoll)) {
+			if shouldPollCursor(true, visChanged, lastEmitVis, hasEmitted, sincePoll) {
 				c.maybeEmitCursor()
 			}
-		} else if shouldPollCursor(false, false, c.lastEmitVis, c.hasEmittedCur, time.Since(c.lastCursorPoll)) {
+		} else if shouldPollCursor(false, false, lastEmitVis, hasEmitted, sincePoll) {
 			c.maybeEmitCursor()
 		}
 
@@ -770,10 +845,10 @@ func (c *DXGICapturer) CaptureNext(timeoutMs uint32, forceFrame bool) ([]byte, i
 				desktopRes = nil
 			}
 			_, _, _ = syscall.SyscallN(comSlot(c.dupl, 14), uintptr(c.dupl)) // ReleaseFrame
-			if attempt+1 < maxDrain && ((!c.localCursorMode && cursorDirty) || time.Now().Before(deadline)) {
+			if attempt+1 < maxDrain && ((!localMode && cursorDirty) || time.Now().Before(deadline)) {
 				continue
 			}
-			if c.localCursorMode {
+			if localMode {
 				if forceFrame && c.hasFrame {
 					return c.composeOutputWithCursor(), time.Since(t0).Nanoseconds(), 0, nil
 				}

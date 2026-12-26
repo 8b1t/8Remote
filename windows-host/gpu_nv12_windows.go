@@ -86,12 +86,23 @@ type d3dRect struct {
 	bottom int32
 }
 
+// 24-byte D3D11_BOX.
+type d3d11Box struct {
+	left   uint32
+	top    uint32
+	front  uint32
+	right  uint32
+	bottom uint32
+	back   uint32
+}
+
 var (
 	_ [40]byte = [unsafe.Sizeof(d3d11VideoProcessorContentDesc{})]byte{}
 	_ [16]byte = [unsafe.Sizeof(d3d11VideoProcessorInputViewDesc{})]byte{}
 	_ [16]byte = [unsafe.Sizeof(d3d11VideoProcessorOutputViewDesc{})]byte{}
 	_ [72]byte = [unsafe.Sizeof(d3d11VideoProcessorStream{})]byte{}
 	_ [16]byte = [unsafe.Sizeof(d3dRect{})]byte{}
+	_ [24]byte = [unsafe.Sizeof(d3d11Box{})]byte{}
 )
 
 // DXGIGPUProcessor converts captured BGRA ID3D11Texture2D frames into a ring of GPU-resident
@@ -112,13 +123,15 @@ type DXGIGPUProcessor struct {
 	srcW, srcH int
 	dstW, dstH int
 
-	srcTex   unsafe.Pointer
-	srcView  unsafe.Pointer
-	nv12Tex  [gpuNV12RingSize]unsafe.Pointer
-	outViews [gpuNV12RingSize]unsafe.Pointer
-	ringIdx  int
-	lastIdx  int
-	hasLast  bool
+	srcTex      unsafe.Pointer
+	cleanSrcTex unsafe.Pointer
+	srcView     unsafe.Pointer
+	cursorSpans []bgraCursorSpan
+	nv12Tex     [gpuNV12RingSize]unsafe.Pointer
+	outViews    [gpuNV12RingSize]unsafe.Pointer
+	ringIdx     int
+	lastIdx     int
+	hasLast     bool
 }
 
 func NewDXGIGPUProcessor(device, context unsafe.Pointer, srcW, srcH, dstW, dstH, fps int) (*DXGIGPUProcessor, error) {
@@ -283,6 +296,11 @@ func NewDXGIGPUProcessor(device, context unsafe.Pointer, srcW, srcH, dstW, dstH,
 		cleanup()
 		return nil, fmt.Errorf("IMFDXGIDeviceManager::ResetDevice failed: 0x%08x", uint32(hr))
 	}
+	cursorScale := 1
+	if srcH >= 1300 {
+		cursorScale = 2
+	}
+	p.cursorSpans = buildArrowCursorSpans(cursorScale)
 	return p, nil
 }
 
@@ -315,14 +333,63 @@ func (p *DXGIGPUProcessor) wrapTextureSample(tex unsafe.Pointer, timestampUs, du
 	return sample, nil
 }
 
-// ConvertToNV12Slot blts a BGRA ID3D11Texture2D into the next GPU NV12 ring texture and returns its slot index.
-func (p *DXGIGPUProcessor) ConvertToNV12Slot(srcTex unsafe.Pointer) (int, error) {
-	if p.srcTex == nil || p.srcView == nil {
-		return -1, fmt.Errorf("GPU source texture not initialized")
+func (p *DXGIGPUProcessor) ensureCleanSrcTex() error {
+	if p.cleanSrcTex != nil {
+		return nil
 	}
-	// GPU->GPU copy from DXGI duplication texture into our persistent DEFAULT BGRA texture.
-	_, _, _ = syscall.SyscallN(comSlot(p.context, 47), uintptr(p.context), uintptr(p.srcTex), uintptr(srcTex)) // CopyResource
+	srcDesc := d3d11Texture2DDesc{
+		width:         uint32(p.srcW),
+		height:        uint32(p.srcH),
+		mipLevels:     1,
+		arraySize:     1,
+		format:        dxgiFormatB8G8R8A8UNORM,
+		sampleCount:   1,
+		sampleQuality: 0,
+		usage:         d3d11UsageDefault,
+		bindFlags:     0,
+	}
+	var tex unsafe.Pointer
+	hr, _, _ := syscall.SyscallN(comSlot(p.device, 5), uintptr(p.device), uintptr(unsafe.Pointer(&srcDesc)), 0, uintptr(unsafe.Pointer(&tex)))
+	if hrFailed(hr) || tex == nil {
+		return fmt.Errorf("CreateTexture2D(cleanSrcBGRA) failed: 0x%08x", uint32(hr))
+	}
+	p.cleanSrcTex = tex
+	return nil
+}
 
+func (p *DXGIGPUProcessor) compositeCursorOnSrcTex(px, py int) {
+	if p.srcTex == nil || len(p.cursorSpans) == 0 {
+		return
+	}
+	for _, span := range p.cursorSpans {
+		l, t, r, b, pixels, ok := clipCursorSpan(span, px, py, p.srcW, p.srcH)
+		if !ok || len(pixels) == 0 {
+			continue
+		}
+		box := d3d11Box{
+			left:   l,
+			top:    t,
+			front:  0,
+			right:  r,
+			bottom: b,
+			back:   1,
+		}
+		_, _, _ = syscall.SyscallN(
+			comSlot(p.context, 48), // ID3D11DeviceContext::UpdateSubresource
+			uintptr(p.context),
+			uintptr(p.srcTex),
+			0,
+			uintptr(unsafe.Pointer(&box)),
+			uintptr(unsafe.Pointer(&pixels[0])),
+			uintptr(len(pixels)),
+			0,
+		)
+		runtime.KeepAlive(box)
+		runtime.KeepAlive(pixels)
+	}
+}
+
+func (p *DXGIGPUProcessor) bltSrcToNextNV12Slot() (int, error) {
 	idx := p.ringIdx
 	p.ringIdx = (p.ringIdx + 1) % gpuNV12RingSize
 
@@ -347,6 +414,44 @@ func (p *DXGIGPUProcessor) ConvertToNV12Slot(srcTex unsafe.Pointer) (int, error)
 	p.lastIdx = idx
 	p.hasLast = true
 	return idx, nil
+}
+
+// ConvertToNV12SlotWithCursor blts a BGRA ID3D11Texture2D into the next GPU NV12 ring texture,
+// optionally compositing the host arrow cursor when Local Cursor mode is disabled.
+func (p *DXGIGPUProcessor) ConvertToNV12SlotWithCursor(srcTex unsafe.Pointer, drawCursor bool, px, py int) (int, error) {
+	if p.srcTex == nil || p.srcView == nil {
+		return -1, fmt.Errorf("GPU source texture not initialized")
+	}
+	if !drawCursor {
+		// GPU->GPU copy from DXGI duplication texture into our persistent DEFAULT BGRA texture.
+		_, _, _ = syscall.SyscallN(comSlot(p.context, 47), uintptr(p.context), uintptr(p.srcTex), uintptr(srcTex)) // CopyResource
+		return p.bltSrcToNextNV12Slot()
+	}
+	if p.ensureCleanSrcTex() == nil {
+		_, _, _ = syscall.SyscallN(comSlot(p.context, 47), uintptr(p.context), uintptr(p.cleanSrcTex), uintptr(srcTex))
+		_, _, _ = syscall.SyscallN(comSlot(p.context, 47), uintptr(p.context), uintptr(p.srcTex), uintptr(p.cleanSrcTex))
+	} else {
+		_, _, _ = syscall.SyscallN(comSlot(p.context, 47), uintptr(p.context), uintptr(p.srcTex), uintptr(srcTex))
+	}
+	p.compositeCursorOnSrcTex(px, py)
+	return p.bltSrcToNextNV12Slot()
+}
+
+// RecompositeCursor re-blts the saved clean desktop BGRA frame with updated cursor state.
+func (p *DXGIGPUProcessor) RecompositeCursor(drawCursor bool, px, py int) (int, error) {
+	if p.cleanSrcTex == nil || p.srcTex == nil || p.srcView == nil {
+		return -1, fmt.Errorf("clean GPU source texture not initialized")
+	}
+	_, _, _ = syscall.SyscallN(comSlot(p.context, 47), uintptr(p.context), uintptr(p.srcTex), uintptr(p.cleanSrcTex))
+	if drawCursor {
+		p.compositeCursorOnSrcTex(px, py)
+	}
+	return p.bltSrcToNextNV12Slot()
+}
+
+// ConvertToNV12Slot blts a BGRA ID3D11Texture2D into the next GPU NV12 ring texture and returns its slot index.
+func (p *DXGIGPUProcessor) ConvertToNV12Slot(srcTex unsafe.Pointer) (int, error) {
+	return p.ConvertToNV12SlotWithCursor(srcTex, false, 0, 0)
 }
 
 // ConvertToSample blts a BGRA ID3D11Texture2D to the next GPU NV12 ring texture and returns an IMFSample.
@@ -391,6 +496,10 @@ func (p *DXGIGPUProcessor) Close() {
 	if p.srcTex != nil {
 		comRelease(p.srcTex)
 		p.srcTex = nil
+	}
+	if p.cleanSrcTex != nil {
+		comRelease(p.cleanSrcTex)
+		p.cleanSrcTex = nil
 	}
 	for i := 0; i < gpuNV12RingSize; i++ {
 		if p.outViews[i] != nil {

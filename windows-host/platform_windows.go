@@ -316,7 +316,7 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 		sideWG.Wait()
 	}()
 
-	var wantHEVC, wantCursor, wantUDP, wantUDPInput, wantAudio, wantTelemetry atomic.Bool
+	var wantHEVC, wantCursor, cursorAcceptedSent, wantUDP, wantUDPInput, wantAudio, wantTelemetry atomic.Bool
 	hevcArrivedCh := make(chan struct{}, 1)
 	var profileMu sync.Mutex
 	var viewerProfile ViewerDisplayProfile
@@ -594,6 +594,11 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 				}
 			}
 		})
+		if cursorAcceptedSent.CompareAndSwap(false, true) {
+			sendControl(EncodeLocalCursorAccepted())
+			hostLogf("8RCU local cursor accepted (zero-latency overlay active)")
+		}
+		d.EmitCursorNow()
 	}
 
 	if cfg.HookV18Controls != nil {
@@ -613,7 +618,6 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 				capMu.Unlock()
 				if ok && d != nil {
 					attachLocalCursor(d)
-					sendControl(EncodeLocalCursorAccepted())
 				}
 			},
 			OnUDPMediaReq: func() {
@@ -718,16 +722,22 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 		}
 	}
 
-	var capInitErr error
-	capturer, capInitErr = NewBestCapturerForDisplay(cfg.DisplayIndex, effectiveMaxW, effectiveMaxH, cfg.ForceGDI)
+	newCap, capInitErr := NewBestCapturerForDisplay(cfg.DisplayIndex, effectiveMaxW, effectiveMaxH, cfg.ForceGDI)
 	if capInitErr != nil {
 		hostLogf("Screen capture init failed: %v", capInitErr)
 		ch.Close("screen capture failed: " + capInitErr.Error())
 		return
 	}
-	srcW, srcH = capturer.SourceSize()
-	w, h = capturer.Size()
-	dxgiCap, isDXGI = capturer.(*DXGICapturer)
+	newSrcW, newSrcH := newCap.SourceSize()
+	newW, newH := newCap.Size()
+	newDXGI, newIsDXGI := newCap.(*DXGICapturer)
+	capMu.Lock()
+	capturer = newCap
+	dxgiCap = newDXGI
+	isDXGI = newIsDXGI
+	capMu.Unlock()
+	srcW, srcH = newSrcW, newSrcH
+	w, h = newW, newH
 	displayHz := 0.0
 	if isDXGI && dxgiCap != nil {
 		displayHz = dxgiCap.DisplayHz()

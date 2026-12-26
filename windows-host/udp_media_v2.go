@@ -276,18 +276,18 @@ func (o *UDPMediaOpener) openV2(wire []byte) (UDPMediaFragment, error) {
 	}, nil
 }
 
-// udpV2MicroPacePlan spreads UDP v2 datagrams into small sub-ms bursts
-// while keeping total spread <= 4 ms so trailing RS parity shards arrive smoothly.
+// udpV2MicroPacePlan spreads UDP v2 datagrams into compact sub-ms bursts
+// while keeping total spread <= 2.2 ms so trailing RS parity shards arrive smoothly.
 func udpV2MicroPacePlan(totalDatagrams int) (batchSize int, gap time.Duration) {
-	if totalDatagrams <= 8 {
+	if totalDatagrams <= 12 {
 		return totalDatagrams, 0
 	}
-	if totalDatagrams <= 40 {
-		return 7, 380 * time.Microsecond
+	if totalDatagrams <= 48 {
+		return 10, 220 * time.Microsecond
 	}
-	batch := 8
-	gap = 350 * time.Microsecond
-	maxBatches := int(4*time.Millisecond/gap) + 1
+	batch := 10
+	gap = 220 * time.Microsecond
+	maxBatches := int(2200*time.Microsecond/gap) + 1
 	if (totalDatagrams+batch-1)/batch > maxBatches {
 		batch = (totalDatagrams + maxBatches - 1) / maxBatches
 	}
@@ -298,9 +298,18 @@ func busyWaitMicro(d time.Duration) {
 	if d <= 0 {
 		return
 	}
+	if d > 2*time.Millisecond {
+		d = 2 * time.Millisecond
+	}
 	deadline := time.Now().Add(d)
-	for time.Now().Before(deadline) {
-		runtime.Gosched()
+	for {
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			return
+		}
+		if rem > 100*time.Microsecond {
+			runtime.Gosched()
+		}
 	}
 }
 
@@ -376,7 +385,6 @@ func (s *UDPMediaSender) handleNACK(payload []byte, addr *net.UDPAddr) {
 		target = addr
 	}
 	now := time.Now()
-	s.MarkLossEvent(now)
 	s.nackRecv.Add(1)
 
 	remBudget := s.remainingRTXBudgetBytes(now)
@@ -408,6 +416,20 @@ func (s *UDPMediaSender) handleNACK(payload []byte, addr *net.UDPAddr) {
 		s.rtxSent.Add(sentCount)
 		s.datagramsSent.Add(sentCount)
 		s.bytesSent.Add(uint64(sentBytes))
+		triggerElevated := false
+		s.rtxBudgetMu.Lock()
+		if s.nackLossWindowStart.IsZero() || now.Sub(s.nackLossWindowStart) >= time.Second {
+			s.nackLossWindowStart = now
+			s.nackLossCount = 0
+		}
+		s.nackLossCount++
+		if s.nackLossCount >= 3 {
+			triggerElevated = true
+		}
+		s.rtxBudgetMu.Unlock()
+		if triggerElevated {
+			s.MarkLossEvent(now)
+		}
 	}
 }
 

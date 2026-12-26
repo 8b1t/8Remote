@@ -1365,12 +1365,19 @@ func testTransportV2AndRSFEC() throws {
     try expect((try reassembler.assemble(f0, at: 5_200_000)) == nil, "duplicate v2 shard should be ignored")
     let gapMissing = reassembler.missingDataIndicesForNACK(frameID: pFid, includeTail: false)
     try expect(gapMissing == [1], "expected gap NACK index [1], got \(gapMissing)")
+    try expect(reassembler.partialDataCount(frameID: pFid) == 6, "expected partialDataCount == 6")
+    let strictGap1 = reassembler.missingDataIndicesForNACK(frameID: pFid, includeTail: false, minReorderGap: 2)
+    try expect(strictGap1.isEmpty, "expected 1-shard reorder gap ignored when minReorderGap=2, got \(strictGap1)")
     let nackBytes = try UDPMediaCodec.encodeNACK(frameID: pFid, missingIndices: gapMissing)
     let nackDecoded = UDPMediaCodec.decodeNACK(nackBytes)
     try expect(nackDecoded?.frameID == pFid && nackDecoded?.missingIndices == [1], "NACK codec mismatch")
     try expect(UDPMediaCodec.decodeNACK(nackBytes.dropLast()) == nil, "accepted truncated NACK")
-    // Feed shards 3, 4, 5 and RTX shard 1.
-    for idx in [3, 4, 5] {
+    // Feed shard 3 (now gap behind highestSeenIndex=3 is 2 shards -> reported even with minReorderGap=2), then 4, 5 and RTX shard 1.
+    let f3 = try opener.open(pWires[3])
+    try expect((try reassembler.assemble(f3, at: 5_300_003)) == nil, "still missing shard 1")
+    let strictGap2 = reassembler.missingDataIndicesForNACK(frameID: pFid, includeTail: false, minReorderGap: 2)
+    try expect(strictGap2 == [1], "expected 2-shard gap [1] when minReorderGap=2, got \(strictGap2)")
+    for idx in [4, 5] {
         let f = try opener.open(pWires[idx])
         try expect((try reassembler.assemble(f, at: 5_300_000 + UInt64(idx))) == nil, "still missing shard 1")
     }
@@ -1656,6 +1663,8 @@ func testUDPMediaHostSenderLoopback() throws {
     var receivedVSync: (UInt32, UInt32)?
     var receivedInputs: [String] = []
 
+    let boundPort: UInt16
+    do {
     let sender = try UDPMediaHostSender(
         secret: secret, sessionID: sessID, expectedPeer: .ipv4([127, 0, 0, 1]), preferredPort: 0
     ) { port in
@@ -1663,6 +1672,7 @@ func testUDPMediaHostSenderLoopback() throws {
         confirmedSem.signal()
     }
     defer { sender.close() }
+    boundPort = sender.localPort
     sender.enableV2(caps: UDPMediaV2Control.capMacHostBase)
     sender.setOptions(addParity: true, paceBatches: false)
     sender.setTargetBitrate(16_000_000)
@@ -1807,6 +1817,33 @@ func testUDPMediaHostSenderLoopback() throws {
     try expect(gotInputs == ["relativeMove:1", "scroll:2", "move:5"], "UDP input whitelist mismatch: \(gotInputs)")
     let v2Stats = sender.drainV2Stats()
     try expect(v2Stats.rtxSent >= 1 && v2Stats.nackRecv >= 1, "RTX/NACK stats mismatch")
+    }
+
+    // 6. Verify immediate deallocation after close() still closes the UDP FD (no leak).
+    let rebindDeadline = DispatchTime.now().uptimeNanoseconds + 500_000_000
+    var rebound = false
+    while DispatchTime.now().uptimeNanoseconds < rebindDeadline {
+        let probeFd = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+        if probeFd >= 0 {
+            var reuseAddr = sockaddr_in()
+            reuseAddr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            reuseAddr.sin_family = sa_family_t(AF_INET)
+            reuseAddr.sin_port = boundPort.bigEndian
+            reuseAddr.sin_addr = in_addr(s_addr: INADDR_ANY)
+            let rc = withUnsafePointer(to: &reuseAddr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.bind(probeFd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            Darwin.close(probeFd)
+            if rc == 0 {
+                rebound = true
+                break
+            }
+        }
+        usleep(5_000)
+    }
+    try expect(rebound, "UDP socket FD leaked after close() + immediate release (port \(boundPort))")
 }
 
 var tests: [(String, () throws -> Void)] = [

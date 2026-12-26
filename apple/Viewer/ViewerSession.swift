@@ -1125,7 +1125,9 @@ final class ViewerSession: ObservableObject {
                   hybridUDP.reassembler.hasPartial(frameID: frameID) else { return }
             let nowNs = DispatchTime.now().uptimeNanoseconds
             guard hybridUDP.reassembler.canSendNACK(frameID: frameID, at: nowNs, minIntervalNs: minIntervalNs, maxAttempts: 2) else { return }
-            let missing = hybridUDP.reassembler.missingDataIndicesForNACK(frameID: frameID, includeTail: includeTail)
+            let missing = hybridUDP.reassembler.missingDataIndicesForNACK(
+                frameID: frameID, includeTail: includeTail, minReorderGap: includeTail ? 1 : 2
+            )
             guard !missing.isEmpty else { return }
             hybridUDP.reassembler.recordNACKSent(frameID: frameID, at: nowNs)
             self?.udpReceiverBox.sendNACK(frameID: frameID, missing: missing)
@@ -1138,33 +1140,35 @@ final class ViewerSession: ObservableObject {
                     hybridUDP.nackTimers.removeValue(forKey: frameID)
                     guard channel != nil, !hybridUDP.downgradedToTCP,
                           hybridUDP.reassembler.hasPartial(frameID: frameID) else { return }
-                    sendNACKForFrame?(frameID, true, 8_000_000)
+                    sendNACKForFrame?(frameID, true, 10_000_000)
                 }
                 hybridUDP.nackTimers[frameID] = retry
-                decoderQueue.asyncAfter(deadline: .now() + .milliseconds(10), execute: retry)
+                decoderQueue.asyncAfter(deadline: .now() + .milliseconds(12), execute: retry)
             }
         }
         let scheduleNACKTimers: (UInt64, Bool) -> Void = { [weak channel] frameID, isActiveOrKF in
             guard (hybridUDP.v2Caps & UDPMediaV2Control.capNACKRTX) != 0,
                   hybridUDP.reassembler.hasPartial(frameID: frameID) else { return }
-            if !hybridUDP.reassembler.missingDataIndicesForNACK(frameID: frameID, includeTail: false).isEmpty,
+            if !hybridUDP.reassembler.missingDataIndicesForNACK(frameID: frameID, includeTail: false, minReorderGap: 2).isEmpty,
                hybridUDP.nackTimers[frameID] == nil {
                 let work = DispatchWorkItem { [weak channel] in
                     hybridUDP.nackTimers.removeValue(forKey: frameID)
                     guard channel != nil, !hybridUDP.downgradedToTCP else { return }
-                    sendNACKForFrame?(frameID, false, 1_500_000)
+                    sendNACKForFrame?(frameID, false, 3_000_000)
                 }
                 hybridUDP.nackTimers[frameID] = work
-                decoderQueue.asyncAfter(deadline: .now() + .milliseconds(2), execute: work)
+                decoderQueue.asyncAfter(deadline: .now() + .milliseconds(3), execute: work)
             }
             if isActiveOrKF, hybridUDP.tailNackTimers[frameID] == nil {
+                let shardCount = hybridUDP.reassembler.partialDataCount(frameID: frameID) ?? 16
+                let tailDelayMs = min(18, max(9, 6 + shardCount / 8))
                 let work = DispatchWorkItem { [weak channel] in
                     hybridUDP.tailNackTimers.removeValue(forKey: frameID)
                     guard channel != nil, !hybridUDP.downgradedToTCP else { return }
-                    sendNACKForFrame?(frameID, true, 4_000_000)
+                    sendNACKForFrame?(frameID, true, 8_000_000)
                 }
                 hybridUDP.tailNackTimers[frameID] = work
-                decoderQueue.asyncAfter(deadline: .now() + .milliseconds(5), execute: work)
+                decoderQueue.asyncAfter(deadline: .now() + .milliseconds(tailDelayMs), execute: work)
             }
         }
         let handleUDPFragment: (UDPMediaCodec.Fragment) -> Void = { [weak self, weak renderer] fragment in
@@ -1350,14 +1354,18 @@ final class ViewerSession: ObservableObject {
                   fragGopID > hybridUDP.retiredGopID,
                   packet.timestampUs > hybridUDP.lastTCPKeyframeTs,
                   packet.timestampUs > hybridUDP.lastDecodedTs else { return }
+            let v2RTX = (hybridUDP.v2Caps & UDPMediaV2Control.capNACKRTX) != 0
             if let active = hybridUDP.activeGopID {
                 guard fragGopID == active else { return }
             } else {
+                let maxPending = v2RTX ? 6 : 4
+                let directLimit: UInt32 = v2RTX ? 4 : 3
+                let partialLimit: UInt32 = v2RTX ? 6 : 5
                 if fragPIndex == 1 {
                     hybridUDP.activeGopID = fragGopID
-                } else if hybridUDP.pendingOrderedPackets.count < 4 &&
-                          (fragPIndex <= 3 ||
-                           (fragPIndex <= 5 &&
+                } else if hybridUDP.pendingOrderedPackets.count < maxPending &&
+                          (fragPIndex <= directLimit ||
+                           (fragPIndex <= partialLimit &&
                             hybridUDP.reassembler.hasPartial(frameID: UDPMediaCodec.makeFrameID(gopID: fragGopID, pIndex: 1)))) {
                     hybridUDP.activeGopID = fragGopID
                     hybridUDP.pendingOrderedPackets[fragPIndex] = (packet, payload.count)
@@ -1391,12 +1399,15 @@ final class ViewerSession: ObservableObject {
             if fragPIndex < hybridUDP.expectedPIndex { return }
             if fragPIndex > hybridUDP.expectedPIndex {
                 let expectedFrameID = UDPMediaCodec.makeFrameID(gopID: fragGopID, pIndex: hybridUDP.expectedPIndex)
-                if hybridUDP.pendingOrderedPackets.count < 4 &&
-                   (fragPIndex - hybridUDP.expectedPIndex <= 2 ||
-                    (fragPIndex - hybridUDP.expectedPIndex <= 4 &&
+                let maxPending = v2RTX ? 6 : 4
+                let directDelta: UInt32 = v2RTX ? 4 : 2
+                let partialDelta: UInt32 = v2RTX ? 5 : 4
+                if hybridUDP.pendingOrderedPackets.count < maxPending &&
+                   (fragPIndex - hybridUDP.expectedPIndex <= directDelta ||
+                    (fragPIndex - hybridUDP.expectedPIndex <= partialDelta &&
                      hybridUDP.reassembler.hasPartial(frameID: expectedFrameID))) {
                     hybridUDP.pendingOrderedPackets[fragPIndex] = (packet, payload.count)
-                    if (hybridUDP.v2Caps & UDPMediaV2Control.capNACKRTX) != 0 {
+                    if v2RTX {
                         sendNACKForFrame?(expectedFrameID, true, 8_000_000)
                     }
                     scheduleReorderTimer(fragGopID, hybridUDP.expectedPIndex)
@@ -1469,6 +1480,7 @@ final class ViewerSession: ObservableObject {
                     case .state(let x, let y, let kind, let visible):
                         DispatchQueue.main.async { [weak self] in
                             guard let self, self.generation == generation, !self.terminating else { return }
+                            if !self.cursorModel.hostHidesCursor { self.cursorModel.hostHidesCursor = true }
                             if self.cursorModel.kind != kind { self.cursorModel.kind = kind }
                             if self.cursorModel.hostCursorVisible != visible { self.cursorModel.hostCursorVisible = visible }
                             if self.cursorModel.visible != visible { self.cursorModel.visible = visible }

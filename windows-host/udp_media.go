@@ -294,10 +294,12 @@ type UDPMediaSender struct {
 	rtxCache       *UDPRTXCache
 	currentGopID   atomic.Uint32
 	lastLossAtNs   atomic.Int64
-	rtxBudgetMu    sync.Mutex
-	rtxWindowStart time.Time
-	rtxWindowBytes int
-	rtxBitrateBps  atomic.Int64
+	rtxBudgetMu         sync.Mutex
+	rtxWindowStart      time.Time
+	rtxWindowBytes      int
+	nackLossWindowStart time.Time
+	nackLossCount       int
+	rtxBitrateBps       atomic.Int64
 	rtxSent        atomic.Uint64
 	nackRecv       atomic.Uint64
 }

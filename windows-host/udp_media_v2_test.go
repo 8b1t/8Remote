@@ -203,19 +203,102 @@ func TestUDPMediaV2LoopbackRSFECAndNACKRTX(t *testing.T) {
 }
 
 func TestUDPV2MicroPacePlan(t *testing.T) {
-	if b, g := udpV2MicroPacePlan(5); b != 5 || g != 0 {
-		t.Fatalf("plan(5) = (%d, %v)", b, g)
+	if b, g := udpV2MicroPacePlan(12); b != 12 || g != 0 {
+		t.Fatalf("plan(12) = (%d, %v)", b, g)
 	}
-	if b, g := udpV2MicroPacePlan(28); b != 7 || g != 380*time.Microsecond {
+	if b, g := udpV2MicroPacePlan(28); b != 10 || g != 220*time.Microsecond {
 		t.Fatalf("plan(28) = (%d, %v)", b, g)
 	}
-	for _, n := range []int{41, 64, 96, 160, 200} {
+	for _, n := range []int{49, 64, 96, 160, 200} {
 		b, g := udpV2MicroPacePlan(n)
 		sleeps := (n - 1) / b
 		total := time.Duration(sleeps) * g
-		if b < 8 || g <= 0 || total > 4*time.Millisecond {
+		if b < 10 || g <= 0 || total > 2200*time.Microsecond {
 			t.Fatalf("plan(%d) = (batch=%d, gap=%v, total=%v) out of bounds", n, b, g, total)
 		}
+	}
+}
+
+func TestUDPV2ElevatedLossRequiresSustainedNACKs(t *testing.T) {
+	secret := bytes.Repeat([]byte{0x31}, 32)
+	sessionID := bytes.Repeat([]byte{0x44}, 16)
+	confirmedCh := make(chan uint16, 1)
+
+	sender, port, err := NewUDPMediaSender(secret, sessionID, net.ParseIP("127.0.0.1"), func(peerPort uint16) {
+		select {
+		case confirmedCh <- peerPort:
+		default:
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sender.Close()
+	sender.EnableV2(UDPMediaV2CapAll)
+	sender.SetTargetBitrate(18_000_000)
+
+	client, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	target := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(port)}
+
+	v2hSealer, _ := NewUDPMediaSealer(secret, sessionID, UDPMediaDirViewToHost)
+	probes, _ := v2hSealer.Seal(UDPMediaProbeFrameID, sessionID, false)
+	if _, err := client.WriteToUDP(probes[0], target); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-confirmedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("UDP sender did not confirm probe")
+	}
+
+	payload := bytes.Repeat([]byte{0x5a}, 6*UDPMediaV2PayloadBytes-17)
+	for pIdx := uint32(1); pIdx <= 3; pIdx++ {
+		if dg, tooLarge, err := sender.SendFrameV2(1, pIdx, payload, false); err != nil || tooLarge || dg < 6 {
+			t.Fatalf("SendFrameV2(pIdx=%d) got dg=%d tooLarge=%v err=%v", pIdx, dg, tooLarge, err)
+		}
+	}
+	sendNACK := func(pIdx uint32) {
+		t.Helper()
+		nb, err := EncodeUDPNACK(MakeUDPMediaFrameID(1, pIdx), []uint16{0})
+		if err != nil {
+			t.Fatal(err)
+		}
+		wires, err := v2hSealer.Seal(UDPMediaNACKFrameID, nb, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := client.WriteToUDP(wires[0], target); err != nil {
+			t.Fatal(err)
+		}
+	}
+	waitStats := func(wantNACK uint64) {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if sender.nackRecv.Load() >= wantNACK && sender.rtxSent.Load() >= wantNACK {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for nack/rtx=%d (got nack=%d rtx=%d)", wantNACK, sender.nackRecv.Load(), sender.rtxSent.Load())
+	}
+
+	sendNACK(1)
+	waitStats(1)
+	sendNACK(2)
+	waitStats(2)
+	if sender.IsElevatedLoss(time.Now()) {
+		t.Fatal("expected IsElevatedLoss=false after only 2 RTX-producing NACKs")
+	}
+
+	sendNACK(3)
+	waitStats(3)
+	if !sender.IsElevatedLoss(time.Now()) {
+		t.Fatal("expected IsElevatedLoss=true after 3 RTX-producing NACKs within 1s")
 	}
 }
 

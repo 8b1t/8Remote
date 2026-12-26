@@ -275,6 +275,86 @@ func DrawNV12Cursor(nv12 []byte, w, h, x, y int) {
 	}
 }
 
+type bgraCursorSpan struct {
+	dy   int
+	x0   int
+	x1   int
+	bgra []byte
+}
+
+func buildArrowCursorSpans(scale int) []bgraCursorSpan {
+	if scale < 1 {
+		scale = 1
+	}
+	var spans []bgraCursorSpan
+	for dy, row := range nv12ArrowCursor {
+		for x := 0; x < len(row); {
+			if row[x] == ' ' {
+				x++
+				continue
+			}
+			x0 := x
+			for x < len(row) && row[x] != ' ' {
+				x++
+			}
+			x1 := x
+			buf := make([]byte, (x1-x0)*scale*4)
+			off := 0
+			for col := x0; col < x1; col++ {
+				var c byte = 255
+				if row[col] == '#' {
+					c = 0
+				}
+				for s := 0; s < scale; s++ {
+					buf[off] = c
+					buf[off+1] = c
+					buf[off+2] = c
+					buf[off+3] = 255
+					off += 4
+				}
+			}
+			for sy := 0; sy < scale; sy++ {
+				spans = append(spans, bgraCursorSpan{
+					dy:   dy*scale + sy,
+					x0:   x0 * scale,
+					x1:   x1 * scale,
+					bgra: buf,
+				})
+			}
+		}
+	}
+	return spans
+}
+
+func clipCursorSpan(span bgraCursorSpan, px, py, imgW, imgH int) (left, top, right, bottom uint32, pixels []byte, ok bool) {
+	if imgW <= 0 || imgH <= 0 || span.x1 <= span.x0 || len(span.bgra) != (span.x1-span.x0)*4 {
+		return 0, 0, 0, 0, nil, false
+	}
+	y := py + span.dy
+	if y < 0 || y >= imgH {
+		return 0, 0, 0, 0, nil, false
+	}
+	l := px + span.x0
+	r := px + span.x1
+	skipLeft := 0
+	if l < 0 {
+		skipLeft = -l
+		l = 0
+	}
+	if r > imgW {
+		r = imgW
+	}
+	if r <= l {
+		return 0, 0, 0, 0, nil, false
+	}
+	byteStart := skipLeft * 4
+	byteEnd := byteStart + (r-l)*4
+	if byteStart < 0 || byteEnd > len(span.bgra) {
+		return 0, 0, 0, 0, nil, false
+	}
+	return uint32(l), uint32(y), uint32(r), uint32(y + 1), span.bgra[byteStart:byteEnd], true
+}
+
 func clampByte(v int) byte {
 	if v < 0 {
 		return 0

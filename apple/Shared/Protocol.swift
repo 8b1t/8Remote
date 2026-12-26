@@ -1043,6 +1043,7 @@ enum UDPMediaCodec {
         private(set) var lastRTXRecoveryFrameID: UInt64?
         var partialFrameCount: Int { partials.count }
         func hasPartial(frameID: UInt64) -> Bool { partials[frameID] != nil }
+        func partialDataCount(frameID: UInt64) -> Int? { partials[frameID]?.count }
 
         func isParityUnrecoverable(frameID: UInt64) -> Bool {
             guard let p = partials[frameID] else { return false }
@@ -1059,10 +1060,11 @@ enum UDPMediaCodec {
             return false
         }
 
-        func missingDataIndicesForNACK(frameID: UInt64, includeTail: Bool) -> [UInt16] {
+        func missingDataIndicesForNACK(frameID: UInt64, includeTail: Bool, minReorderGap: Int = 1) -> [UInt16] {
             guard let p = partials[frameID], p.isV2,
                   p.fragments.count + p.parities.count < p.count else { return [] }
-            let upper = includeTail ? p.count : min(p.count, p.highestSeenIndex)
+            let gap = max(1, minReorderGap)
+            let upper = includeTail ? p.count : max(0, min(p.count, p.highestSeenIndex) - (gap - 1))
             guard upper > 0 else { return [] }
             var missing: [UInt16] = []
             missing.reserveCapacity(min(maxNACKIndices, upper))
@@ -2949,11 +2951,16 @@ final class UDPMediaHostSender: @unchecked Sendable {
     private let readQueue = DispatchQueue(label: "8Remote.udp-host-read", qos: .userInteractive)
     private let rtxCache = UDPRTXCache()
 
+    private final class SocketFD: @unchecked Sendable {
+        let lock = NSLock()
+        var raw: Int32
+        init(_ raw: Int32) { self.raw = raw }
+    }
+
     private let stateLock = NSLock()
     private let sealerLock = NSLock()
-    private let fdLock = NSLock()
+    private let socketFD: SocketFD
 
-    private var fd: Int32
     private var readSource: DispatchSourceRead?
     private var sealer: UDPMediaCodec.Sealer
     private var opener: UDPMediaCodec.Opener // readQueue only
@@ -3031,23 +3038,27 @@ final class UDPMediaHostSender: @unchecked Sendable {
             Darwin.close(sock)
             throw RemoteError.invalid("udp bind failed")
         }
-        self.fd = sock
+        let socketFD = SocketFD(sock)
+        self.socketFD = socketFD
         self.localPort = boundPort
 
         let source = DispatchSource.makeReadSource(fileDescriptor: sock, queue: readQueue)
         source.setEventHandler { [weak self] in
             self?.handleReadable()
         }
-        source.setCancelHandler { [weak self] in
-            guard let self else { return }
-            self.fdLock.lock()
-            let rawFd = self.fd
-            self.fd = -1
-            self.fdLock.unlock()
+        source.setCancelHandler {
+            socketFD.lock.lock()
+            let rawFd = socketFD.raw
+            socketFD.raw = -1
+            socketFD.lock.unlock()
             if rawFd >= 0 { Darwin.close(rawFd) }
         }
         self.readSource = source
         source.resume()
+    }
+
+    deinit {
+        close()
     }
 
     private static func bindSocket(_ sock: Int32, family: Int32, port: UInt16) -> UInt16? {
@@ -3305,10 +3316,10 @@ final class UDPMediaHostSender: @unchecked Sendable {
 
     private func sendSingleDatagram(_ wire: Data, to storage: sockaddr_storage, length: socklen_t) -> Bool {
         for attempt in 0..<2 {
-            fdLock.lock()
-            let sock = fd
+            socketFD.lock.lock()
+            let sock = socketFD.raw
             if sock < 0 {
-                fdLock.unlock()
+                socketFD.lock.unlock()
                 return false
             }
             let sent: Int = wire.withUnsafeBytes { raw in
@@ -3320,7 +3331,7 @@ final class UDPMediaHostSender: @unchecked Sendable {
                 }
             }
             let err = sent < 0 ? errno : 0
-            fdLock.unlock()
+            socketFD.lock.unlock()
             if sent == wire.count { return true }
             if attempt == 0 && (err == ENOBUFS || err == EAGAIN || err == EWOULDBLOCK) {
                 Self.sleepNanoseconds(200_000)
@@ -3360,10 +3371,10 @@ final class UDPMediaHostSender: @unchecked Sendable {
         for _ in 0..<64 {
             var src = sockaddr_storage()
             var srcLen = socklen_t(MemoryLayout<sockaddr_storage>.size)
-            fdLock.lock()
-            let sock = fd
+            socketFD.lock.lock()
+            let sock = socketFD.raw
             if sock < 0 {
-                fdLock.unlock()
+                socketFD.lock.unlock()
                 return
             }
             let count: Int = buf.withUnsafeMutableBytes { raw in
@@ -3374,7 +3385,7 @@ final class UDPMediaHostSender: @unchecked Sendable {
                 }
             }
             let err = count < 0 ? errno : 0
-            fdLock.unlock()
+            socketFD.lock.unlock()
             if count < 0 {
                 if err == EAGAIN || err == EWOULDBLOCK || err == EINTR { return }
                 return
