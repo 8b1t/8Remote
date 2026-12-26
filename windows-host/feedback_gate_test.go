@@ -340,3 +340,36 @@ func TestVideoFeedbackGateWaitForEmpty(t *testing.T) {
 		t.Fatalf("WaitForEmpty returned too early: %v", elapsed)
 	}
 }
+
+func TestVideoFeedbackGateSetMaxWindow(t *testing.T) {
+	gate := NewVideoFeedbackGate(3)
+	_ = gate.AcceptFeedback(func() error { return nil })
+	gate.SetLossTolerant(true)
+	stopCh := make(chan struct{})
+	for i := uint64(1); i <= 3; i++ {
+		p := VideoPacket{TimestampUs: i * 100, Width: 64, Height: 64, AVCC: []byte{0, 0, 0, 1, 0x41}}
+		if err := gate.WaitAndSendPacket(&p, stopCh, func([]byte, bool) error { return nil }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !gate.IsFull() {
+		t.Fatal("expected gate full at window=3")
+	}
+	gate.SetMaxWindow(6)
+	if gate.IsFull() {
+		t.Fatal("expected gate unlocked after SetMaxWindow(6)")
+	}
+	for i := uint64(4); i <= 6; i++ {
+		p := VideoPacket{TimestampUs: i * 100, Width: 64, Height: 64, AVCC: []byte{0, 0, 0, 1, 0x41}}
+		if err := gate.WaitAndSendPacket(&p, stopCh, func([]byte, bool) error { return nil }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !gate.IsFull() {
+		t.Fatal("expected gate full at window=6")
+	}
+	gate.SetMaxWindow(99)
+	if got := gate.credits.maxCount; got != 8 {
+		t.Fatalf("SetMaxWindow(99) clamped to %d, want 8", got)
+	}
+}

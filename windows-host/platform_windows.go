@@ -331,6 +331,7 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 	var udpSender *UDPMediaSender
 	var udpReady atomic.Bool
 	var udpEnabled atomic.Bool
+	var udpV2Caps atomic.Uint32
 	var udpAckedCount atomic.Uint64
 	var udpPeerPort atomic.Uint32
 	var needRecoveryIDR atomic.Bool
@@ -403,7 +404,7 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 	}()
 
 	creditWindow := 4
-	if cfg.CreditWindow >= 1 && cfg.CreditWindow <= 6 {
+	if cfg.CreditWindow >= 1 && cfg.CreditWindow <= 8 {
 		creditWindow = cfg.CreditWindow
 	} else if cfg.LowPing {
 		if cfg.FPS > 60 {
@@ -484,6 +485,10 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 			return
 		}
 		sender.SetOptions(useFEC, paceBatches)
+		sender.SetTargetBitrate(cfg.Bitrate)
+		if caps := uint16(udpV2Caps.Load()); caps != 0 {
+			sender.EnableV2(caps)
+		}
 		sender.SetInputHandlers(cfg.OnUDPInput, cfg.OnUDPGamepad)
 		sender.SetAckHandler(func(ts uint64) {
 			if !udpEnabled.Load() {
@@ -555,12 +560,40 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 					setupUDPOffer()
 				}
 			},
+			OnUDPMediaV2Req: func(caps uint16) {
+				accepted := caps & UDPMediaV2CapAll
+				udpV2Caps.Store(uint32(accepted))
+				udpSenderMu.Lock()
+				s := udpSender
+				udpSenderMu.Unlock()
+				if s != nil {
+					s.EnableV2(accepted)
+				}
+				if accepted != 0 && cfg.CreditWindow == 0 {
+					if cfg.FPS > 60 {
+						gate.SetMaxWindow(8)
+					} else {
+						gate.SetMaxWindow(6)
+					}
+				}
+				sendControl(EncodeUDPMediaV2Accepted(accepted))
+				hostLogf("8RU2 Transport v2 negotiated (caps=0x%x: rsFEC=%v nackRTX=%v udpKF=%v)",
+					accepted,
+					accepted&UDPMediaV2CapRSFEC != 0,
+					accepted&UDPMediaV2CapNACKRTX != 0,
+					accepted&UDPMediaV2CapUDPKeyframe != 0)
+			},
 			OnUDPInputReq: func() {
 				wantUDPInput.Store(true)
 				sendControl(EncodeUDPInputAccepted())
 				hostLogf("8RUI low-latency UDP input + IMA-ADPCM audio active")
 			},
 			OnUDPKeyframeReq: func() {
+				udpSenderMu.Lock()
+				if udpSender != nil {
+					udpSender.MarkLossEvent(time.Now())
+				}
+				udpSenderMu.Unlock()
 				abr.ObserveUDPKeyframeRequest(time.Now())
 				needRecoveryIDR.Store(true)
 				forceKeyPending.Store(true)
@@ -847,6 +880,7 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 						needRecoveryIDR.Store(false)
 						recoverySkipped = 0
 					}
+					var lastKeyframeWasTCP bool
 					if err := gate.WaitAndSendPacket(&pkt, stopCh, func(raw []byte, isKeyframe bool) error {
 						if isKeyframe {
 							gopID++
@@ -855,6 +889,24 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 							}
 							pIndex = 0
 							needRecoveryIDR.Store(false)
+							if udpEnabled.Load() && (uint16(udpV2Caps.Load())&UDPMediaV2CapUDPKeyframe) != 0 {
+								udpSenderMu.Lock()
+								s := udpSender
+								udpSenderMu.Unlock()
+								if s != nil && s.IsConfirmed() {
+									tTx := time.Now()
+									dg, tooLarge, uerr := s.SendFrameV2(gopID, 0, raw, true)
+									if uerr == nil && !tooLarge {
+										lastKeyframeWasTCP = false
+										recordTxSend(time.Since(tTx), len(raw), true, dg)
+										return nil
+									}
+									if uerr != nil {
+										return errUDPFallback
+									}
+								}
+							}
+							lastKeyframeWasTCP = true
 							tTx := time.Now()
 							if err := ch.SendMessage(MsgTypeVideo, raw); err != nil {
 								return err
@@ -876,7 +928,11 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 								if activeMsg != nil {
 									sendControl(activeMsg)
 								}
-								hostLogf("8RUD hybrid UDP + XOR FEC path active on GOP %d (TCP keyframes, UDP P-frames)", gopID)
+								if udpV2Caps.Load() != 0 {
+									hostLogf("8RU2 Transport v2 active on GOP %d (RS-FEC + NACK/RTX + UDP IDR)", gopID)
+								} else {
+									hostLogf("8RUD hybrid UDP + XOR FEC path active on GOP %d (TCP keyframes, UDP P-frames)", gopID)
+								}
 							}
 							return nil
 						}
@@ -889,13 +945,25 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 								if pIndex == 0 {
 									pIndex = 1
 								}
-								tTx := time.Now()
-								if dg, uerr := s.SendPFrame(gopID, pIndex, raw); uerr == nil {
-									recordTxSend(time.Since(tTx), len(raw), false, dg)
-									return nil
+								if udpV2Caps.Load() != 0 {
+									tTx := time.Now()
+									dg, tooLarge, uerr := s.SendFrameV2(gopID, pIndex, raw, false)
+									if uerr == nil && !tooLarge {
+										recordTxSend(time.Since(tTx), len(raw), false, dg)
+										return nil
+									}
+									if uerr != nil {
+										return errUDPFallback
+									}
+								} else {
+									tTx := time.Now()
+									if dg, uerr := s.SendPFrame(gopID, pIndex, raw); uerr == nil {
+										recordTxSend(time.Since(tTx), len(raw), false, dg)
+										return nil
+									}
+									// Return sentinel so disableUDP(true) runs outside gate.sendMu (no deadlock).
+									return errUDPFallback
 								}
-								// Return sentinel so disableUDP(true) runs outside gate.sendMu (no deadlock).
-								return errUDPFallback
 							}
 						}
 						tTx := time.Now()
@@ -915,7 +983,7 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 						}
 						return
 					}
-					if pkt.IsKeyframe && udpEnabled.Load() && len(pkt.AVCC) > 24_000 {
+					if pkt.IsKeyframe && lastKeyframeWasTCP && udpEnabled.Load() && len(pkt.AVCC) > 24_000 {
 						// Brief drain after recovery TCP IDRs (wakes immediately on viewer ACK, ~9-12 ms on LAN)
 						// so the new GOP's first UDP P-frame does not collide with TCP IDR segments in the Wi-Fi AP queue.
 						gate.WaitForEmpty(14*time.Millisecond, stopCh)
@@ -1233,6 +1301,12 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 			if cfg.InputTelemetrySnapshot != nil {
 				allowIn, keysRx, inErr = cfg.InputTelemetrySnapshot()
 			}
+			var rtxSent uint32
+			udpSenderMu.Lock()
+			if udpSender != nil {
+				rtxSent, _ = udpSender.DrainV2Stats()
+			}
+			udpSenderMu.Unlock()
 			teleSeq++
 			sample := HostTelemetrySample{
 				V:               1,
@@ -1261,6 +1335,8 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 				InErr:           inErr,
 				DispHz:          round1(displayHz),
 				VBlankLock:      pacer.VBlankLocked(),
+				UDPV2:           udpEnabled.Load() && udpV2Caps.Load() != 0,
+				RtxSent:         rtxSent,
 			}
 			winFrames, winCapNs, winCapMaxNs, winEncNs, winEncMaxNs, winCreditWaitMaxNs, winHostGapMaxUs, winNoNew = 0, 0, 0, 0, 0, 0, 0, 0
 			if payload, terr := EncodeHostTelemetrySample(sample); terr == nil {
@@ -1311,6 +1387,11 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 					hostLogf("Adaptive bitrate: %.1f Mbps -> %.1f Mbps (tier %d/%d, ackRtt=%.1fms ema=%.1fms)",
 						float64(appliedBitrate)/1_000_000.0, float64(desired)/1_000_000.0, tier, maxTier, lastRtt, ema)
 					appliedBitrate = desired
+					udpSenderMu.Lock()
+					if udpSender != nil {
+						udpSender.SetTargetBitrate(desired)
+					}
+					udpSenderMu.Unlock()
 				} else {
 					abrSupported = false
 					hostLogf("Adaptive bitrate disabled: encoder rejected dynamic bitrate update")
@@ -1362,7 +1443,7 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 				return
 			}
 			capNs = cns
-			pacer.OnFrameCaptured(iterStart)
+			pacer.OnFrameCaptured(time.Now())
 			if forceKeyPending.Swap(false) {
 				enc.ForceKeyframe()
 			}
@@ -1444,7 +1525,7 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 				ch.Close("capture error: " + err.Error())
 				return
 			}
-			pacer.OnFrameCaptured(iterStart)
+			pacer.OnFrameCaptured(time.Now())
 			if forceKeyPending.Swap(false) {
 				enc.ForceKeyframe()
 			}

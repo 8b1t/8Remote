@@ -223,7 +223,7 @@ for e in shown:
         f"{int(e.get('idrD', 0)):3d} {int(e.get('kfReqD', 0)):3d} {int(e.get('fecD', 0)):3d} "
         f"{int(e.get('dropD', 0)):3d}({int(e.get('expD', 0))}/{int(e.get('reoD', 0))}/{int(e.get('unrD', 0))}/{int(e.get('oooD', 0))}/{int(e.get('decDropD', 0))})"
     )
-    mode = "U" if e.get("udp") else "T"
+    mode = "U2" if (pc and pc.get("udpV2")) else ("U" if e.get("udp") else "T")
     lock = "1" if e.get("gameLock") else "0"
     m_ev = int(e.get("mouseEvents", 0) or 0)
     tag_text = ",".join(tags) if tags else "-"
@@ -234,7 +234,7 @@ for e in shown:
         f"{float(e.get('gapMaxMs', 0)):3.0f}/{float(e.get('srcGapMaxMs', 0)):3.0f} "
         f"{float(e.get('transitMaxMs', 0)):3.0f} | "
         f"{float(e.get('pingMs', 0)):4.0f} | "
-        f"{pc_str} | {drop_str:<26} | {m_ev:2d}{mode}{lock} | {tag_text}"
+        f"{pc_str} | {drop_str:<26} | {m_ev:2d}{mode:>2}{lock} | {tag_text}"
     )
 
 def p95(vals):
@@ -307,6 +307,14 @@ if disp_hz_vals:
     vb_vals = [bool(p.get("vblankLock", False)) for p in pcs if p.get("dispHz") is not None and float(p["dispHz"]) > 0]
     vb_str = "ON" if (vb_vals and all(vb_vals)) else ("OFF" if (vb_vals and not any(vb_vals)) else "mixed")
     print(f"  PC Display: latest={disp_hz_vals[-1]:.1f}Hz avg={avg(disp_hz_vals):.1f}Hz | vblankLock={vb_str}")
+
+has_v2 = any(p.get("udpV2") for p in pcs) or any(int(e.get("nackD", 0) or 0) > 0 or int(e.get("rtxRecD", 0) or 0) > 0 for e in shown)
+if has_v2:
+    rs_rec = sum(int(e.get("fecD", 0) or 0) for e in shown)
+    nack_sent = sum(int(e.get("nackD", 0) or 0) for e in shown)
+    rtx_rec = sum(int(e.get("rtxRecD", 0) or 0) for e in shown)
+    pc_rtx = sum(int(p.get("rtxSent", 0) or 0) for p in pcs)
+    print(f"  Transport v2: RS-FEC recovered={rs_rec} | NACK sent={nack_sent} | RTX recovered={rtx_rec} | PC RTX shards={pc_rtx}")
 
 has_pc = any(e.get("pc") for e in shown)
 if not has_pc:

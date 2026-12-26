@@ -115,11 +115,28 @@ func TestFramePacerVBlankAndDriftFreeGrid(t *testing.T) {
 	if diff := p.nextAt.Sub(wantNext); diff != 0 {
 		t.Fatalf("grid drifted by %v (got %v want %v)", diff, p.nextAt, wantNext)
 	}
-	// A stall > interval resets the grid instead of bursting catch-up frames.
+	// A stall > interval/2 resets the grid instead of bursting catch-up frames.
 	stallAt := p.nextAt.Add(120 * time.Millisecond)
 	p.OnFrameCaptured(stallAt)
 	wantReset := stallAt.Add(time.Second / 60)
 	if p.nextAt != wantReset {
 		t.Fatalf("stall reset = %v, want %v", p.nextAt, wantReset)
+	}
+
+	// Simulate 240Hz display where CaptureNext blocks ~14ms per frame:
+	// anchoring after capture keeps steady ~16.67ms cadence without double-waiting.
+	p240 := newFramePacer(60, 240.0, true)
+	cur := t0
+	cur = cur.Add(14 * time.Millisecond)
+	p240.OnFrameCaptured(cur)
+	for i := 0; i < 10; i++ {
+		w := p240.WaitDuration(cur)
+		if w < 16*time.Millisecond || w > 17*time.Millisecond {
+			t.Fatalf("iter %d: unexpected 240Hz wait duration %v", i, w)
+		}
+		cur = cur.Add(w)
+		// Capture finishes 14ms later (> interval/2 past slot) and re-anchors cleanly.
+		cur = cur.Add(14 * time.Millisecond)
+		p240.OnFrameCaptured(cur)
 	}
 }

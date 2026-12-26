@@ -327,17 +327,251 @@ enum UDPMediaControl: Equatable, Sendable {
     }
 }
 
-/// Production AEAD fragment codec with single-shard XOR FEC for hybrid UDP P-frames.
+/// Negotiates Transport v2 (`8RU2 v1`): GF(2^8) RS-FEC, fast UDP NACK/RTX, and pure-UDP IDR keyframes.
+enum UDPMediaV2Control: Equatable, Sendable {
+    static let capRSFEC: UInt16 = 1 << 0
+    static let capNACKRTX: UInt16 = 1 << 1
+    static let capUDPKeyframe: UInt16 = 1 << 2
+    static let capAll: UInt16 = capRSFEC | capNACKRTX | capUDPKeyframe
+
+    case request(caps: UInt16)
+    case accepted(caps: UInt16)
+
+    private static let magic = Data([0x38, 0x52, 0x55, 0x32]) // 8RU2
+
+    static func matches(_ data: Data) -> Bool { data.starts(with: magic) }
+
+    func encode() -> Data {
+        var data = Self.magic
+        data.append(1) // version 1
+        switch self {
+        case .request(let caps):
+            data.append(1)
+            data.appendBE(caps)
+        case .accepted(let caps):
+            data.append(2)
+            data.appendBE(caps)
+        }
+        return data
+    }
+
+    static func decode(_ data: Data) throws -> Self {
+        guard data.count == 8, matches(data) else {
+            throw RemoteError.invalid("Invalid UDP v2 control message.")
+        }
+        let bytes = [UInt8](data)
+        guard bytes[4] == 1 else { throw RemoteError.invalid("Unsupported UDP v2 control version.") }
+        let caps = UInt16(bytes[6]) << 8 | UInt16(bytes[7])
+        switch bytes[5] {
+        case 1: return .request(caps: caps)
+        case 2: return .accepted(caps: caps)
+        default: throw RemoteError.invalid("Unknown UDP v2 control command.")
+        }
+    }
+}
+
+/// Systematic Cauchy Reed-Solomon FEC over GF(2^8) (poly 0x11d, generator 2),
+/// matching `windows-host/rs_fec.go` bit-for-bit.
+enum GF256RS {
+    static let maxDataShards = 160
+    static let maxTotalShards = 255
+
+    private static let tables: (exp: [UInt8], log: [UInt8], mul: [UInt8]) = {
+        var exp = [UInt8](repeating: 0, count: 512)
+        var log = [UInt8](repeating: 0, count: 256)
+        var x = 1
+        for i in 0..<255 {
+            exp[i] = UInt8(x)
+            exp[i + 255] = UInt8(x)
+            log[x] = UInt8(i)
+            x <<= 1
+            if (x & 0x100) != 0 {
+                x ^= 0x11d
+            }
+        }
+        var mul = [UInt8](repeating: 0, count: 256 * 256)
+        for a in 1..<256 {
+            let logA = Int(log[a])
+            let base = a << 8
+            for b in 1..<256 {
+                mul[base | b] = exp[logA + Int(log[b])]
+            }
+        }
+        return (exp, log, mul)
+    }()
+
+    @inline(__always)
+    private static func inv(_ a: UInt8) -> UInt8 {
+        precondition(a != 0)
+        return tables.exp[255 - Int(tables.log[Int(a)])]
+    }
+
+    @inline(__always)
+    private static func cauchyCoeff(dataCount: Int, parityRow: Int, dataCol: Int) -> UInt8 {
+        inv(UInt8(dataCount + parityRow) ^ UInt8(dataCol))
+    }
+
+    private static func mulXorSlice(_ dst: inout [UInt8], _ src: [UInt8], coeff: UInt8) {
+        if coeff == 0 || src.isEmpty { return }
+        let count = src.count
+        if coeff == 1 {
+            for i in 0..<count { dst[i] ^= src[i] }
+            return
+        }
+        let base = Int(coeff) << 8
+        tables.mul.withUnsafeBufferPointer { tbl in
+            for i in 0..<count {
+                dst[i] ^= tbl[base | Int(src[i])]
+            }
+        }
+    }
+
+    static func encodeParity(dataShards: [Data], parityCount: Int, shardLen: Int) throws -> [Data] {
+        let dataCount = dataShards.count
+        guard dataCount >= 1, dataCount <= maxDataShards,
+              parityCount >= 1, dataCount + parityCount <= maxTotalShards,
+              shardLen > 0 else {
+            throw UDPMediaCodec.Failure.invalid
+        }
+        let byteArrays = dataShards.map { [UInt8]($0) }
+        guard byteArrays.allSatisfy({ $0.count <= shardLen }) else {
+            throw UDPMediaCodec.Failure.invalid
+        }
+        var out: [Data] = []
+        out.reserveCapacity(parityCount)
+        for r in 0..<parityCount {
+            var p = [UInt8](repeating: 0, count: shardLen)
+            for c in 0..<dataCount {
+                mulXorSlice(&p, byteArrays[c], coeff: cauchyCoeff(dataCount: dataCount, parityRow: r, dataCol: c))
+            }
+            out.append(Data(p))
+        }
+        return out
+    }
+
+    private static func invertMatrix(_ mat: [[UInt8]]) throws -> [[UInt8]] {
+        let n = mat.count
+        var work = mat
+        var invMat = (0..<n).map { i -> [UInt8] in
+            var row = [UInt8](repeating: 0, count: n)
+            row[i] = 1
+            return row
+        }
+        for col in 0..<n {
+            var pivot = -1
+            for r in col..<n where work[r][col] != 0 {
+                pivot = r
+                break
+            }
+            guard pivot >= 0 else { throw UDPMediaCodec.Failure.invalid }
+            if pivot != col {
+                work.swapAt(col, pivot)
+                invMat.swapAt(col, pivot)
+            }
+            let scale = inv(work[col][col])
+            if scale != 1 {
+                let base = Int(scale) << 8
+                tables.mul.withUnsafeBufferPointer { tbl in
+                    for j in 0..<n {
+                        work[col][j] = tbl[base | Int(work[col][j])]
+                        invMat[col][j] = tbl[base | Int(invMat[col][j])]
+                    }
+                }
+            }
+            for r in 0..<n where r != col {
+                let factor = work[r][col]
+                if factor == 0 { continue }
+                let pivotWork = work[col]
+                let pivotInv = invMat[col]
+                mulXorSlice(&work[r], pivotWork, coeff: factor)
+                mulXorSlice(&invMat[r], pivotInv, coeff: factor)
+            }
+        }
+        return invMat
+    }
+
+    static func decode(shards: inout [Data?], dataCount: Int, parityCount: Int, shardLen: Int, totalBytes: Int) throws -> Data {
+        let totalShards = dataCount + parityCount
+        guard dataCount >= 1, dataCount <= maxDataShards, parityCount >= 0,
+              totalShards <= maxTotalShards, shardLen > 0, totalBytes > 0,
+              totalBytes <= dataCount * shardLen, shards.count == totalShards else {
+            throw UDPMediaCodec.Failure.invalid
+        }
+        var missing: [Int] = []
+        for c in 0..<dataCount {
+            if let s = shards[c] {
+                if s.count > shardLen { throw UDPMediaCodec.Failure.invalid }
+            } else {
+                missing.append(c)
+            }
+        }
+        if !missing.isEmpty {
+            let e = missing.count
+            var usedParities: [Int] = []
+            usedParities.reserveCapacity(e)
+            for r in 0..<parityCount where usedParities.count < e {
+                if let p = shards[dataCount + r] {
+                    guard p.count == shardLen else { throw UDPMediaCodec.Failure.invalid }
+                    usedParities.append(r)
+                }
+            }
+            guard usedParities.count == e else { throw UDPMediaCodec.Failure.invalid }
+
+            var rhs: [[UInt8]] = []
+            rhs.reserveCapacity(e)
+            var mat: [[UInt8]] = []
+            mat.reserveCapacity(e)
+            let dataBytes: [[UInt8]?] = (0..<dataCount).map { c in shards[c].map { [UInt8]($0) } }
+            for r in usedParities {
+                var buf = [UInt8](shards[dataCount + r]!)
+                for c in 0..<dataCount {
+                    if let present = dataBytes[c], !present.isEmpty {
+                        mulXorSlice(&buf, present, coeff: cauchyCoeff(dataCount: dataCount, parityRow: r, dataCol: c))
+                    }
+                }
+                rhs.append(buf)
+                mat.append(missing.map { m in cauchyCoeff(dataCount: dataCount, parityRow: r, dataCol: m) })
+            }
+            let invMat = try invertMatrix(mat)
+            for (i, m) in missing.enumerated() {
+                var rec = [UInt8](repeating: 0, count: shardLen)
+                for j in 0..<e {
+                    mulXorSlice(&rec, rhs[j], coeff: invMat[i][j])
+                }
+                let expectedSize = min(shardLen, totalBytes - m * shardLen)
+                guard expectedSize >= 0 else { throw UDPMediaCodec.Failure.invalid }
+                shards[m] = Data(rec.prefix(expectedSize))
+            }
+        }
+        var output = Data()
+        output.reserveCapacity(totalBytes)
+        for c in 0..<dataCount {
+            guard let s = shards[c] else { throw UDPMediaCodec.Failure.invalid }
+            output.append(s)
+        }
+        guard output.count >= totalBytes else { throw UDPMediaCodec.Failure.invalid }
+        return output.prefix(totalBytes)
+    }
+}
+
+/// Production AEAD fragment codec supporting both `8RDG v1` (XOR FEC) and `8RDG v2` (Cauchy RS-FEC, RTX, UDP IDR).
 /// Key is HKDF-SHA256(secret, salt=sessionID, info="8Remote/UDPMedia/v1/<dir>").
-/// frameID 1 is reserved for the viewer-to-host probe and frameID 2 for UDP RTT ping/echo;
-/// video P-frames use (gopID << 32) | pIndex.
 enum UDPMediaCodec {
     static let maximumWireBytes = 1200
     static let maximumFrameBytes = 2 * 1024 * 1024
     static let maximumPartialFrames = 8
     static let expiryNanoseconds: UInt64 = 48_000_000
+    static let v2ExpiryNanoseconds: UInt64 = 64_000_000
     static let replayWindow = 4096
     static let payloadBytes = 1140
+    static let v2HeaderBytes = 34
+    static let v2PayloadBytes = 1138
+    static let v2MaxDataShards = GF256RS.maxDataShards
+    static let v2MaxTotalShards = GF256RS.maxTotalShards
+    static let maxNACKIndices = 32
+    static let flagKeyframe: UInt8 = 1 << 0
+    static let flagRTX: UInt8 = 1 << 1
+    static let flagRSFEC: UInt8 = 1 << 2
 
     /// Interleaved XOR FEC parity shard count matching Go `udpParityCount`.
     static func parityCount(for dataShardCount: Int) -> Int {
@@ -354,8 +588,41 @@ enum UDPMediaCodec {
     static let inputFrameID: UInt64 = 4
     static let gamepadFrameID: UInt64 = 5
     static let ackFrameID: UInt64 = 6
+    static let nackFrameID: UInt64 = 7
     private static let headerBytes = 32
+    private static let magicPrefix = Data([0x38, 0x52, 0x44, 0x47]) // "8RDG"
     private static let magic = Data([0x38, 0x52, 0x44, 0x47, 1]) // 8RDG v1
+    private static let v2Magic = Data([0x38, 0x52, 0x44, 0x47, 2]) // 8RDG v2
+
+    static func encodeNACK(frameID: UInt64, missingIndices: [UInt16]) throws -> Data {
+        guard frameID > 0, !missingIndices.isEmpty, missingIndices.count <= maxNACKIndices else {
+            throw Failure.invalid
+        }
+        var out = Data()
+        out.reserveCapacity(9 + 2 * missingIndices.count)
+        append(frameID, to: &out)
+        out.append(UInt8(missingIndices.count))
+        for idx in missingIndices {
+            append(idx, to: &out)
+        }
+        return out
+    }
+
+    static func decodeNACK(_ data: Data) -> (frameID: UInt64, missingIndices: [UInt16])? {
+        guard data.count >= 11 else { return nil }
+        let bytes = [UInt8](data)
+        let count = Int(bytes[8])
+        guard (1...maxNACKIndices).contains(count), bytes.count == 9 + 2 * count else { return nil }
+        let frameID: UInt64 = read(data, at: 0)
+        guard frameID > 0 else { return nil }
+        var indices: [UInt16] = []
+        indices.reserveCapacity(count)
+        for i in 0..<count {
+            let idx = UInt16(bytes[9 + 2 * i]) << 8 | UInt16(bytes[10 + 2 * i])
+            indices.append(idx)
+        }
+        return (frameID, indices)
+    }
 
     enum Direction: UInt8, Sendable { case hostToViewer = 1, viewerToHost = 2 }
     enum Failure: Error { case invalid, authentication, replay, exhausted, capacity }
@@ -366,6 +633,21 @@ enum UDPMediaCodec {
         let count: Int
         let totalBytes: Int
         let payload: Data
+        let version: UInt8
+        let parityCount: Int
+        let flags: UInt8
+
+        init(frameID: UInt64, index: Int, count: Int, totalBytes: Int, payload: Data,
+             version: UInt8 = 1, parityCount: Int = 0, flags: UInt8 = 0) {
+            self.frameID = frameID
+            self.index = index
+            self.count = count
+            self.totalBytes = totalBytes
+            self.payload = payload
+            self.version = version
+            self.parityCount = parityCount
+            self.flags = flags
+        }
     }
 
     static func makeFrameID(gopID: UInt32, pIndex: UInt32) -> UInt64 {
@@ -432,6 +714,48 @@ enum UDPMediaCodec {
             }
             return result
         }
+
+        mutating func sealV2(frameID: UInt64, payload: Data, parityCount: Int, flags: UInt8 = 0) throws -> [Data] {
+            guard frameID > 0, !payload.isEmpty, payload.count <= maximumFrameBytes else { throw Failure.invalid }
+            let count = (payload.count + v2PayloadBytes - 1) / v2PayloadBytes
+            guard count >= 1, count <= v2MaxDataShards, parityCount >= 0, count + parityCount <= v2MaxTotalShards else {
+                throw Failure.invalid
+            }
+            let effectiveFlags = parityCount > 0 ? (flags | UDPMediaCodec.flagRSFEC) : flags
+            var dataShards: [Data] = []
+            dataShards.reserveCapacity(count)
+            for i in 0..<count {
+                let start = i * v2PayloadBytes
+                dataShards.append(payload.subdata(in: start..<min(start + v2PayloadBytes, payload.count)))
+            }
+            let parities = parityCount > 0
+                ? try GF256RS.encodeParity(dataShards: dataShards, parityCount: parityCount, shardLen: v2PayloadBytes)
+                : []
+            let allShards = dataShards + parities
+            let wireCount = allShards.count
+            guard !exhausted, UInt64(wireCount - 1) <= UInt64.max - sequence else { throw Failure.exhausted }
+            var result: [Data] = []
+            result.reserveCapacity(wireCount)
+            for index in 0..<wireCount {
+                let part = allShards[index]
+                var header = v2Magic
+                header.append(direction.rawValue)
+                append(sequence, to: &header)
+                append(frameID, to: &header)
+                append(UInt16(index), to: &header)
+                append(UInt16(count), to: &header)
+                header.append(UInt8(parityCount))
+                header.append(effectiveFlags)
+                append(UInt32(payload.count), to: &header)
+                append(UInt16(part.count), to: &header)
+                var nonce = Data(repeating: 0, count: 4)
+                append(sequence, to: &nonce)
+                let box = try ChaChaPoly.seal(part, using: key, nonce: ChaChaPoly.Nonce(data: nonce), authenticating: header)
+                result.append(header + box.ciphertext + box.tag)
+                if sequence == .max { exhausted = true } else { sequence += 1 }
+            }
+            return result
+        }
     }
 
     struct Opener {
@@ -448,8 +772,15 @@ enum UDPMediaCodec {
         }
 
         mutating func open(_ wire: Data) throws -> Fragment {
-            guard wire.count > headerBytes + 16, wire.count <= maximumWireBytes,
-                  wire.prefix(5) == magic, wire[wire.startIndex + 5] == direction.rawValue else {
+            guard wire.count >= 6, wire.prefix(4) == magicPrefix,
+                  wire[wire.startIndex + 5] == direction.rawValue else {
+                throw Failure.invalid
+            }
+            let version = wire[wire.startIndex + 4]
+            if version == 2 {
+                return try openV2(wire)
+            }
+            guard version == 1, wire.count > headerBytes + 16, wire.count <= maximumWireBytes else {
                 throw Failure.invalid
             }
             let normalized = Data(wire)
@@ -481,7 +812,48 @@ enum UDPMediaCodec {
             } catch { throw Failure.authentication }
             highest = max(highest ?? sequence, sequence)
             seen[slot] = sequence
-            return Fragment(frameID: frame, index: index, count: count, totalBytes: total, payload: payload)
+            return Fragment(frameID: frame, index: index, count: count, totalBytes: total, payload: payload,
+                            version: 1, parityCount: maxParity, flags: 0)
+        }
+
+        private mutating func openV2(_ wire: Data) throws -> Fragment {
+            guard wire.count > v2HeaderBytes + 16, wire.count <= maximumWireBytes else {
+                throw Failure.invalid
+            }
+            let normalized = Data(wire)
+            let sequence: UInt64 = read(normalized, at: 6)
+            let frame: UInt64 = read(normalized, at: 14)
+            let index = Int(read(normalized, at: 22) as UInt16)
+            let count = Int(read(normalized, at: 24) as UInt16)
+            let parityCount = Int(normalized[26])
+            let flags = normalized[27]
+            let total = Int(read(normalized, at: 28) as UInt32)
+            let size = Int(read(normalized, at: 32) as UInt16)
+            guard count >= 1, count <= v2MaxDataShards, count + parityCount <= v2MaxTotalShards,
+                  permitsParity || parityCount == 0,
+                  frame > 0, total > 0, total <= maximumFrameBytes,
+                  count == (total + v2PayloadBytes - 1) / v2PayloadBytes,
+                  index >= 0, index < count + parityCount,
+                  size == (index >= count ? v2PayloadBytes : min(v2PayloadBytes, total - index * v2PayloadBytes)),
+                  normalized.count == v2HeaderBytes + size + 16 else { throw Failure.invalid }
+            if let highest, sequence <= highest && highest - sequence >= UInt64(replayWindow) { throw Failure.replay }
+            let slot = Int(sequence % UInt64(replayWindow))
+            guard seen[slot] != sequence else { throw Failure.replay }
+            var nonce = Data(repeating: 0, count: 4)
+            append(sequence, to: &nonce)
+            let payload: Data
+            do {
+                let box = try ChaChaPoly.SealedBox(
+                    nonce: ChaChaPoly.Nonce(data: nonce),
+                    ciphertext: normalized.subdata(in: v2HeaderBytes..<(normalized.count - 16)),
+                    tag: normalized.suffix(16)
+                )
+                payload = try ChaChaPoly.open(box, using: key, authenticating: normalized.prefix(v2HeaderBytes))
+            } catch { throw Failure.authentication }
+            highest = max(highest ?? sequence, sequence)
+            seen[slot] = sequence
+            return Fragment(frameID: frame, index: index, count: count, totalBytes: total, payload: payload,
+                            version: 2, parityCount: parityCount, flags: flags)
         }
     }
 
@@ -490,9 +862,16 @@ enum UDPMediaCodec {
             let started: UInt64
             let count: Int
             let total: Int
+            let isV2: Bool
+            let parityCount: Int
+            let flags: UInt8
             var fragments: [Int: Data] = [:]
             var parities: [Int: Data] = [:]
+            var highestSeenIndex = -1
             var usedFEC = false
+            var usedRTX = false
+            var nackCount = 0
+            var lastNackNs: UInt64 = 0
         }
         private var partials: [UInt64: Partial] = [:]
         private var highestFrame: UInt64?
@@ -501,11 +880,13 @@ enum UDPMediaCodec {
         private(set) var expiredFrameCount = 0
         private(set) var parityRecoveredCount = 0
         private(set) var lastParityRecoveryFrameID: UInt64?
+        private(set) var lastRTXRecoveryFrameID: UInt64?
         var partialFrameCount: Int { partials.count }
         func hasPartial(frameID: UInt64) -> Bool { partials[frameID] != nil }
 
         func isParityUnrecoverable(frameID: UInt64) -> Bool {
             guard let p = partials[frameID] else { return false }
+            if p.isV2 { return false } // RS-FEC is MDS and NACK/RTX can still rescue missing shards.
             let strideCount = UDPMediaCodec.parityCount(for: p.count)
             guard strideCount > 0 else { return false }
             for (g, _) in p.parities {
@@ -518,15 +899,44 @@ enum UDPMediaCodec {
             return false
         }
 
+        func missingDataIndicesForNACK(frameID: UInt64, includeTail: Bool) -> [UInt16] {
+            guard let p = partials[frameID], p.isV2,
+                  p.fragments.count + p.parities.count < p.count else { return [] }
+            let upper = includeTail ? p.count : min(p.count, p.highestSeenIndex)
+            guard upper > 0 else { return [] }
+            var missing: [UInt16] = []
+            missing.reserveCapacity(min(maxNACKIndices, upper))
+            for idx in 0..<upper where p.fragments[idx] == nil {
+                missing.append(UInt16(idx))
+                if missing.count >= maxNACKIndices { break }
+            }
+            return missing
+        }
+
+        func canSendNACK(frameID: UInt64, at nowNs: UInt64, minIntervalNs: UInt64, maxAttempts: Int) -> Bool {
+            guard let p = partials[frameID], p.isV2, p.nackCount < maxAttempts else { return false }
+            return p.lastNackNs == 0 || (nowNs >= p.lastNackNs && nowNs - p.lastNackNs >= minIntervalNs)
+        }
+
+        mutating func recordNACKSent(frameID: UInt64, at nowNs: UInt64) {
+            guard var p = partials.removeValue(forKey: frameID) else { return }
+            p.nackCount += 1
+            p.lastNackNs = nowNs
+            partials[frameID] = p
+        }
+
         mutating func expire(at now: UInt64) throws {
             guard lastNow.map({ now >= $0 }) ?? true else { throw Failure.invalid }
             lastNow = now
-            for (id, partial) in partials where now - partial.started >= expiryNanoseconds {
-                partials.removeValue(forKey: id)
-                if highestFrame.map({ $0 >= id && $0 - id < UInt64(replayWindow) }) ?? true {
-                    retired[Int(id % UInt64(replayWindow))] = id
+            for (id, partial) in partials {
+                let limit = partial.isV2 ? v2ExpiryNanoseconds : expiryNanoseconds
+                if now - partial.started >= limit {
+                    partials.removeValue(forKey: id)
+                    if highestFrame.map({ $0 >= id && $0 - id < UInt64(replayWindow) }) ?? true {
+                        retired[Int(id % UInt64(replayWindow))] = id
+                    }
+                    if expiredFrameCount < Int.max { expiredFrameCount += 1 }
                 }
-                if expiredFrameCount < Int.max { expiredFrameCount += 1 }
             }
         }
 
@@ -540,13 +950,17 @@ enum UDPMediaCodec {
 
         mutating func assemble(_ fragment: Fragment, at now: UInt64) throws -> Data? {
             lastParityRecoveryFrameID = nil
+            lastRTXRecoveryFrameID = nil
             try expire(at: now)
             let id = fragment.frameID
-            let maxParity = UDPMediaCodec.parityCount(for: fragment.count)
+            let isV2 = fragment.version == 2
+            let shardLen = isV2 ? v2PayloadBytes : payloadBytes
+            let maxParity = isV2 ? fragment.parityCount : UDPMediaCodec.parityCount(for: fragment.count)
             guard id > 0, fragment.totalBytes > 0, fragment.totalBytes <= maximumFrameBytes,
-                  fragment.count == (fragment.totalBytes + payloadBytes - 1) / payloadBytes,
+                  fragment.count == (fragment.totalBytes + shardLen - 1) / shardLen,
+                  !isV2 || (fragment.count <= v2MaxDataShards && fragment.count + maxParity <= v2MaxTotalShards),
                   fragment.index >= 0, fragment.index < fragment.count + maxParity,
-                  fragment.payload.count == (fragment.index >= fragment.count ? payloadBytes : min(payloadBytes, fragment.totalBytes - fragment.index * payloadBytes))
+                  fragment.payload.count == (fragment.index >= fragment.count ? shardLen : min(shardLen, fragment.totalBytes - fragment.index * shardLen))
             else { throw Failure.invalid }
             if let highestFrame, id <= highestFrame && highestFrame - id >= UInt64(replayWindow) { throw Failure.replay }
             let retiredSlot = Int(id % UInt64(replayWindow))
@@ -564,15 +978,62 @@ enum UDPMediaCodec {
                         throw Failure.capacity
                     }
                 }
-                partials[id] = Partial(started: now, count: fragment.count, total: fragment.totalBytes)
+                partials[id] = Partial(started: now, count: fragment.count, total: fragment.totalBytes,
+                                       isV2: isV2, parityCount: maxParity, flags: fragment.flags)
             }
             guard let existing = partials[id],
                   existing.count == fragment.count, existing.total == fragment.totalBytes,
-                  fragment.index >= fragment.count
-                      ? existing.parities[fragment.index - fragment.count] == nil
-                      : existing.fragments[fragment.index] == nil
+                  existing.isV2 == isV2, existing.parityCount == maxParity
             else { throw Failure.invalid }
+            let isDup = fragment.index >= fragment.count
+                ? existing.parities[fragment.index - fragment.count] != nil
+                : existing.fragments[fragment.index] != nil
+            if isDup {
+                if isV2 { return nil } // Ignore harmless duplicate RTX / late shard arrivals.
+                throw Failure.invalid
+            }
             var partial = partials.removeValue(forKey: id)!
+            if fragment.index > partial.highestSeenIndex {
+                partial.highestSeenIndex = fragment.index
+            }
+            if isV2 && (fragment.flags & flagRTX) != 0 {
+                partial.usedRTX = true
+            }
+            if isV2 {
+                if fragment.index >= fragment.count {
+                    partial.parities[fragment.index - fragment.count] = fragment.payload
+                } else {
+                    partial.fragments[fragment.index] = fragment.payload
+                }
+                if partial.fragments.count == partial.count {
+                    var output = Data()
+                    output.reserveCapacity(partial.total)
+                    for index in 0..<partial.count { output.append(partial.fragments[index]!) }
+                    if partial.usedRTX { lastRTXRecoveryFrameID = id }
+                    retired[retiredSlot] = id
+                    return output
+                }
+                if partial.fragments.count + partial.parities.count >= partial.count {
+                    var shards = [Data?](repeating: nil, count: partial.count + partial.parityCount)
+                    for (idx, data) in partial.fragments { shards[idx] = data }
+                    for (r, pdata) in partial.parities { shards[partial.count + r] = pdata }
+                    let output = try GF256RS.decode(
+                        shards: &shards,
+                        dataCount: partial.count,
+                        parityCount: partial.parityCount,
+                        shardLen: v2PayloadBytes,
+                        totalBytes: partial.total
+                    )
+                    partial.usedFEC = true
+                    lastParityRecoveryFrameID = id
+                    if parityRecoveredCount < Int.max { parityRecoveredCount += 1 }
+                    if partial.usedRTX { lastRTXRecoveryFrameID = id }
+                    retired[retiredSlot] = id
+                    return output
+                }
+                partials[id] = partial
+                return nil
+            }
             let groupIndex: Int?
             if fragment.index >= fragment.count {
                 let g = fragment.index - fragment.count
@@ -1720,6 +2181,8 @@ struct HostTelemetrySample: Codable, Equatable, Sendable {
     let inErr: UInt32?
     let dispHz: Double?
     let vblankLock: Bool?
+    let udpV2: Bool?
+    let rtxSent: UInt32?
 
     init(
         v: Int,
@@ -1747,7 +2210,9 @@ struct HostTelemetrySample: Codable, Equatable, Sendable {
         keysRx: UInt32? = nil,
         inErr: UInt32? = nil,
         dispHz: Double? = nil,
-        vblankLock: Bool? = nil
+        vblankLock: Bool? = nil,
+        udpV2: Bool? = nil,
+        rtxSent: UInt32? = nil
     ) {
         self.v = v
         self.seq = seq
@@ -1775,6 +2240,8 @@ struct HostTelemetrySample: Codable, Equatable, Sendable {
         self.inErr = inErr
         self.dispHz = dispHz
         self.vblankLock = vblankLock
+        self.udpV2 = udpV2
+        self.rtxSent = rtxSent
     }
 
     fileprivate var isFiniteAndNonNegative: Bool {

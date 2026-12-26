@@ -216,8 +216,8 @@ func NewCreditWindow(maxCount int) *CreditWindow {
 	if maxCount < 2 {
 		maxCount = 2
 	}
-	if maxCount > 6 {
-		maxCount = 6
+	if maxCount > 8 {
+		maxCount = 8
 	}
 	return &CreditWindow{maxCount: maxCount}
 }
@@ -316,6 +316,7 @@ const (
 	videoCodecHeader     = "8RVC\x01"
 	localCursorHeader    = "8RCU\x01"
 	udpMediaHeader       = "8RUD\x01"
+	udpMediaV2Header     = "8RU2\x01"
 	udpInputHeader       = "8RUI\x01"
 	audioControlHeader   = "8RAU\x01"
 	gamepadControlHeader = "8RGP\x01"
@@ -377,6 +378,8 @@ type HostTelemetrySample struct {
 	InErr           uint32  `json:"inErr,omitempty"`
 	DispHz          float64 `json:"dispHz,omitempty"`
 	VBlankLock      bool    `json:"vblankLock,omitempty"`
+	UDPV2           bool    `json:"udpV2,omitempty"`
+	RtxSent         uint32  `json:"rtxSent,omitempty"`
 }
 
 func IsHostTelemetryRequest(data []byte) bool {
@@ -514,6 +517,21 @@ func IsUDPMediaDisable(data []byte) bool {
 
 func EncodeUDPMediaDisable() []byte {
 	return []byte{'8', 'R', 'U', 'D', 1, 5}
+}
+
+func DecodeUDPMediaV2Request(data []byte) (caps uint16, ok bool) {
+	if len(data) != 8 || string(data[:5]) != udpMediaV2Header || data[5] != 1 {
+		return 0, false
+	}
+	return binary.BigEndian.Uint16(data[6:8]), true
+}
+
+func EncodeUDPMediaV2Accepted(caps uint16) []byte {
+	out := make([]byte, 8)
+	copy(out[:5], udpMediaV2Header)
+	out[5] = 2
+	binary.BigEndian.PutUint16(out[6:8], caps)
+	return out
 }
 
 func IsUDPInputRequest(data []byte) bool {

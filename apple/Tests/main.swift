@@ -1,5 +1,6 @@
 import Foundation
 import CoreGraphics
+import CryptoKit
 import Network
 
 enum TestFailure: Error {
@@ -1294,6 +1295,119 @@ func testV18ProtocolsAndUDPMediaCodec() throws {
     try rejects("accepts truncated 8RDP") { _ = try DisplayProfileControl.decode(dpEncoded.prefix(13)) }
 }
 
+func testTransportV2AndRSFEC() throws {
+    // 1. 8RU2 control negotiation round trip & bounds.
+    let v2Req = UDPMediaV2Control.request(caps: UDPMediaV2Control.capAll).encode()
+    try expect(v2Req.count == 8 && UDPMediaV2Control.matches(v2Req) && (try UDPMediaV2Control.decode(v2Req)) == .request(caps: UDPMediaV2Control.capAll), "8RU2 request round trip differs")
+    let v2Acc = UDPMediaV2Control.accepted(caps: UDPMediaV2Control.capRSFEC | UDPMediaV2Control.capNACKRTX).encode()
+    try expect((try UDPMediaV2Control.decode(v2Acc)) == .accepted(caps: 3), "8RU2 accepted round trip differs")
+    try rejects("accepts truncated 8RU2") { _ = try UDPMediaV2Control.decode(v2Req.prefix(7)) }
+
+    // 2. Deterministic cross-language RS-FEC vector matching Go `windows-host/rs_fec_test.go`.
+    let shardLen = UDPMediaCodec.v2PayloadBytes
+    var vecPayload = Data(count: 5000)
+    for i in 0..<5000 { vecPayload[i] = UInt8((i * 37 + 13) & 0xff) }
+    var vecData: [Data] = []
+    for i in 0..<5 {
+        let s = i * shardLen
+        vecData.append(vecPayload.subdata(in: s..<min(s + shardLen, vecPayload.count)))
+    }
+    let vecParities = try GF256RS.encodeParity(dataShards: vecData, parityCount: 3, shardLen: shardLen)
+    var hasher = SHA256()
+    for p in vecParities { hasher.update(data: p) }
+    let digest = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    try expect(digest == "6905418bccd74b749bf2cab1bd6799cb43e584a0baabf68c526a1cfed756cd6a", "Swift RS-FEC parity SHA-256 mismatch vs Go: \(digest)")
+
+    // 3. 8RDG v2 seal/open, NACK codec, 5-shard burst RS recovery, duplicate RTX shard ignore, and pure-UDP keyframe.
+    let secret = Data(repeating: 0x71, count: 32)
+    let sessionID = Data(repeating: 0x42, count: 16)
+    var sealer = try UDPMediaCodec.Sealer(secret: secret, sessionID: sessionID, direction: .hostToViewer)
+    var opener = try UDPMediaCodec.Opener(secret: secret, sessionID: sessionID, direction: .hostToViewer, permitsParity: true)
+    var reassembler = UDPMediaCodec.Reassembler()
+
+    let fid = UDPMediaCodec.makeFrameID(gopID: 2, pIndex: 0)
+    var kfPayload = Data(count: 20 * shardLen - 123)
+    for i in 0..<kfPayload.count { kfPayload[i] = UInt8((i * 41 + 5) & 0xff) }
+    let wires = try sealer.sealV2(frameID: fid, payload: kfPayload, parityCount: 6, flags: UDPMediaCodec.flagKeyframe)
+    try expect(wires.count == 26, "expected 20 data + 6 RS parity shards")
+
+    var assembled: Data?
+    var lastParityRec: UInt64?
+    for (idx, w) in wires.enumerated() {
+        // Drop 5 consecutive data shards (#4..#8) -> recovered instantaneously on the 20th received shard!
+        if (4...8).contains(idx) { continue }
+        let frag = try opener.open(w)
+        try expect(frag.version == 2 && frag.parityCount == 6 && (frag.flags & UDPMediaCodec.flagKeyframe) != 0, "unexpected v2 keyframe frag header")
+        if assembled != nil {
+            // Trailing extra parity shard after RS completion must be dropped as replay.
+            try rejects("trailing shard after RS completion must be replay") {
+                _ = try reassembler.assemble(frag, at: 1_000_000 + UInt64(idx * 100_000))
+            }
+            continue
+        }
+        if let done = try reassembler.assemble(frag, at: 1_000_000 + UInt64(idx * 100_000)) {
+            assembled = done
+            lastParityRec = reassembler.lastParityRecoveryFrameID
+        }
+    }
+    try expect(assembled == kfPayload && lastParityRec == fid, "RS-FEC 5-shard burst recovery failed")
+
+    // Test partial frame + gap NACK + harmless duplicate shard tolerance + RTX completion.
+    let pFid = UDPMediaCodec.makeFrameID(gopID: 2, pIndex: 1)
+    var pPayload = Data(count: 6 * shardLen - 99)
+    for i in 0..<pPayload.count { pPayload[i] = UInt8((i * 19 + 3) & 0xff) }
+    let pWires = try sealer.sealV2(frameID: pFid, payload: pPayload, parityCount: 1, flags: 0)
+    let f0 = try opener.open(pWires[0])
+    let f2 = try opener.open(pWires[2])
+    try expect((try reassembler.assemble(f0, at: 5_000_000)) == nil, "partial shouldn't finish")
+    try expect((try reassembler.assemble(f2, at: 5_100_000)) == nil, "partial shouldn't finish")
+    // Duplicate shard 0 on v2 partial must be ignored cleanly (no throw).
+    try expect((try reassembler.assemble(f0, at: 5_200_000)) == nil, "duplicate v2 shard should be ignored")
+    let gapMissing = reassembler.missingDataIndicesForNACK(frameID: pFid, includeTail: false)
+    try expect(gapMissing == [1], "expected gap NACK index [1], got \(gapMissing)")
+    let nackBytes = try UDPMediaCodec.encodeNACK(frameID: pFid, missingIndices: gapMissing)
+    let nackDecoded = UDPMediaCodec.decodeNACK(nackBytes)
+    try expect(nackDecoded?.frameID == pFid && nackDecoded?.missingIndices == [1], "NACK codec mismatch")
+    try expect(UDPMediaCodec.decodeNACK(nackBytes.dropLast()) == nil, "accepted truncated NACK")
+    // Feed shards 3, 4, 5 and RTX shard 1.
+    for idx in [3, 4, 5] {
+        let f = try opener.open(pWires[idx])
+        try expect((try reassembler.assemble(f, at: 5_300_000 + UInt64(idx))) == nil, "still missing shard 1")
+    }
+    let f1Orig = try opener.open(pWires[1])
+    let f1RTX = UDPMediaCodec.Fragment(
+        frameID: f1Orig.frameID, index: f1Orig.index, count: f1Orig.count, totalBytes: f1Orig.totalBytes,
+        payload: f1Orig.payload, version: 2, parityCount: 1, flags: UDPMediaCodec.flagRTX | UDPMediaCodec.flagRSFEC
+    )
+    let pDone = try reassembler.assemble(f1RTX, at: 6_000_000)
+    try expect(pDone == pPayload && reassembler.lastRTXRecoveryFrameID == pFid, "RTX completion failed")
+
+    // Verify 17-shard keyframe erasure recovery.
+    var k60Payload = Data(count: 60 * shardLen - 555)
+    for i in 0..<k60Payload.count { k60Payload[i] = UInt8((i * 97 + 31) & 0xff) }
+    var k60Data: [Data] = []
+    for i in 0..<60 {
+        let s = i * shardLen
+        k60Data.append(k60Payload.subdata(in: s..<min(s + shardLen, k60Payload.count)))
+    }
+    let k60Par = try GF256RS.encodeParity(dataShards: k60Data, parityCount: 17, shardLen: shardLen)
+    var k60All: [Data?] = (k60Data + k60Par).map { Optional($0) }
+    for drop in stride(from: 0, to: 51, by: 3) { k60All[drop] = nil } // 17 data shards erased
+    let k60Rec = try GF256RS.decode(shards: &k60All, dataCount: 60, parityCount: 17, shardLen: shardLen, totalBytes: k60Payload.count)
+    try expect(k60Rec == k60Payload, "17/60 keyframe RS recovery failed")
+
+    // 8RTM v2 optional fields round trip.
+    let v2Sample = HostTelemetrySample(
+        v: 1, seq: 99, fps: 60, capAvgMs: 2, capMaxMs: 5,
+        encAvgMs: 2, encMaxMs: 4, sendMaxMs: 3, creditWaitMaxMs: 0,
+        hostGapMaxMs: 17, ackRttMs: 6, out: 1, brMbps: 18,
+        udp: true, gpuPrio: true, noNew: 0, idrSent: 0, idrSkip: 0,
+        udpPkts: 1800, udpMaxDg: 32, maxKB: 35, udpV2: true, rtxSent: 4
+    )
+    let v2Enc = try HostTelemetryControl.sample(v2Sample).encode()
+    try expect((try HostTelemetryControl.decode(v2Enc)) == .sample(v2Sample), "8RTM v2 round trip differs")
+}
+
 var tests: [(String, () throws -> Void)] = [
     ("Handshake authentication", testHandshake),
     ("AEAD direction and sequence", testCipher),
@@ -1313,6 +1427,7 @@ var tests: [(String, () throws -> Void)] = [
     ("Local cursor control encoding and bounds", testLocalCursorControl),
     ("Relative mouse control and coalescing", testRelativeMouseControlAndCoalescing),
     ("v1.8 UDP FEC, audio, and gamepad protocols", testV18ProtocolsAndUDPMediaCodec),
+    ("Transport v2 (8RU2, 8RDG v2, RS-FEC, NACK/RTX)", testTransportV2AndRSFEC),
 ]
 
 guard CommandLine.arguments.dropFirst().allSatisfy({ $0 == "--network" }) else {

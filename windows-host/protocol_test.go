@@ -730,3 +730,40 @@ func TestDisplayProfileControlRoundTripAndBounds(t *testing.T) {
 		t.Fatal("accepted refreshHz > 240")
 	}
 }
+
+func TestUDPMediaV2ControlAndTelemetry(t *testing.T) {
+	req := []byte{'8', 'R', 'U', '2', 1, 1, 0x00, 0x07}
+	caps, ok := DecodeUDPMediaV2Request(req)
+	if !ok || caps != UDPMediaV2CapAll {
+		t.Fatalf("DecodeUDPMediaV2Request = (%x, %v)", caps, ok)
+	}
+	acc := EncodeUDPMediaV2Accepted(caps)
+	if string(acc) != "8RU2\x01\x02\x00\x07" {
+		t.Fatalf("EncodeUDPMediaV2Accepted = %x", acc)
+	}
+	if _, ok := DecodeUDPMediaV2Request(req[:7]); ok {
+		t.Fatal("accepted truncated 8RU2 request")
+	}
+	sample := HostTelemetrySample{
+		V: 1, Seq: 5, FPS: 60, UDP: true, UDPV2: true, RtxSent: 3,
+	}
+	enc, err := EncodeHostTelemetrySample(sample)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dec, err := DecodeHostTelemetrySample(enc)
+	if err != nil || !dec.UDPV2 || dec.RtxSent != 3 {
+		t.Fatalf("8RTM v2 round trip failed: %+v err=%v", dec, err)
+	}
+	// Verify CreditWindow accepts up to 8.
+	w := NewCreditWindow(8)
+	t0 := time.Now()
+	for i := uint64(1); i <= 8; i++ {
+		if err := w.Sent(i, t0.Add(time.Duration(i)*time.Millisecond)); err != nil {
+			t.Fatalf("Sent(%d) failed with window 8: %v", i, err)
+		}
+	}
+	if !w.IsFull() {
+		t.Fatal("expected CreditWindow(8) full after 8 sends")
+	}
+}

@@ -45,12 +45,15 @@ final class ViewerSession: ObservableObject {
     @Published private(set) var hostSupportsUDP = false
     @Published private(set) var hostSupportsUDPInput = false
     @Published private(set) var udpVideoActive = false
+    @Published private(set) var udpV2Active = false
     @Published private(set) var udpVideoRequested = (UserDefaults.standard.object(forKey: "viewerUDPVideoEnabled") as? Bool) ?? true
     @Published private(set) var hostAudioActive = false
     @Published private(set) var audioMuted = false
     @Published private(set) var gamepadBackendReady = false
     @Published private(set) var connectedGamepadCount = 0
     @Published private(set) var udpFECRecoveredCount = 0
+    @Published private(set) var udpRTXRecoveredCount = 0
+    @Published private(set) var udpNackSentCount = 0
     @Published private(set) var udpDroppedFrames = 0
     @Published private(set) var udpDropExpired = 0
     @Published private(set) var udpDropReorder = 0
@@ -762,6 +765,9 @@ final class ViewerSession: ObservableObject {
                 channel?.send(.ping(VideoCodecControl.requestHEVC.encode()))
             }
             if allowsV18 {
+                if !invite.relay {
+                    channel?.send(.ping(UDPMediaV2Control.request(caps: UDPMediaV2Control.capAll).encode()))
+                }
                 if !invite.relay, let req = try? UDPMediaControl.request.encode() {
                     channel?.send(.ping(req))
                 }
@@ -824,6 +830,10 @@ final class ViewerSession: ObservableObject {
             hybridUDP.reorderTimerWork = nil
             hybridUDP.partialExpiryWork?.cancel()
             hybridUDP.partialExpiryWork = nil
+            for (_, w) in hybridUDP.nackTimers { w.cancel() }
+            hybridUDP.nackTimers.removeAll()
+            for (_, w) in hybridUDP.tailNackTimers { w.cancel() }
+            hybridUDP.tailNackTimers.removeAll()
         }
         self.onUDPToggle = { enabled in
             decoderQueue.async {
@@ -939,7 +949,7 @@ final class ViewerSession: ObservableObject {
             let missingFrameID = UDPMediaCodec.makeFrameID(gopID: gopID, pIndex: missingPIndex)
             let unrecoverable = hybridUDP.reassembler.isParityUnrecoverable(frameID: missingFrameID)
             let hasPartial = hybridUDP.reassembler.hasPartial(frameID: missingFrameID)
-            let delayMs = unrecoverable ? 6 : (hasPartial ? 30 : 16)
+            let delayMs = unrecoverable ? 6 : (hasPartial ? 32 : 16)
             let work = DispatchWorkItem { [weak self, weak channel] in
                 hybridUDP.reorderTimerWork = nil
                 guard channel != nil, !hybridUDP.downgradedToTCP, !hybridUDP.awaitingKeyframe,
@@ -1039,11 +1049,66 @@ final class ViewerSession: ObservableObject {
                 }
             }
         }
+        var sendNACKForFrame: ((UInt64, Bool, UInt64) -> Void)?
+        sendNACKForFrame = { [weak self, weak channel] frameID, includeTail, minIntervalNs in
+            guard channel != nil, !hybridUDP.downgradedToTCP,
+                  (hybridUDP.v2Caps & UDPMediaV2Control.capNACKRTX) != 0,
+                  hybridUDP.reassembler.hasPartial(frameID: frameID) else { return }
+            let nowNs = DispatchTime.now().uptimeNanoseconds
+            guard hybridUDP.reassembler.canSendNACK(frameID: frameID, at: nowNs, minIntervalNs: minIntervalNs, maxAttempts: 2) else { return }
+            let missing = hybridUDP.reassembler.missingDataIndicesForNACK(frameID: frameID, includeTail: includeTail)
+            guard !missing.isEmpty else { return }
+            hybridUDP.reassembler.recordNACKSent(frameID: frameID, at: nowNs)
+            self?.udpReceiverBox.sendNACK(frameID: frameID, missing: missing)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.generation == generation, !self.terminating else { return }
+                self.udpNackSentCount += 1
+            }
+            if hybridUDP.nackTimers[frameID] == nil {
+                let retry = DispatchWorkItem { [weak channel] in
+                    hybridUDP.nackTimers.removeValue(forKey: frameID)
+                    guard channel != nil, !hybridUDP.downgradedToTCP,
+                          hybridUDP.reassembler.hasPartial(frameID: frameID) else { return }
+                    sendNACKForFrame?(frameID, true, 8_000_000)
+                }
+                hybridUDP.nackTimers[frameID] = retry
+                decoderQueue.asyncAfter(deadline: .now() + .milliseconds(10), execute: retry)
+            }
+        }
+        let scheduleNACKTimers: (UInt64, Bool) -> Void = { [weak channel] frameID, isActiveOrKF in
+            guard (hybridUDP.v2Caps & UDPMediaV2Control.capNACKRTX) != 0,
+                  hybridUDP.reassembler.hasPartial(frameID: frameID) else { return }
+            if !hybridUDP.reassembler.missingDataIndicesForNACK(frameID: frameID, includeTail: false).isEmpty,
+               hybridUDP.nackTimers[frameID] == nil {
+                let work = DispatchWorkItem { [weak channel] in
+                    hybridUDP.nackTimers.removeValue(forKey: frameID)
+                    guard channel != nil, !hybridUDP.downgradedToTCP else { return }
+                    sendNACKForFrame?(frameID, false, 1_500_000)
+                }
+                hybridUDP.nackTimers[frameID] = work
+                decoderQueue.asyncAfter(deadline: .now() + .milliseconds(2), execute: work)
+            }
+            if isActiveOrKF, hybridUDP.tailNackTimers[frameID] == nil {
+                let work = DispatchWorkItem { [weak channel] in
+                    hybridUDP.tailNackTimers.removeValue(forKey: frameID)
+                    guard channel != nil, !hybridUDP.downgradedToTCP else { return }
+                    sendNACKForFrame?(frameID, true, 4_000_000)
+                }
+                hybridUDP.tailNackTimers[frameID] = work
+                decoderQueue.asyncAfter(deadline: .now() + .milliseconds(5), execute: work)
+            }
+        }
         let handleUDPFragment: (UDPMediaCodec.Fragment) -> Void = { [weak self, weak renderer] fragment in
             guard renderer != nil, !hybridUDP.downgradedToTCP else { return }
             hybridUDP.hasReceivedUDP = true
             let (fragGopID, fragPIndex) = UDPMediaCodec.splitFrameID(fragment.frameID)
-            if fragPIndex == 0 || fragGopID <= hybridUDP.retiredGopID || (hybridUDP.tcpKeyframeOrdinal > 0 && fragGopID < hybridUDP.tcpKeyframeOrdinal) { return }
+            let isUDPKeyframe = (fragPIndex == 0 && (fragment.flags & UDPMediaCodec.flagKeyframe) != 0
+                                 && (hybridUDP.v2Caps & UDPMediaV2Control.capUDPKeyframe) != 0)
+            if (!isUDPKeyframe && fragPIndex == 0) || fragGopID <= hybridUDP.retiredGopID
+                || (!isUDPKeyframe && hybridUDP.tcpKeyframeOrdinal > 0 && fragGopID < hybridUDP.tcpKeyframeOrdinal)
+                || (isUDPKeyframe && hybridUDP.tcpKeyframeOrdinal > 0 && fragGopID <= hybridUDP.tcpKeyframeOrdinal) {
+                return
+            }
             let nowNs = DispatchTime.now().uptimeNanoseconds
             let prevExpired = hybridUDP.reassembler.expiredFrameCount
             let assembled: Data?
@@ -1059,6 +1124,12 @@ final class ViewerSession: ObservableObject {
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.generation == generation, !self.terminating else { return }
                     self.udpFECRecoveredCount += 1
+                }
+            }
+            if hybridUDP.reassembler.lastRTXRecoveryFrameID != nil {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.generation == generation, !self.terminating else { return }
+                    self.udpRTXRecoveredCount += 1
                 }
             }
             if hybridUDP.reassembler.expiredFrameCount > prevExpired {
@@ -1079,11 +1150,14 @@ final class ViewerSession: ObservableObject {
                 schedulePartialExpiryTimer?()
             }
             guard let payload = assembled else {
-                if fragment.index >= fragment.count,
-                   hybridUDP.reassembler.isParityUnrecoverable(frameID: fragment.frameID),
-                   hybridUDP.activeGopID == fragGopID,
-                   fragPIndex == hybridUDP.expectedPIndex,
-                   !hybridUDP.awaitingKeyframe {
+                if fragment.version == 2 {
+                    let isActiveTarget = isUDPKeyframe || (hybridUDP.activeGopID == fragGopID && fragPIndex == hybridUDP.expectedPIndex)
+                    scheduleNACKTimers(fragment.frameID, isActiveTarget)
+                } else if fragment.index >= fragment.count,
+                          hybridUDP.reassembler.isParityUnrecoverable(frameID: fragment.frameID),
+                          hybridUDP.activeGopID == fragGopID,
+                          fragPIndex == hybridUDP.expectedPIndex,
+                          !hybridUDP.awaitingKeyframe {
                     hybridUDP.reorderTimerWork?.cancel()
                     hybridUDP.reorderTimerWork = nil
                     let work = DispatchWorkItem { [weak self, weak channel] in
@@ -1099,6 +1173,81 @@ final class ViewerSession: ObservableObject {
                     }
                     hybridUDP.reorderTimerWork = work
                     decoderQueue.asyncAfter(deadline: .now() + .milliseconds(6), execute: work)
+                }
+                return
+            }
+            hybridUDP.nackTimers.removeValue(forKey: fragment.frameID)?.cancel()
+            hybridUDP.tailNackTimers.removeValue(forKey: fragment.frameID)?.cancel()
+            if isUDPKeyframe {
+                guard let packet = try? VideoPacket.decode(payload), packet.isKeyframe else { return }
+                guard let renderer else { return }
+                cancelUDPTimers()
+                if fragGopID > 1 {
+                    hybridUDP.retiredGopID = max(hybridUDP.retiredGopID, fragGopID - 1)
+                }
+                if let old = hybridUDP.activeGopID {
+                    hybridUDP.retiredGopID = max(hybridUDP.retiredGopID, old)
+                }
+                hybridUDP.tcpKeyframeOrdinal = fragGopID
+                hybridUDP.lastTCPKeyframeTs = packet.timestampUs
+                hybridUDP.activeGopID = fragGopID
+                hybridUDP.expectedPIndex = 1
+                hybridUDP.awaitingKeyframe = false
+                hybridUDP.pendingOrderedPackets.removeAll()
+                if hybridUDP.needsDecoderReset
+                    || (hybridUDP.lastDecodedTs > 0 && packet.timestampUs <= hybridUDP.lastDecodedTs) {
+                    decoder.resetForRecovery()
+                    hybridUDP.lastDecodedTs = 0
+                    hybridUDP.needsDecoderReset = false
+                }
+                hybridUDP.reassembler.prune(retiredGopID: hybridUDP.retiredGopID)
+                let started = DispatchTime.now().uptimeNanoseconds
+                guard renderer.recordEncodedBytes(payload.count, generation: generation) else { return }
+                do {
+                    try decoder.decode(packet)
+                    hybridUDP.lastDecodedTs = packet.timestampUs
+                    hybridUDP.consecutiveUDPFailures = 0
+                    hybridUDP.decodedUDPFrames += 1
+                    let completed = DispatchTime.now().uptimeNanoseconds
+                    _ = renderer.recordDecodeDuration(startedAt: started, completedAt: completed, packetTimestampUs: packet.timestampUs, generation: generation)
+                    let observedCodec = packet.codec
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.generation == generation, !self.terminating else { return }
+                        if self.activeCodec != observedCodec { self.activeCodec = observedCodec }
+                        self.tcpKeyframeCount += 1
+                    }
+                    if acknowledgesVideo.value {
+                        self?.udpReceiverBox.sendAck(packet.timestampUs)
+                        sendFeedback(.decoded(timestampUs: packet.timestampUs))
+                    }
+                    for key in hybridUDP.pendingFutureGops.keys where key <= hybridUDP.retiredGopID || key < fragGopID {
+                        hybridUDP.pendingFutureGops.removeValue(forKey: key)
+                    }
+                    if let queued = hybridUDP.pendingFutureGops.removeValue(forKey: fragGopID) {
+                        var valid = queued.filter {
+                            $0.value.packet.timestampUs > hybridUDP.lastTCPKeyframeTs
+                                && $0.value.packet.timestampUs > hybridUDP.lastDecodedTs
+                        }
+                        if let first = valid.removeValue(forKey: 1) {
+                            for (idx, entry) in valid where idx >= 2 && idx <= 6 {
+                                hybridUDP.pendingOrderedPackets[idx] = entry
+                            }
+                            decodeOrderedUDPChain(first.packet, first.byteCount)
+                        } else if !valid.isEmpty {
+                            let ordered = valid.sorted(by: { $0.key < $1.key })
+                            for (idx, entry) in ordered.prefix(4) where idx <= 6 {
+                                hybridUDP.pendingOrderedPackets[idx] = entry
+                            }
+                            scheduleReorderTimer(fragGopID, 1)
+                        }
+                    }
+                } catch {
+                    enterAwaitingKeyframe(fragGopID, true)
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.generation == generation, !self.terminating else { return }
+                        self.udpDroppedFrames += 1
+                        self.udpDropDecode += 1
+                    }
                 }
                 return
             }
@@ -1158,6 +1307,9 @@ final class ViewerSession: ObservableObject {
                     (fragPIndex - hybridUDP.expectedPIndex <= 4 &&
                      hybridUDP.reassembler.hasPartial(frameID: expectedFrameID))) {
                     hybridUDP.pendingOrderedPackets[fragPIndex] = (packet, payload.count)
+                    if (hybridUDP.v2Caps & UDPMediaV2Control.capNACKRTX) != 0 {
+                        sendNACKForFrame?(expectedFrameID, true, 8_000_000)
+                    }
                     scheduleReorderTimer(fragGopID, hybridUDP.expectedPIndex)
                     return
                 }
@@ -1284,6 +1436,19 @@ final class ViewerSession: ObservableObject {
                     self.failSession("The host sent an invalid UDP input message.")
                 }
                 channel?.close()
+                return
+            }
+            if UDPMediaV2Control.matches(data) {
+                if let msg = try? UDPMediaV2Control.decode(data), case .accepted(let caps) = msg {
+                    let accepted = caps & UDPMediaV2Control.capAll
+                    decoderQueue.async {
+                        hybridUDP.v2Caps = accepted
+                    }
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.generation == generation, !self.terminating else { return }
+                        self.udpV2Active = accepted != 0
+                    }
+                }
                 return
             }
             if UDPMediaControl.matches(data) {
@@ -1958,6 +2123,8 @@ final class ViewerSession: ObservableObject {
             idr: tcpKeyframeCount,
             kfReq: udpKeyframeReqCount,
             fec: udpFECRecoveredCount,
+            rtxRec: udpRTXRecoveredCount,
+            nack: udpNackSentCount,
             drop: udpDroppedFrames,
             exp: udpDropExpired,
             reo: udpDropReorder,
@@ -2137,10 +2304,13 @@ final class ViewerSession: ObservableObject {
         hostSupportsUDPInput = false
         udpInputSeq = 1
         udpVideoActive = false
+        udpV2Active = false
         hostAudioActive = false
         gamepadBackendReady = false
         connectedGamepadCount = 0
         udpFECRecoveredCount = 0
+        udpRTXRecoveredCount = 0
+        udpNackSentCount = 0
         udpDroppedFrames = 0
         udpDropExpired = 0
         udpDropReorder = 0
@@ -2824,10 +2994,13 @@ final class ViewerSession: ObservableObject {
         hostSupportsUDPInput = false
         udpInputSeq = 1
         udpVideoActive = false
+        udpV2Active = false
         hostAudioActive = false
         gamepadBackendReady = false
         connectedGamepadCount = 0
         udpFECRecoveredCount = 0
+        udpRTXRecoveredCount = 0
+        udpNackSentCount = 0
         udpDroppedFrames = 0
         udpDropExpired = 0
         udpDropReorder = 0
@@ -2911,10 +3084,13 @@ final class ViewerSession: ObservableObject {
         hostSupportsRelativeMouse = false
         hostSupportsUDP = false
         udpVideoActive = false
+        udpV2Active = false
         hostAudioActive = false
         gamepadBackendReady = false
         connectedGamepadCount = 0
         udpFECRecoveredCount = 0
+        udpRTXRecoveredCount = 0
+        udpNackSentCount = 0
         udpDroppedFrames = 0
         udpDropExpired = 0
         udpDropReorder = 0
@@ -4463,10 +4639,18 @@ private final class UDPMediaReceiverBox: @unchecked Sendable {
         lock.unlock()
         current?.sendAck(timestampUs)
     }
+
+    func sendNACK(frameID: UInt64, missing: [UInt16]) {
+        lock.lock()
+        let current = receiver
+        lock.unlock()
+        current?.sendNACK(frameID: frameID, missing: missing)
+    }
 }
 
 private struct HybridUDPDecodeState {
     var reassembler = UDPMediaCodec.Reassembler()
+    var v2Caps: UInt16 = 0
     var lastTCPKeyframeTs: UInt64 = 0
     var activeGopID: UInt32?
     var retiredGopID: UInt32 = 0
@@ -4486,6 +4670,8 @@ private struct HybridUDPDecodeState {
     var keyframeRetryWork: DispatchWorkItem?
     var reorderTimerWork: DispatchWorkItem?
     var partialExpiryWork: DispatchWorkItem?
+    var nackTimers: [UInt64: DispatchWorkItem] = [:]
+    var tailNackTimers: [UInt64: DispatchWorkItem] = [:]
 }
 
 private final class ViewerAudioPlayer {
@@ -4792,6 +4978,18 @@ private final class UDPMediaReceiver {
         }
     }
 
+    func sendNACK(frameID: UInt64, missing: [UInt16]) {
+        guard frameID > 0, !missing.isEmpty else { return }
+        guard let payload = try? UDPMediaCodec.encodeNACK(frameID: frameID, missingIndices: missing) else { return }
+        sendQueue.async { [weak self] in
+            guard let self, !self.stoppedBox.value else { return }
+            if let datagrams = try? self.sealer.seal(frameID: UDPMediaCodec.nackFrameID, payload: payload, addParity: false),
+               let wire = datagrams.first {
+                self.connection.send(content: wire, completion: .contentProcessed { _ in })
+            }
+        }
+    }
+
     func stop() {
         stoppedBox.value = true
         sendQueue.async { [weak self] in
@@ -4915,6 +5113,8 @@ private struct PipelineCounters {
     var idr = 0
     var kfReq = 0
     var fec = 0
+    var rtxRec = 0
+    var nack = 0
     var drop = 0
     var exp = 0
     var reo = 0
@@ -4927,6 +5127,8 @@ private struct PipelineCounters {
             idr: max(0, idr - previous.idr),
             kfReq: max(0, kfReq - previous.kfReq),
             fec: max(0, fec - previous.fec),
+            rtxRec: max(0, rtxRec - previous.rtxRec),
+            nack: max(0, nack - previous.nack),
             drop: max(0, drop - previous.drop),
             exp: max(0, exp - previous.exp),
             reo: max(0, reo - previous.reo),
@@ -4964,6 +5166,8 @@ private final class LivePipelineRecorder: @unchecked Sendable {
         let idrD: Int
         let kfReqD: Int
         let fecD: Int
+        let rtxRecD: Int?
+        let nackD: Int?
         let dropD: Int
         let expD: Int
         let reoD: Int
@@ -5078,6 +5282,8 @@ private final class LivePipelineRecorder: @unchecked Sendable {
             idrD: deltas.idr,
             kfReqD: deltas.kfReq,
             fecD: deltas.fec,
+            rtxRecD: deltas.rtxRec,
+            nackD: deltas.nack,
             dropD: deltas.drop,
             expD: deltas.exp,
             reoD: deltas.reo,

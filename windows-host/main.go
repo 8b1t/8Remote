@@ -74,6 +74,7 @@ type StreamV18Hooks struct {
 	OnHEVCReq        func()
 	OnLocalCursorReq func()
 	OnUDPMediaReq    func()
+	OnUDPMediaV2Req  func(uint16)
 	OnUDPInputReq    func()
 	OnUDPKeyframeReq func()
 	OnUDPDisable     func()
@@ -181,7 +182,7 @@ func main() {
 	noUDPFlag := flag.Bool("no-udp", false, "Disable hybrid UDP + XOR FEC P-frames and keep all video on TCP")
 	noFECFlag := flag.Bool("no-fec", false, "Disable single-shard XOR FEC parity on UDP P-frames")
 	lowPingFlag := flag.Bool("low-ping", false, "Enable Lowest Ping mode (50% auto bitrate, 2-frame window, UDP micro-pacing, FEC off)")
-	creditWindowFlag := flag.Int("credit-window", 0, "Optional credit window override (1..6; 0 uses preset default)")
+	creditWindowFlag := flag.Int("credit-window", 0, "Optional credit window override (1..8; 0 uses preset default)")
 	displayFlag := flag.Int("display", 0, "Capture display index (0 = primary, 1+ = secondary or virtual display)")
 	matchDisplayFlag := flag.Bool("match-display", false, "Temporarily match selected display refresh rate/mode to viewer (auto-restores)")
 	noAudioFlag := flag.Bool("no-audio", false, "Disable WASAPI loopback PCM audio forwarding")
@@ -228,8 +229,8 @@ func main() {
 		fmt.Fprintln(os.Stderr, "Error: --fps must be 30, 60, or 120")
 		os.Exit(2)
 	}
-	if *creditWindowFlag < 0 || *creditWindowFlag > 6 {
-		fmt.Fprintln(os.Stderr, "Error: --credit-window must be 0..6")
+	if *creditWindowFlag < 0 || *creditWindowFlag > 8 {
+		fmt.Fprintln(os.Stderr, "Error: --credit-window must be 0..8")
 		os.Exit(2)
 	}
 	if *displayFlag < 0 || *displayFlag > 15 {
@@ -690,7 +691,8 @@ func serveConnectionWithAuth(cfg HostConfig, conn net.Conn, secret []byte, relay
 	var onDecodedACK func(uint64)
 	var fbRequested bool
 	var v18 StreamV18Hooks
-	var hevcReq, cursorReq, udpReq, udpInputReq, audioReq, telemetryReq bool
+	var hevcReq, cursorReq, udpReq, udpV2Req, udpInputReq, audioReq, telemetryReq bool
+	var udpV2Caps uint16
 	var displayProfile ViewerDisplayProfile
 	var hasDisplayProfile bool
 
@@ -714,7 +716,7 @@ func serveConnectionWithAuth(cfg HostConfig, conn net.Conn, secret []byte, relay
 	cfgCopy.HookV18Controls = func(h StreamV18Hooks) {
 		mu.Lock()
 		v18 = h
-		pHEVC, pCur, pUDP, pUDPIn, pAud, pTele := hevcReq, cursorReq, udpReq, udpInputReq, audioReq, telemetryReq
+		pHEVC, pCur, pUDP, pUDPV2, pUDPV2Caps, pUDPIn, pAud, pTele := hevcReq, cursorReq, udpReq, udpV2Req, udpV2Caps, udpInputReq, audioReq, telemetryReq
 		pProf, pHasProf := displayProfile, hasDisplayProfile
 		mu.Unlock()
 		if pHasProf && h.OnDisplayProfile != nil {
@@ -725,6 +727,9 @@ func serveConnectionWithAuth(cfg HostConfig, conn net.Conn, secret []byte, relay
 		}
 		if pCur && h.OnLocalCursorReq != nil {
 			h.OnLocalCursorReq()
+		}
+		if pUDPV2 && h.OnUDPMediaV2Req != nil {
+			h.OnUDPMediaV2Req(pUDPV2Caps)
 		}
 		if pUDP && h.OnUDPMediaReq != nil {
 			h.OnUDPMediaReq()
@@ -842,6 +847,16 @@ func serveConnectionWithAuth(cfg HostConfig, conn net.Conn, secret []byte, relay
 			mu.Unlock()
 			if fn != nil {
 				fn()
+			}
+		},
+		OnUDPMediaV2Req: func(caps uint16) {
+			mu.Lock()
+			udpV2Req = true
+			udpV2Caps = caps
+			fn := v18.OnUDPMediaV2Req
+			mu.Unlock()
+			if fn != nil {
+				fn(caps)
 			}
 		},
 		OnUDPInputReq: func() {

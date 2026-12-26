@@ -86,6 +86,21 @@ func (g *VideoFeedbackGate) SetLossTolerant(enabled bool) {
 	g.mu.Unlock()
 }
 
+// SetMaxWindow dynamically adjusts the bounded credit window size (clamped to [2, 8])
+// and wakes any waiting sender so Transport v2 can decouple capture from single-frame delays.
+func (g *VideoFeedbackGate) SetMaxWindow(maxWindow int) {
+	if maxWindow < 2 {
+		maxWindow = 2
+	}
+	if maxWindow > 8 {
+		maxWindow = 8
+	}
+	g.mu.Lock()
+	g.credits.maxCount = maxWindow
+	g.broadcastWakeLocked()
+	g.mu.Unlock()
+}
+
 // DisableLossTolerant transitions cleanly from loss-tolerant UDP back to strict TCP mode:
 // acquires sendMu before mu so no in-flight UDP send races the transition, records clearedUpTo
 // for any already-sent UDP/pre-reset frames, clears outstanding credits so the forced recovery

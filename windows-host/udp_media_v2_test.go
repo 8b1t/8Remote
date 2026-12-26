@@ -1,0 +1,220 @@
+package main
+
+import (
+	"bytes"
+	"net"
+	"testing"
+	"time"
+)
+
+func TestUDPMediaV2SealOpenReplayAndNACKCodec(t *testing.T) {
+	secret := bytes.Repeat([]byte{0x71}, 32)
+	sessionID := bytes.Repeat([]byte{0x42}, 16)
+	sealer, err := NewUDPMediaSealer(secret, sessionID, UDPMediaDirHostToView)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opener, err := NewUDPMediaOpener(secret, sessionID, UDPMediaDirHostToView, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	payload := make([]byte, 20*UDPMediaV2PayloadBytes-300)
+	for i := range payload {
+		payload[i] = byte((i*29 + 11) & 0xff)
+	}
+	fid := MakeUDPMediaFrameID(3, 7)
+	wires, plainShards, dataCount, err := sealer.SealV2(fid, payload, 4, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dataCount != 20 || len(wires) != 24 || len(plainShards) != 24 {
+		t.Fatalf("unexpected SealV2 shape: dc=%d wires=%d plain=%d", dataCount, len(wires), len(plainShards))
+	}
+
+	// Open with 4 consecutive dropped data shards and recover via RS-FEC.
+	shards := make([][]byte, 24)
+	for i, w := range wires {
+		if i >= 5 && i <= 8 {
+			continue
+		}
+		frag, err := opener.Open(w)
+		if err != nil {
+			t.Fatalf("open v2 shard %d failed: %v", i, err)
+		}
+		if frag.Version != 2 || frag.ParityCount != 4 || frag.Flags&UDPMediaV2FlagRSFEC == 0 {
+			t.Fatalf("unexpected v2 metadata: %+v", frag)
+		}
+		shards[frag.Index] = frag.Payload
+	}
+	rebuilt, err := RSDecode(shards, 20, 4, UDPMediaV2PayloadBytes, len(payload))
+	if err != nil || !bytes.Equal(rebuilt, payload) {
+		t.Fatalf("v2 RS decode failed: err=%v", err)
+	}
+
+	// Replay and tamper checks must fail.
+	if _, err := opener.Open(wires[0]); err == nil {
+		t.Fatal("accepted replayed v2 datagram")
+	}
+	tampered := append([]byte(nil), wires[1]...)
+	tampered[len(tampered)-1] ^= 0xff
+	if _, err := opener.Open(tampered); err == nil {
+		t.Fatal("accepted tampered v2 datagram")
+	}
+
+	// RTX single shard gets a fresh sequence nonce and passes replay ring.
+	rtxWire, err := sealer.SealV2SingleShard(fid, 5, 20, 4, UDPMediaV2FlagRSFEC, uint32(len(payload)), plainShards[5])
+	if err != nil {
+		t.Fatal(err)
+	}
+	rtxFrag, err := opener.Open(rtxWire)
+	if err != nil {
+		t.Fatalf("RTX shard failed Open: %v", err)
+	}
+	if rtxFrag.Flags&UDPMediaV2FlagRTX == 0 || rtxFrag.Index != 5 || !bytes.Equal(rtxFrag.Payload, plainShards[5]) {
+		t.Fatalf("unexpected RTX fragment: index=%d flags=%d", rtxFrag.Index, rtxFrag.Flags)
+	}
+
+	// NACK encode/decode validation.
+	enc, err := EncodeUDPNACK(fid, []uint16{2, 5, 19})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotFID, gotIdx, ok := DecodeUDPNACK(enc)
+	if !ok || gotFID != fid || len(gotIdx) != 3 || gotIdx[0] != 2 || gotIdx[2] != 19 {
+		t.Fatalf("DecodeUDPNACK mismatch: ok=%v fid=%d idx=%v", ok, gotFID, gotIdx)
+	}
+	if _, _, ok := DecodeUDPNACK(enc[:len(enc)-1]); ok {
+		t.Fatal("accepted truncated NACK")
+	}
+}
+
+func TestUDPMediaV2LoopbackRSFECAndNACKRTX(t *testing.T) {
+	secret := bytes.Repeat([]byte{0x61}, 32)
+	sessionID := bytes.Repeat([]byte{0x88}, 16)
+	confirmedCh := make(chan uint16, 1)
+
+	sender, port, err := NewUDPMediaSender(secret, sessionID, net.ParseIP("127.0.0.1"), func(peerPort uint16) {
+		select {
+		case confirmedCh <- peerPort:
+		default:
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sender.Close()
+	sender.EnableV2(UDPMediaV2CapAll)
+	sender.SetTargetBitrate(18_000_000)
+
+	client, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	target := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(port)}
+
+	v2hSealer, _ := NewUDPMediaSealer(secret, sessionID, UDPMediaDirViewToHost)
+	h2vOpener, _ := NewUDPMediaOpener(secret, sessionID, UDPMediaDirHostToView, true)
+
+	probes, _ := v2hSealer.Seal(UDPMediaProbeFrameID, sessionID, false)
+	if _, err := client.WriteToUDP(probes[0], target); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-confirmedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("UDP sender did not confirm probe")
+	}
+
+	// Send oversized frame (>160 shards) -> signals tooLarge=true without error.
+	huge := make([]byte, (RSMaxDataShards+1)*UDPMediaV2PayloadBytes)
+	if dg, tooLarge, err := sender.SendFrameV2(1, 0, huge, true); err != nil || !tooLarge || dg != 0 {
+		t.Fatalf("oversized frame got dg=%d tooLarge=%v err=%v", dg, tooLarge, err)
+	}
+
+	// Send a pure-UDP keyframe (K=20, M=6 -> 26 datagrams). Drop 8 shards (exceeds RS-FEC)
+	// and rescue the remaining 2 missing data shards via authenticated UDP NACK/RTX.
+	kfPayload := make([]byte, 20*UDPMediaV2PayloadBytes-123)
+	for i := range kfPayload {
+		kfPayload[i] = byte((i*41 + 5) & 0xff)
+	}
+	dg, tooLarge, err := sender.SendFrameV2(2, 0, kfPayload, true)
+	if err != nil || tooLarge || dg != 26 {
+		t.Fatalf("SendFrameV2 keyframe got dg=%d tooLarge=%v err=%v, want 26", dg, tooLarge, err)
+	}
+
+	shards := make([][]byte, 26)
+	buf := make([]byte, UDPMediaMaxWireBytes)
+	_ = client.SetReadDeadline(time.Now().Add(2 * time.Second))
+	for i := 0; i < dg; i++ {
+		n, _, err := client.ReadFromUDP(buf)
+		if err != nil {
+			t.Fatalf("read keyframe shard %d: %v", i, err)
+		}
+		frag, err := h2vOpener.Open(buf[:n])
+		if err != nil {
+			t.Fatalf("open keyframe shard %d: %v", i, err)
+		}
+		if frag.Flags&UDPMediaV2FlagKeyframe == 0 {
+			t.Fatal("missing keyframe flag on UDP keyframe shard")
+		}
+		// Simulate dropping 8 data shards (0..7).
+		if frag.Index <= 7 {
+			continue
+		}
+		shards[frag.Index] = frag.Payload
+	}
+
+	// Request 2 missing shards via UDP NACK so 20 total shards become available for RS-FEC!
+	nackPayload, err := EncodeUDPNACK(MakeUDPMediaFrameID(2, 0), []uint16{0, 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nackWires, err := v2hSealer.Seal(UDPMediaNACKFrameID, nackPayload, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.WriteToUDP(nackWires[0], target); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		n, _, err := client.ReadFromUDP(buf)
+		if err != nil {
+			t.Fatalf("read RTX shard %d: %v", i, err)
+		}
+		frag, err := h2vOpener.Open(buf[:n])
+		if err != nil {
+			t.Fatalf("open RTX shard %d: %v", i, err)
+		}
+		if frag.Flags&UDPMediaV2FlagRTX == 0 {
+			t.Fatalf("expected RTX flag on retransmitted shard %d", frag.Index)
+		}
+		shards[frag.Index] = frag.Payload
+	}
+	got, err := RSDecode(shards, 20, 6, UDPMediaV2PayloadBytes, len(kfPayload))
+	if err != nil || !bytes.Equal(got, kfPayload) {
+		t.Fatalf("keyframe RS+RTX recovery failed: err=%v", err)
+	}
+	rtxSent, nackRecv := sender.DrainV2Stats()
+	if rtxSent != 2 || nackRecv != 1 {
+		t.Fatalf("expected rtxSent=2 nackRecv=1, got %d/%d", rtxSent, nackRecv)
+	}
+}
+
+func TestUDPV2MicroPacePlan(t *testing.T) {
+	if b, g := udpV2MicroPacePlan(5); b != 5 || g != 0 {
+		t.Fatalf("plan(5) = (%d, %v)", b, g)
+	}
+	if b, g := udpV2MicroPacePlan(28); b != 7 || g != 380*time.Microsecond {
+		t.Fatalf("plan(28) = (%d, %v)", b, g)
+	}
+	for _, n := range []int{41, 64, 96, 160, 200} {
+		b, g := udpV2MicroPacePlan(n)
+		sleeps := (n - 1) / b
+		total := time.Duration(sleeps) * g
+		if b < 8 || g <= 0 || total > 4*time.Millisecond {
+			t.Fatalf("plan(%d) = (batch=%d, gap=%v, total=%v) out of bounds", n, b, g, total)
+		}
+	}
+}

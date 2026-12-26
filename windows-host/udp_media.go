@@ -27,6 +27,7 @@ const (
 	UDPMediaInputFrameID   = uint64(4)
 	UDPMediaGamepadFrameID = uint64(5)
 	UDPMediaAckFrameID     = uint64(6)
+	UDPMediaNACKFrameID    = uint64(7)
 	UDPMediaDirHostToView  = uint8(1)
 	UDPMediaDirViewToHost  = uint8(2)
 )
@@ -152,12 +153,15 @@ func (s *UDPMediaSealer) Seal(frameID uint64, payload []byte, addParity bool) ([
 }
 
 type UDPMediaFragment struct {
-	Seq        uint64
-	FrameID    uint64
-	Index      int
-	Count      int
-	TotalBytes int
-	Payload    []byte
+	Seq         uint64
+	FrameID     uint64
+	Index       int
+	Count       int
+	TotalBytes  int
+	Payload     []byte
+	Version     uint8
+	ParityCount int
+	Flags       uint8
 }
 
 type UDPMediaOpener struct {
@@ -184,8 +188,13 @@ func NewUDPMediaOpener(secret, sessionID []byte, dir uint8, permitsParity bool) 
 }
 
 func (o *UDPMediaOpener) Open(wire []byte) (UDPMediaFragment, error) {
-	if len(wire) <= UDPMediaHeaderBytes+aeadTagSize || len(wire) > UDPMediaMaxWireBytes ||
-		!bytes.Equal(wire[0:5], udpMediaMagic[:]) || wire[5] != o.dir {
+	if len(wire) < 6 || !bytes.Equal(wire[0:4], udpMediaMagic[0:4]) || wire[5] != o.dir {
+		return UDPMediaFragment{}, errors.New("invalid UDP media datagram")
+	}
+	if wire[4] == 2 {
+		return o.openV2(wire)
+	}
+	if wire[4] != 1 || len(wire) <= UDPMediaHeaderBytes+aeadTagSize || len(wire) > UDPMediaMaxWireBytes {
 		return UDPMediaFragment{}, errors.New("invalid UDP media datagram")
 	}
 	seq := binary.BigEndian.Uint64(wire[6:14])
@@ -236,12 +245,14 @@ func (o *UDPMediaOpener) Open(wire []byte) (UDPMediaFragment, error) {
 	o.seen[slot] = seq
 	o.seenValid[slot] = true
 	return UDPMediaFragment{
-		Seq:        seq,
-		FrameID:    frameID,
-		Index:      index,
-		Count:      count,
-		TotalBytes: total,
-		Payload:    payload,
+		Seq:         seq,
+		FrameID:     frameID,
+		Index:       index,
+		Count:       count,
+		TotalBytes:  total,
+		Payload:     payload,
+		Version:     1,
+		ParityCount: maxParity,
 	}, nil
 }
 
@@ -274,6 +285,17 @@ type UDPMediaSender struct {
 	datagramsSent  atomic.Uint64
 	bytesSent      atomic.Uint64
 	rejectedProbes atomic.Uint64
+
+	v2Caps         atomic.Uint32
+	rtxCache       *UDPRTXCache
+	currentGopID   atomic.Uint32
+	lastLossAtNs   atomic.Int64
+	rtxBudgetMu    sync.Mutex
+	rtxWindowStart time.Time
+	rtxWindowBytes int
+	rtxBitrateBps  atomic.Int64
+	rtxSent        atomic.Uint64
+	nackRecv       atomic.Uint64
 }
 
 func NewUDPMediaSender(secret, sessionID []byte, expectedPeerIP net.IP, onConfirmed func(peerPort uint16)) (*UDPMediaSender, uint16, error) {
@@ -318,6 +340,7 @@ func NewUDPMediaSenderOnPort(secret, sessionID []byte, expectedPeerIP net.IP, bi
 		opener:         opener,
 		onConfirmed:    onConfirmed,
 		addParity:      true,
+		rtxCache:       NewUDPRTXCache(),
 	}
 	go s.readLoop()
 	return s, port, nil
@@ -501,6 +524,10 @@ func (s *UDPMediaSender) readLoop() {
 			if cb != nil {
 				cb(ts)
 			}
+			continue
+		}
+		if frag.FrameID == UDPMediaNACKFrameID && frag.Count == 1 {
+			s.handleNACK(frag.Payload, addr)
 			continue
 		}
 		s.rejectedProbes.Add(1)

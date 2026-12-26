@@ -168,14 +168,11 @@ func (p *framePacer) OnFrameCaptured(now time.Time) {
 	if p.vblankLocked {
 		return
 	}
-	if p.nextAt.IsZero() {
+	if p.nextAt.IsZero() || now.Sub(p.nextAt) > p.interval/2 || p.nextAt.Sub(now) > p.interval {
 		p.nextAt = now.Add(p.interval)
 		return
 	}
 	p.nextAt = p.nextAt.Add(p.interval)
-	if now.Sub(p.nextAt) > p.interval {
-		p.nextAt = now.Add(p.interval)
-	}
 }
 
 func (p *framePacer) Reset() {
