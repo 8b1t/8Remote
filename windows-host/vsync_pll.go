@@ -58,21 +58,45 @@ func vsyncPeriodCompatible(targetFPS int, periodUs uint32) bool {
 	return math.Abs(ratio-nearest)/nearest <= 0.10
 }
 
+func vsyncMeasuredCadenceCompatible(targetFPS int, emaIntervalUs float64, periodUs uint32) bool {
+	if targetFPS <= 0 || emaIntervalUs <= 0 || periodUs < vsyncMinPeriodUs || periodUs > vsyncMaxPeriodUs {
+		return false
+	}
+	measuredFPS := 1_000_000.0 / emaIntervalUs
+	if measuredFPS < 0.90*float64(targetFPS) || measuredFPS > 1.12*float64(targetFPS) {
+		return false
+	}
+	panelHz := 1_000_000.0 / float64(periodUs)
+	ratio := measuredFPS / panelHz
+	if ratio < 1 {
+		ratio = panelHz / measuredFPS
+	}
+	nearest := math.Round(ratio)
+	if nearest < 1 || nearest > 4 {
+		return false
+	}
+	return math.Abs(ratio-nearest)/nearest <= 0.08
+}
+
 // VSyncPLL adjusts host capture spacing by microsecond steps to phase-lock decoded
 // frame arrivals onto the viewer's hardware display scanout deadline (zero jitter buffer).
 type VSyncPLL struct {
-	mu           sync.Mutex
-	targetFPS    int
-	enabled      bool
-	maxStepUs    float64
-	hasSample    bool
-	lastSampleAt time.Time
-	periodUs     uint32
-	targetLeadUs uint32
-	emaErrUs     float64
-	freqDriftUs  float64
-	currentAdjUs int32
-	locked       bool
+	mu            sync.Mutex
+	targetFPS     int
+	enabled       bool
+	maxStepUs     float64
+	hasSample     bool
+	lastSampleAt  time.Time
+	periodUs      uint32
+	targetLeadUs  uint32
+	emaErrUs      float64
+	freqDriftUs   float64
+	currentAdjUs  int32
+	locked        bool
+	hasMeasured   bool
+	emaIntervalUs float64
+	lastFrameAt   time.Time
+	cadencePaused bool
 }
 
 func NewVSyncPLL(targetFPS int, enabled bool) *VSyncPLL {
@@ -90,6 +114,37 @@ func NewVSyncPLL(targetFPS int, enabled bool) *VSyncPLL {
 	}
 }
 
+func (p *VSyncPLL) ObserveFrameInterval(dt time.Duration, now time.Time) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.enabled || dt <= 0 {
+		return
+	}
+	dtUs := float64(dt.Microseconds())
+	if dtUs < 2000 {
+		dtUs = 2000
+	} else if dtUs > 100000 {
+		dtUs = 100000
+	}
+	if !p.hasMeasured || now.Sub(p.lastFrameAt) > vsyncStaleAfter {
+		p.emaIntervalUs = dtUs
+		p.hasMeasured = true
+	} else {
+		p.emaIntervalUs = 0.15*dtUs + 0.85*p.emaIntervalUs
+	}
+	p.lastFrameAt = now
+	if p.periodUs > 0 {
+		if !vsyncMeasuredCadenceCompatible(p.targetFPS, p.emaIntervalUs, p.periodUs) {
+			p.cadencePaused = true
+			p.freqDriftUs = 0
+			p.currentAdjUs = 0
+			p.locked = false
+		} else {
+			p.cadencePaused = false
+		}
+	}
+}
+
 func (p *VSyncPLL) Observe(arrivalToVsyncUs, periodUs uint32, now time.Time) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -99,6 +154,17 @@ func (p *VSyncPLL) Observe(arrivalToVsyncUs, periodUs uint32, now time.Time) boo
 	if !vsyncPeriodCompatible(p.targetFPS, periodUs) {
 		return false
 	}
+	p.periodUs = periodUs
+	if p.hasMeasured && now.Sub(p.lastFrameAt) <= vsyncStaleAfter && !vsyncMeasuredCadenceCompatible(p.targetFPS, p.emaIntervalUs, periodUs) {
+		p.cadencePaused = true
+		p.freqDriftUs = 0
+		p.currentAdjUs = 0
+		p.locked = false
+		p.lastSampleAt = now
+		p.hasSample = true
+		return false
+	}
+	p.cadencePaused = false
 	lead := targetVSyncLeadUs(periodUs)
 	err := float64(wrappedPhaseErrorUs(arrivalToVsyncUs, lead, periodUs))
 	if !p.hasSample || now.Sub(p.lastSampleAt) > vsyncStaleAfter {
@@ -123,7 +189,6 @@ func (p *VSyncPLL) Observe(arrivalToVsyncUs, periodUs uint32, now time.Time) boo
 	} else if adj < -p.maxStepUs {
 		adj = -p.maxStepUs
 	}
-	p.periodUs = periodUs
 	p.targetLeadUs = lead
 	p.currentAdjUs = int32(math.Round(adj))
 	p.locked = math.Abs(p.emaErrUs) <= 1500
@@ -135,7 +200,7 @@ func (p *VSyncPLL) Observe(arrivalToVsyncUs, periodUs uint32, now time.Time) boo
 func (p *VSyncPLL) Adjustment(now time.Time) (adj time.Duration, adjUs int32, locked bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if !p.enabled || !p.hasSample || now.Sub(p.lastSampleAt) > vsyncStaleAfter {
+	if !p.enabled || p.cadencePaused || !p.hasSample || now.Sub(p.lastSampleAt) > vsyncStaleAfter {
 		return 0, 0, false
 	}
 	return time.Duration(p.currentAdjUs) * time.Microsecond, p.currentAdjUs, p.locked
@@ -152,4 +217,8 @@ func (p *VSyncPLL) Reset() {
 	p.freqDriftUs = 0
 	p.currentAdjUs = 0
 	p.locked = false
+	p.hasMeasured = false
+	p.emaIntervalUs = 0
+	p.lastFrameAt = time.Time{}
+	p.cadencePaused = false
 }

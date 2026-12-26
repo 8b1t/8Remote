@@ -40,12 +40,30 @@ const (
 	normalPriorityClass                         = 0x00000020
 	aboveNormalPriorityClass                    = 0x00008000
 	threadPriorityNormal                        = 0
+	threadPriorityAboveNormal                   = 1
 	threadPriorityHighest                       = 2
 	processPowerThrottlingClass                 = 4
 	processPowerThrottlingCurrentVersion        = 1
 	processPowerThrottlingExecutionSpeed        = 0x1
 	processPowerThrottlingIgnoreTimerResolution = 0x4
 )
+
+func raiseCurrentThreadPriority(priority int32) func() {
+	var hThread uintptr
+	if procGetCurrentThread.Find() == nil {
+		hThread, _, _ = procGetCurrentThread.Call()
+	}
+	if hThread == 0 || procSetThreadPriority.Find() != nil {
+		return func() {}
+	}
+	r, _, _ := procSetThreadPriority.Call(hThread, uintptr(priority))
+	if r == 0 {
+		return func() {}
+	}
+	return func() {
+		_, _, _ = procSetThreadPriority.Call(hThread, threadPriorityNormal)
+	}
+}
 
 type processPowerThrottlingState struct {
 	Version     uint32
@@ -756,6 +774,7 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 		displayHz, effectiveFPS, pacer.VBlankLocked(), !cfg.NoVSyncLock, effectiveMaxW, effectiveMaxH)
 
 	strictHEVC := false
+	var nvencFallbackCode string
 	buildEncoderForCapturer := func(d *DXGICapturer, dxgiOK bool, outW, outH, targetBitrate int, allowHEVC, allowDirectNVENC bool) (VideoEncoder, bool, error) {
 		var dxgiMgr unsafe.Pointer
 		gpuZC := false
@@ -768,19 +787,34 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 			}
 		}
 		tryHEVC := allowHEVC && codecMode != "h264" && !cfg.ForceSW
-		if allowDirectNVENC && !cfg.NoNVENC && gpuZC && dxgiOK && d != nil {
-			if ring, rok := d.NV12RingTextures(); rok && len(ring) > 0 && d.D3D11Device() != nil {
-				nvCodec := CodecH264
-				nvLabel := "NVENC Direct H.264"
-				if tryHEVC {
-					nvCodec = CodecHEVC
-					nvLabel = "NVENC Direct HEVC"
-				}
-				if nvEnc, nverr := NewNVENCEncoder(d.D3D11Device(), ring, outW, outH, effectiveFPS, targetBitrate, nvCodec, cfg.Profile); nverr == nil {
-					hostLogf("Selected encoder path: %s", nvLabel)
-					return nvEnc, true, nil
+		if allowDirectNVENC {
+			switch {
+			case cfg.NoNVENC:
+				nvencFallbackCode = "disabled"
+			case cfg.ForceSW:
+				nvencFallbackCode = "sw"
+			case cfg.ForceCPUNV12:
+				nvencFallbackCode = "cpu-nv12"
+			case !gpuZC:
+				nvencFallbackCode = "no-gpu-zc"
+			case dxgiOK && d != nil:
+				if ring, rok := d.NV12RingTextures(); rok && len(ring) > 0 && d.D3D11Device() != nil {
+					nvCodec := CodecH264
+					nvLabel := "NVENC Direct H.264"
+					if tryHEVC {
+						nvCodec = CodecHEVC
+						nvLabel = "NVENC Direct HEVC"
+					}
+					if nvEnc, nverr := NewNVENCEncoder(d.D3D11Device(), ring, outW, outH, effectiveFPS, targetBitrate, nvCodec, cfg.Profile); nverr == nil {
+						nvencFallbackCode = ""
+						hostLogf("Selected encoder path: %s", nvLabel)
+						return nvEnc, true, nil
+					} else {
+						nvencFallbackCode = nvencErrorCode(nverr)
+						hostLogf("Direct NVENC (%s) unavailable (%v); falling back to Media Foundation MFT", nvLabel, nverr)
+					}
 				} else {
-					hostLogf("Direct NVENC (%s) unavailable (%v); falling back to Media Foundation MFT", nvLabel, nverr)
+					nvencFallbackCode = "no-ring"
 				}
 			}
 		}
@@ -929,6 +963,10 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 	senderWG.Add(1)
 	go func() {
 		defer senderWG.Done()
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		restoreSenderPrio := raiseCurrentThreadPriority(threadPriorityAboveNormal)
+		defer restoreSenderPrio()
 		var framesSent uint64
 		var gopID uint32
 		var pIndex uint32
@@ -970,7 +1008,7 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 						needRecoveryIDR.Store(false)
 						recoverySkipped = 0
 					}
-					var lastKeyframeWasTCP bool
+					var sentOverTCP bool
 					if err := gate.WaitAndSendPacket(&pkt, stopCh, func(raw []byte, isKeyframe bool) error {
 						if isKeyframe {
 							gopID++
@@ -984,11 +1022,11 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 								s := udpSender
 								udpSenderMu.Unlock()
 								if s != nil && s.IsConfirmed() {
-									tTx := time.Now()
+									tTx := preciseNow()
 									dg, tooLarge, uerr := s.SendFrameV2(gopID, 0, raw, true)
 									if uerr == nil && !tooLarge {
-										lastKeyframeWasTCP = false
-										recordTxSend(time.Since(tTx), len(raw), true, dg)
+										sentOverTCP = false
+										recordTxSend(preciseNow()-tTx, len(raw), true, dg)
 										return nil
 									}
 									if uerr != nil {
@@ -996,12 +1034,12 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 									}
 								}
 							}
-							lastKeyframeWasTCP = true
-							tTx := time.Now()
+							sentOverTCP = true
+							tTx := preciseNow()
 							if err := ch.SendMessage(MsgTypeVideo, raw); err != nil {
 								return err
 							}
-							recordTxSend(time.Since(tTx), len(raw), true, 0)
+							recordTxSend(preciseNow()-tTx, len(raw), true, 0)
 							var activeMsg []byte
 							activated := false
 							udpSenderMu.Lock()
@@ -1030,25 +1068,27 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 							udpSenderMu.Lock()
 							s := udpSender
 							udpSenderMu.Unlock()
-							if s != nil && s.IsConfirmed() {
+							// An oversized frame goes over TCP below without using up a number, otherwise
+							// the viewer waits for a UDP frame that never comes.
+							if s != nil && s.IsConfirmed() && (udpV2Caps.Load() == 0 || udpV2FrameFits(len(raw))) {
 								pIndex++
 								if pIndex == 0 {
 									pIndex = 1
 								}
 								if udpV2Caps.Load() != 0 {
-									tTx := time.Now()
+									tTx := preciseNow()
 									dg, tooLarge, uerr := s.SendFrameV2WithFlags(gopID, pIndex, raw, false, extraFlags)
 									if uerr == nil && !tooLarge {
-										recordTxSend(time.Since(tTx), len(raw), false, dg)
+										recordTxSend(preciseNow()-tTx, len(raw), false, dg)
 										return nil
 									}
 									if uerr != nil {
 										return errUDPFallback
 									}
 								} else {
-									tTx := time.Now()
+									tTx := preciseNow()
 									if dg, uerr := s.SendPFrame(gopID, pIndex, raw); uerr == nil {
-										recordTxSend(time.Since(tTx), len(raw), false, dg)
+										recordTxSend(preciseNow()-tTx, len(raw), false, dg)
 										return nil
 									}
 									// Return sentinel so disableUDP(true) runs outside gate.sendMu (no deadlock).
@@ -1056,11 +1096,12 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 								}
 							}
 						}
-						tTx := time.Now()
+						sentOverTCP = true
+						tTx := preciseNow()
 						if err := ch.SendMessage(MsgTypeVideo, raw); err != nil {
 							return err
 						}
-						recordTxSend(time.Since(tTx), len(raw), false, 0)
+						recordTxSend(preciseNow()-tTx, len(raw), false, 0)
 						return nil
 					}); err != nil {
 						if errors.Is(err, errUDPFallback) {
@@ -1073,9 +1114,9 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 						}
 						return
 					}
-					if pkt.IsKeyframe && lastKeyframeWasTCP && udpEnabled.Load() && len(pkt.AVCC) > 24_000 {
-						// Brief drain after recovery TCP IDRs (wakes immediately on viewer ACK, ~9-12 ms on LAN)
-						// so the new GOP's first UDP P-frame does not collide with TCP IDR segments in the Wi-Fi AP queue.
+					if sentOverTCP && udpEnabled.Load() && len(pkt.AVCC) > 24_000 {
+						// Brief drain after a large TCP frame (wakes immediately on viewer ACK, ~9-12 ms on LAN)
+						// so the next UDP P-frame does not overtake it or collide with it in the Wi-Fi AP queue.
 						gate.WaitForEmpty(14*time.Millisecond, stopCh)
 					}
 					select {
@@ -1187,27 +1228,48 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 		}
 	}
 
+	// waitPacing returns false when the session is over. A keyframe request ends the wait early.
 	waitPacing := func(d time.Duration) bool {
 		if d <= 0 {
 			return true
 		}
-		stopAndDrainTimer(loopTimer)
-		loopTimer.Reset(d)
-		select {
-		case <-stopCh:
+		deadline := preciseNow() + d
+		if sleep := d - pacingSpinMargin; sleep > 0 {
 			stopAndDrainTimer(loopTimer)
-			return false
-		case err := <-sendErrCh:
-			stopAndDrainTimer(loopTimer)
-			hostLogf("%v", err)
-			ch.Close(err.Error())
-			return false
-		case <-keyframeWakeCh:
-			stopAndDrainTimer(loopTimer)
-			return true
-		case <-loopTimer.C:
-			return true
+			loopTimer.Reset(sleep)
+			select {
+			case <-stopCh:
+				stopAndDrainTimer(loopTimer)
+				return false
+			case err := <-sendErrCh:
+				stopAndDrainTimer(loopTimer)
+				hostLogf("%v", err)
+				ch.Close(err.Error())
+				return false
+			case <-keyframeWakeCh:
+				stopAndDrainTimer(loopTimer)
+				return true
+			case <-loopTimer.C:
+			}
 		}
+		running := true
+		spinUntil(deadline, func() bool {
+			select {
+			case <-stopCh:
+				running = false
+				return true
+			case err := <-sendErrCh:
+				hostLogf("%v", err)
+				ch.Close(err.Error())
+				running = false
+				return true
+			case <-keyframeWakeCh:
+				return true
+			default:
+				return false
+			}
+		})
+		return running
 	}
 
 	recoveryBudget := newPipelineRecoveryBudget(3, 10*time.Second)
@@ -1409,6 +1471,10 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 			encMu.Lock()
 			encDirect := enc != nil && enc.IsDirectNVENC()
 			encMu.Unlock()
+			var nvencErr string
+			if !encDirect && nvencFallbackCode != "" {
+				nvencErr = nvencFallbackCode
+			}
 			var vsyncAdjUs int32
 			var vsyncLock bool
 			if !pacer.VBlankLocked() {
@@ -1445,6 +1511,7 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 				UDPV2:           udpEnabled.Load() && udpV2Caps.Load() != 0,
 				RtxSent:         rtxSent,
 				EncDirect:       encDirect,
+				NvencErr:        nvencErr,
 				RpiSent:         winRPISent,
 				VsyncAdjUs:      vsyncAdjUs,
 				VsyncLock:       vsyncLock,
@@ -1484,7 +1551,7 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 		} else {
 			pacer.SetPhaseOffset(0)
 		}
-		if rem := pacer.WaitDuration(time.Now()); rem > 0 {
+		if rem := pacer.WaitDuration(preciseTime()); rem > 0 {
 			if !waitPacing(rem) {
 				return
 			}
@@ -1550,6 +1617,9 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 		}
 		forceFrame := !gotFirstPacket || forceKeyPending.Load() || needRecoveryIDR.Load() || frameIsRPIRecovery
 		capTimeoutMs := uint32(16)
+		if effectiveFPS > 60 {
+			capTimeoutMs = 8
+		}
 		if gotFirstPacket && (forceKeyPending.Load() || needRecoveryIDR.Load() || frameIsRPIRecovery) {
 			capTimeoutMs = 2
 		}
@@ -1559,7 +1629,7 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 				if cerr == errNoNewFrame {
 					winNoNew++
 					if time.Since(iterStart) < 2*time.Millisecond {
-						if !waitBriefly(4 * time.Millisecond) {
+						if !waitBriefly(time.Millisecond) {
 							return
 						}
 					}
@@ -1589,7 +1659,7 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 				return
 			}
 			capNs = cns
-			pacer.OnFrameCaptured(time.Now())
+			pacer.OnFrameCaptured(preciseTime())
 			if forceKeyPending.Swap(false) {
 				enc.ForceKeyframe()
 			}
@@ -1597,6 +1667,7 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 			pkts, err = enc.EncodeNV12Slot(slot, tsUs, durationUs)
 			encNs = time.Since(tEnc).Nanoseconds()
 			if err != nil && !gotFirstPacket {
+				firstFrameErr := nvencErrorCode(err)
 				hostLogf("Direct NVENC failed before first frame (%v); falling back to Media Foundation MFT", err)
 				encMu.Lock()
 				enc.Close()
@@ -1605,6 +1676,7 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 				dxgiCap.DisableGPUZeroCopy()
 				useGPUZeroCopy = false
 				newEnc, newGPUZC, nerr := buildEncoderForCapturer(dxgiCap, isDXGI, w, h, cfg.Bitrate, wantHEVC.Load(), false)
+				nvencFallbackCode = firstFrameErr
 				if nerr != nil || newEnc == nil {
 					hostLogf("MFT fallback encoder init failed: %v", nerr)
 					ch.Close("video encoder failed: " + fmt.Sprint(nerr))
@@ -1630,7 +1702,7 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 				if cerr == errNoNewFrame {
 					winNoNew++
 					if time.Since(iterStart) < 2*time.Millisecond {
-						if !waitBriefly(4 * time.Millisecond) {
+						if !waitBriefly(time.Millisecond) {
 							return
 						}
 					}
@@ -1660,7 +1732,7 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 				return
 			}
 			capNs = cns
-			pacer.OnFrameCaptured(time.Now())
+			pacer.OnFrameCaptured(preciseTime())
 			if forceKeyPending.Swap(false) {
 				enc.ForceKeyframe()
 			}
@@ -1714,7 +1786,7 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 				if err == errNoNewFrame {
 					winNoNew++
 					if time.Since(iterStart) < 2*time.Millisecond {
-						if !waitBriefly(4 * time.Millisecond) {
+						if !waitBriefly(time.Millisecond) {
 							return
 						}
 					}
@@ -1743,7 +1815,7 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 				ch.Close("capture error: " + err.Error())
 				return
 			}
-			pacer.OnFrameCaptured(time.Now())
+			pacer.OnFrameCaptured(preciseTime())
 			if forceKeyPending.Swap(false) {
 				enc.ForceKeyframe()
 			}
@@ -1805,9 +1877,11 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 			winEncMaxNs = encNs
 		}
 		if prevEncodedTsUs > 0 && tsUs > prevEncodedTsUs {
-			if gapUs := tsUs - prevEncodedTsUs; gapUs > winHostGapMaxUs {
+			gapUs := tsUs - prevEncodedTsUs
+			if gapUs > winHostGapMaxUs {
 				winHostGapMaxUs = gapUs
 			}
+			pll.ObserveFrameInterval(time.Duration(gapUs)*time.Microsecond, time.Now())
 		}
 		prevEncodedTsUs = tsUs
 

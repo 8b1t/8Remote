@@ -5,7 +5,6 @@ import (
 	"errors"
 	"math"
 	"net"
-	"runtime"
 	"time"
 )
 
@@ -276,18 +275,18 @@ func (o *UDPMediaOpener) openV2(wire []byte) (UDPMediaFragment, error) {
 	}, nil
 }
 
-// udpV2MicroPacePlan spreads UDP v2 datagrams into compact sub-ms bursts
-// while keeping total spread <= 2.2 ms so trailing RS parity shards arrive smoothly.
+// udpV2MicroPacePlan spreads large UDP v2 frames into compact sub-ms bursts
+// while sending normal P-frames (<= 24 datagrams) unpaced and keeping total spread <= 1.8 ms.
 func udpV2MicroPacePlan(totalDatagrams int) (batchSize int, gap time.Duration) {
-	if totalDatagrams <= 12 {
+	if totalDatagrams <= 24 {
 		return totalDatagrams, 0
 	}
-	if totalDatagrams <= 48 {
-		return 10, 220 * time.Microsecond
+	if totalDatagrams <= 64 {
+		return 16, 180 * time.Microsecond
 	}
-	batch := 10
-	gap = 220 * time.Microsecond
-	maxBatches := int(2200*time.Microsecond/gap) + 1
+	batch := 16
+	gap = 180 * time.Microsecond
+	maxBatches := int(1800*time.Microsecond/gap) + 1
 	if (totalDatagrams+batch-1)/batch > maxBatches {
 		batch = (totalDatagrams + maxBatches - 1) / maxBatches
 	}
@@ -301,16 +300,7 @@ func busyWaitMicro(d time.Duration) {
 	if d > 2*time.Millisecond {
 		d = 2 * time.Millisecond
 	}
-	deadline := time.Now().Add(d)
-	for {
-		rem := time.Until(deadline)
-		if rem <= 0 {
-			return
-		}
-		if rem > 100*time.Microsecond {
-			runtime.Gosched()
-		}
-	}
+	spinUntil(preciseNow()+d, nil)
 }
 
 func (s *UDPMediaSender) EnableV2(caps uint16) {
@@ -472,6 +462,11 @@ func (s *UDPMediaSender) handleRPI(payload []byte) {
 	}
 }
 
+// udpV2FrameFits reports whether one encoded frame can travel as a single v2 frame.
+func udpV2FrameFits(rawLen int) bool {
+	return rawLen > 0 && rawLen <= RSMaxDataShards*UDPMediaV2PayloadBytes
+}
+
 func (s *UDPMediaSender) SendFrameV2(gopID, frameIndex uint32, rawPacket []byte, isKeyframe bool) (datagrams int, tooLarge bool, err error) {
 	return s.SendFrameV2WithFlags(gopID, frameIndex, rawPacket, isKeyframe, 0)
 }
@@ -490,10 +485,10 @@ func (s *UDPMediaSender) SendFrameV2WithFlags(gopID, frameIndex uint32, rawPacke
 	if gopID == 0 || (!isKeyframe && frameIndex == 0) || (isKeyframe && frameIndex != 0) {
 		return 0, false, errors.New("invalid UDP v2 frame coordinates")
 	}
-	k := (len(rawPacket) + UDPMediaV2PayloadBytes - 1) / UDPMediaV2PayloadBytes
-	if k > RSMaxDataShards {
+	if !udpV2FrameFits(len(rawPacket)) {
 		return 0, true, nil
 	}
+	k := (len(rawPacket) + UDPMediaV2PayloadBytes - 1) / UDPMediaV2PayloadBytes
 	now := time.Now()
 	s.currentGopID.Store(gopID)
 	if isKeyframe && s.rtxCache != nil {

@@ -94,32 +94,55 @@ func (e *NVENCEncoder) formatStatus(op string, status uintptr) error {
 	return fmt.Errorf("%s failed: status=%d", op, code)
 }
 
+type nvencStageError struct {
+	code string
+	err  error
+}
+
+func (e *nvencStageError) Error() string { return e.err.Error() }
+func (e *nvencStageError) Unwrap() error { return e.err }
+
+func wrapNVENCStage(code string, err error) error {
+	return &nvencStageError{code: sanitizeNvencErrCode(code), err: err}
+}
+
+func nvencErrorCode(err error) string {
+	if err == nil {
+		return ""
+	}
+	var se *nvencStageError
+	if errors.As(err, &se) && se.code != "" {
+		return se.code
+	}
+	return "err"
+}
+
 func NewNVENCEncoder(d3d11Device unsafe.Pointer, nv12Ring []unsafe.Pointer, width, height, fps, bitrate int, codec VideoCodec, profile string) (*NVENCEncoder, error) {
 	if d3d11Device == nil || len(nv12Ring) == 0 {
-		return nil, errors.New("NVENC requires a D3D11 device and non-empty NV12 texture ring")
+		return nil, wrapNVENCStage("no-ring", errors.New("NVENC requires a D3D11 device and non-empty NV12 texture ring"))
 	}
 	for i, tex := range nv12Ring {
 		if tex == nil {
-			return nil, fmt.Errorf("NVENC NV12 ring slot %d is nil", i)
+			return nil, wrapNVENCStage("no-ring", fmt.Errorf("NVENC NV12 ring slot %d is nil", i))
 		}
 	}
 	if err := modNVEnc.Load(); err != nil {
-		return nil, fmt.Errorf("nvEncodeAPI64.dll unavailable: %w", err)
+		return nil, wrapNVENCStage("dll", fmt.Errorf("nvEncodeAPI64.dll unavailable: %w", err))
 	}
 	if err := procNVEncGetMaxSupportedVersion.Find(); err != nil {
-		return nil, fmt.Errorf("NvEncodeAPIGetMaxSupportedVersion unavailable: %w", err)
+		return nil, wrapNVENCStage("dll", fmt.Errorf("NvEncodeAPIGetMaxSupportedVersion unavailable: %w", err))
 	}
 	if err := procNVEncCreateInstance.Find(); err != nil {
-		return nil, fmt.Errorf("NvEncodeAPICreateInstance unavailable: %w", err)
+		return nil, wrapNVENCStage("dll", fmt.Errorf("NvEncodeAPICreateInstance unavailable: %w", err))
 	}
 
 	var maxVer uint32
 	st, _, _ := procNVEncGetMaxSupportedVersion.Call(uintptr(unsafe.Pointer(&maxVer)))
 	if uint32(st) != nvencStatusSuccess {
-		return nil, fmt.Errorf("NvEncodeAPIGetMaxSupportedVersion failed: status=%d", uint32(st))
+		return nil, wrapNVENCStage(fmt.Sprintf("maxver:%d", uint32(st)), fmt.Errorf("NvEncodeAPIGetMaxSupportedVersion failed: status=%d", uint32(st)))
 	}
 	if maxVer < nvencMinDriverVersion {
-		return nil, fmt.Errorf("NVENC driver API %d.%d < required 13.0", maxVer>>4, maxVer&0xf)
+		return nil, wrapNVENCStage(fmt.Sprintf("ver:%d.%d", maxVer>>4, maxVer&0xf), fmt.Errorf("NVENC driver API %d.%d < required 13.0", maxVer>>4, maxVer&0xf))
 	}
 
 	e := &NVENCEncoder{
@@ -133,7 +156,7 @@ func NewNVENCEncoder(d3d11Device unsafe.Pointer, nv12Ring []unsafe.Pointer, widt
 	e.fn.Version = nvencFunctionListVer
 	st, _, _ = procNVEncCreateInstance.Call(uintptr(unsafe.Pointer(&e.fn)))
 	if uint32(st) != nvencStatusSuccess {
-		return nil, fmt.Errorf("NvEncodeAPICreateInstance failed: status=%d", uint32(st))
+		return nil, wrapNVENCStage(fmt.Sprintf("create:%d", uint32(st)), fmt.Errorf("NvEncodeAPICreateInstance failed: status=%d", uint32(st)))
 	}
 	for _, entry := range []struct {
 		name string
@@ -157,7 +180,7 @@ func NewNVENCEncoder(d3d11Device unsafe.Pointer, nv12Ring []unsafe.Pointer, widt
 		{"nvEncDestroyEncoder", e.fn.NvEncDestroyEncoder},
 	} {
 		if entry.ptr == 0 {
-			return nil, fmt.Errorf("NVENC function list missing %s", entry.name)
+			return nil, wrapNVENCStage("fn-missing", fmt.Errorf("NVENC function list missing %s", entry.name))
 		}
 	}
 
@@ -175,7 +198,7 @@ func NewNVENCEncoder(d3d11Device unsafe.Pointer, nv12Ring []unsafe.Pointer, widt
 	runtime.KeepAlive(openParams)
 	if uint32(st) != nvencStatusSuccess || e.encoder == 0 {
 		e.encoder = 0
-		return nil, fmt.Errorf("nvEncOpenEncodeSessionEx failed: status=%d", uint32(st))
+		return nil, wrapNVENCStage(fmt.Sprintf("open:%d", uint32(st)), fmt.Errorf("nvEncOpenEncodeSessionEx failed: status=%d", uint32(st)))
 	}
 	cleanup := func() { e.Close() }
 
@@ -224,6 +247,7 @@ func NewNVENCEncoder(d3d11Device unsafe.Pointer, nv12Ring []unsafe.Pointer, widt
 	var presetCfg nvencPresetConfig
 	var chosenPreset guid
 	var lastPresetErr error
+	var lastPresetCode string
 	for _, cand := range []struct {
 		name string
 		g    guid
@@ -254,13 +278,15 @@ func NewNVENCEncoder(d3d11Device unsafe.Pointer, nv12Ring []unsafe.Pointer, widt
 			chosenPreset = cand.g
 			e.presetName = cand.name
 			lastPresetErr = nil
+			lastPresetCode = ""
 			break
 		}
+		lastPresetCode = fmt.Sprintf("preset:%d", uint32(st))
 		lastPresetErr = e.formatStatus("nvEncGetEncodePresetConfigEx("+cand.name+")", st)
 	}
 	if lastPresetErr != nil {
 		cleanup()
-		return nil, lastPresetErr
+		return nil, wrapNVENCStage(lastPresetCode, lastPresetErr)
 	}
 
 	policy := computeNVENCRatePolicy(bitrate, fps)
@@ -313,7 +339,7 @@ func NewNVENCEncoder(d3d11Device unsafe.Pointer, nv12Ring []unsafe.Pointer, widt
 	runtime.KeepAlive(e.encConfig)
 	runtime.KeepAlive(e.initParams)
 	if uint32(st) != nvencStatusSuccess {
-		err := e.formatStatus("nvEncInitializeEncoder", st)
+		err := wrapNVENCStage(fmt.Sprintf("init:%d", uint32(st)), e.formatStatus("nvEncInitializeEncoder", st))
 		cleanup()
 		return nil, err
 	}
@@ -327,7 +353,7 @@ func NewNVENCEncoder(d3d11Device unsafe.Pointer, nv12Ring []unsafe.Pointer, widt
 	)
 	runtime.KeepAlive(createBS)
 	if uint32(st) != nvencStatusSuccess || createBS.BitstreamBuffer == 0 {
-		err := e.formatStatus("nvEncCreateBitstreamBuffer", st)
+		err := wrapNVENCStage(fmt.Sprintf("bsbuf:%d", uint32(st)), e.formatStatus("nvEncCreateBitstreamBuffer", st))
 		cleanup()
 		return nil, err
 	}
@@ -353,7 +379,7 @@ func NewNVENCEncoder(d3d11Device unsafe.Pointer, nv12Ring []unsafe.Pointer, widt
 		)
 		runtime.KeepAlive(reg)
 		if uint32(st) != nvencStatusSuccess || reg.RegisteredResource == 0 {
-			err := e.formatStatus(fmt.Sprintf("nvEncRegisterResource[%d]", i), st)
+			err := wrapNVENCStage(fmt.Sprintf("reg:%d", uint32(st)), e.formatStatus(fmt.Sprintf("nvEncRegisterResource[%d]", i), st))
 			cleanup()
 			return nil, err
 		}
@@ -464,7 +490,7 @@ func (e *NVENCEncoder) EncodeNV12Slot(slot int, tsUs, durUs uint64) ([]VideoPack
 	)
 	runtime.KeepAlive(mapParams)
 	if uint32(st) != nvencStatusSuccess || mapParams.MappedResource == 0 {
-		return nil, e.formatStatus("nvEncMapInputResource", st)
+		return nil, wrapNVENCStage(fmt.Sprintf("map:%d", uint32(st)), e.formatStatus("nvEncMapInputResource", st))
 	}
 	defer func() {
 		_, _, _ = syscall.SyscallN(e.fn.NvEncUnmapInputResource, e.encoder, mapParams.MappedResource)
@@ -506,7 +532,7 @@ func (e *NVENCEncoder) EncodeNV12Slot(slot int, tsUs, durUs uint64) ([]VideoPack
 		return nil, nil
 	}
 	if uint32(st) != nvencStatusSuccess {
-		return nil, e.formatStatus("nvEncEncodePicture", st)
+		return nil, wrapNVENCStage(fmt.Sprintf("enc:%d", uint32(st)), e.formatStatus("nvEncEncodePicture", st))
 	}
 	e.frameIdx++
 
@@ -521,7 +547,7 @@ func (e *NVENCEncoder) EncodeNV12Slot(slot int, tsUs, durUs uint64) ([]VideoPack
 	)
 	runtime.KeepAlive(lock)
 	if uint32(st) != nvencStatusSuccess {
-		return nil, e.formatStatus("nvEncLockBitstream", st)
+		return nil, wrapNVENCStage(fmt.Sprintf("lock:%d", uint32(st)), e.formatStatus("nvEncLockBitstream", st))
 	}
 
 	size := lock.BitstreamSizeInBytes
@@ -531,14 +557,14 @@ func (e *NVENCEncoder) EncodeNV12Slot(slot int, tsUs, durUs uint64) ([]VideoPack
 	if size > 0 && size <= MaxFrameBytes && ptr != 0 {
 		raw = make([]byte, size)
 		if err := procRtlMoveMemory.Find(); err != nil {
-			copyErr = fmt.Errorf("RtlMoveMemory unavailable: %w", err)
+			copyErr = wrapNVENCStage("copy", fmt.Errorf("RtlMoveMemory unavailable: %w", err))
 		} else {
 			_, _, _ = procRtlMoveMemory.Call(uintptr(unsafe.Pointer(&raw[0])), ptr, uintptr(size))
 		}
 	} else if size > MaxFrameBytes {
-		copyErr = fmt.Errorf("NVENC bitstream frame too large: %d bytes", size)
+		copyErr = wrapNVENCStage("large", fmt.Errorf("NVENC bitstream frame too large: %d bytes", size))
 	} else {
-		copyErr = fmt.Errorf("NVENC LockBitstream returned empty payload (size=%d ptr=0x%x)", size, ptr)
+		copyErr = wrapNVENCStage("empty", fmt.Errorf("NVENC LockBitstream returned empty payload (size=%d ptr=0x%x)", size, ptr))
 	}
 	_, _, _ = syscall.SyscallN(e.fn.NvEncUnlockBitstream, e.encoder, e.bitstreamBuf)
 	if copyErr != nil {

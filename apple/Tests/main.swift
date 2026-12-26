@@ -1410,10 +1410,21 @@ func testTransportV2AndRSFEC() throws {
         hostGapMaxMs: 17, ackRttMs: 6, out: 1, brMbps: 18,
         udp: true, gpuPrio: true, noNew: 0, idrSent: 0, idrSkip: 0,
         udpPkts: 1800, udpMaxDg: 32, maxKB: 35, udpV2: true, rtxSent: 4,
-        encDirect: true, rpiSent: 2, vsyncAdjUs: -180, vsyncLock: true
+        encDirect: true, rpiSent: 2, vsyncAdjUs: -180, vsyncLock: true,
+        nvencErr: "init:8"
     )
     let v2Enc = try HostTelemetryControl.sample(v2Sample).encode()
     try expect((try HostTelemetryControl.decode(v2Enc)) == .sample(v2Sample), "8RTM v2 round trip differs")
+    for badErr in ["bad/path", String(repeating: "a", count: 33)] {
+        let badErrSample = HostTelemetrySample(
+            v: 1, seq: 101, fps: 60, capAvgMs: 2, capMaxMs: 5,
+            encAvgMs: 2, encMaxMs: 4, sendMaxMs: 3, creditWaitMaxMs: 0,
+            hostGapMaxMs: 17, ackRttMs: 6, out: 1, brMbps: 18,
+            udp: true, gpuPrio: true, noNew: 0, idrSent: 0, idrSkip: 0,
+            udpPkts: 1800, udpMaxDg: 32, maxKB: 35, nvencErr: badErr
+        )
+        try rejects("encoded invalid nvencErr") { _ = try HostTelemetryControl.sample(badErrSample).encode() }
+    }
     let badVsyncSample = HostTelemetrySample(
         v: 1, seq: 100, fps: 60, capAvgMs: 2, capMaxMs: 5,
         encAvgMs: 2, encMaxMs: 4, sendMaxMs: 3, creditWaitMaxMs: 0,

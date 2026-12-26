@@ -381,9 +381,39 @@ type HostTelemetrySample struct {
 	UDPV2           bool    `json:"udpV2,omitempty"`
 	RtxSent         uint32  `json:"rtxSent,omitempty"`
 	EncDirect       bool    `json:"encDirect,omitempty"`
+	NvencErr        string  `json:"nvencErr,omitempty"`
 	RpiSent         uint32  `json:"rpiSent,omitempty"`
 	VsyncAdjUs      int32   `json:"vsyncAdjUs,omitempty"`
 	VsyncLock       bool    `json:"vsyncLock,omitempty"`
+}
+
+func isAllowedNvencErrByte(b byte) bool {
+	return (b >= 'A' && b <= 'Z') ||
+		(b >= 'a' && b <= 'z') ||
+		(b >= '0' && b <= '9') ||
+		b == '.' || b == '_' || b == ':' || b == '-'
+}
+
+func isValidNvencErrCode(s string) bool {
+	if len(s) > 32 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if !isAllowedNvencErrByte(s[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func sanitizeNvencErrCode(s string) string {
+	out := make([]byte, 0, min(len(s), 32))
+	for i := 0; i < len(s) && len(out) < 32; i++ {
+		if isAllowedNvencErrByte(s[i]) {
+			out = append(out, s[i])
+		}
+	}
+	return string(out)
 }
 
 func IsHostTelemetryRequest(data []byte) bool {
@@ -399,7 +429,7 @@ func EncodeHostTelemetrySample(s HostTelemetrySample) ([]byte, error) {
 			return nil, errors.New("invalid host telemetry metric")
 		}
 	}
-	if s.Out < 0 || s.VsyncAdjUs < -1000 || s.VsyncAdjUs > 1000 {
+	if s.Out < 0 || s.VsyncAdjUs < -1000 || s.VsyncAdjUs > 1000 || !isValidNvencErrCode(s.NvencErr) {
 		return nil, errors.New("invalid host telemetry field bounds")
 	}
 	body, err := json.Marshal(s)
@@ -424,7 +454,7 @@ func DecodeHostTelemetrySample(data []byte) (HostTelemetrySample, error) {
 	if err := json.Unmarshal(data[6:], &s); err != nil {
 		return HostTelemetrySample{}, err
 	}
-	if s.V != 1 || s.Out < 0 || s.VsyncAdjUs < -1000 || s.VsyncAdjUs > 1000 {
+	if s.V != 1 || s.Out < 0 || s.VsyncAdjUs < -1000 || s.VsyncAdjUs > 1000 || !isValidNvencErrCode(s.NvencErr) {
 		return HostTelemetrySample{}, errors.New("invalid host telemetry payload")
 	}
 	for _, f := range []float64{s.FPS, s.CapAvgMs, s.CapMaxMs, s.EncAvgMs, s.EncMaxMs, s.SendMaxMs, s.CreditWaitMaxMs, s.HostGapMaxMs, s.AckRttMs, s.BrMbps, s.DispHz} {

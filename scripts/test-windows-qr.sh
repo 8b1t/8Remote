@@ -33,9 +33,9 @@ func serveConnection(HostConfig, net.Conn, []byte, string, *WindowsInput, func()
 func serveConnectionWithAuth(HostConfig, net.Conn, []byte, string, *WindowsInput, func()) bool { return false }
 func newPlatformKeepAwake(bool) (*KeepAwake, error) { return &KeepAwake{}, nil }
 type HostConfig struct {
-	HostAddress, RelayAddress, Codec, PublicHost string
-	Port, UDPPort, MaxWidth, MaxHeight, FPS, Bitrate, CreditWindow, BitrateOverrideMbps int
-	AllowInput, AllowPublic, KeepAwake, Reusable, CLI, ForceH264, LowPing, DisableFEC bool
+	HostAddress, RelayAddress, Codec, PublicHost, Quality string
+	Port, UDPPort, MaxWidth, MaxHeight, FPS, Bitrate, CreditWindow, BitrateOverrideMbps, DisplayIndex int
+	AllowInput, AllowPublic, KeepAwake, Reusable, CLI, ForceH264, LowPing, DisableFEC, MatchDisplay bool
 	AuthGuard *AuthRateLimiter
 	AllowInputCheck func() bool
 	OnStreamInfo func(int, int, string)
@@ -63,8 +63,18 @@ type HostPreferences struct {
 	Codec       string
 	LowPing     bool
 	BitrateMbps int
+	DisplayIndex int
+	MatchDisplay bool
 }
 func SaveHostPreferences(HostPreferences) {}
+type DisplayInfo struct {
+	Index, Left, Top, Width, Height, RefreshHz int
+	DeviceName string
+	IsPrimary  bool
+}
+func (d DisplayInfo) Label() string      { return d.DeviceName }
+func EnumWindowsDisplays() []DisplayInfo { return nil }
+func RestoreAnyMatchedDisplay()          {}
 type HostChannel struct{}
 func (c *HostChannel) Close(string) {}
 type WindowsInput struct{}

@@ -189,7 +189,7 @@ func (p *framePacer) OnFrameCaptured(now time.Time) {
 		return
 	}
 	step := p.interval + p.phaseOffset
-	if p.nextAt.IsZero() || now.Sub(p.nextAt) > p.interval/2 || p.nextAt.Sub(now) > step {
+	if p.nextAt.IsZero() || now.Sub(p.nextAt) > p.interval || p.nextAt.Sub(now) > step {
 		p.nextAt = now.Add(step)
 		return
 	}

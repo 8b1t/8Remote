@@ -227,9 +227,12 @@ for e in shown:
     lock = "1" if e.get("gameLock") else "0"
     m_ev = int(e.get("mouseEvents", 0) or 0)
     tag_text = ",".join(tags) if tags else "-"
+    i_fps = float(e.get("fps", 0))
+    d_fps = float(e.get("dispFps", 0))
+    dfps_str = "   -" if (d_fps == 0 and i_fps > 0) else f"{d_fps:4.0f}"
     print(
         f"{float(e.get('t', 0)):6.1f} | "
-        f"{float(e.get('fps', 0)):4.0f} {float(e.get('dispFps', 0)):4.0f} {float(e.get('mbps', 0)):4.1f} | "
+        f"{i_fps:4.0f} {dfps_str} {float(e.get('mbps', 0)):4.1f} | "
         f"{float(e.get('decAvgMs', 0)):3.1f}/{float(e.get('decMaxMs', 0)):3.1f} "
         f"{float(e.get('gapMaxMs', 0)):3.0f}/{float(e.get('srcGapMaxMs', 0)):3.0f} "
         f"{float(e.get('transitMaxMs', 0)):3.0f} | "
@@ -237,12 +240,18 @@ for e in shown:
         f"{pc_str} | {drop_str:<26} | {m_ev:2d}{mode:>2}{lock} | {tag_text}"
     )
 
-def p95(vals):
+def percentile(vals, pct):
     if not vals:
         return 0.0
     s = sorted(vals)
-    idx = min(len(s) - 1, max(0, math.ceil(len(s) * 0.95) - 1))
+    idx = min(len(s) - 1, max(0, math.ceil(len(s) * pct) - 1))
     return s[idx]
+
+def p95(vals):
+    return percentile(vals, 0.95)
+
+def p50(vals):
+    return percentile(vals, 0.50)
 
 def avg(vals):
     return sum(vals) / len(vals) if vals else 0.0
@@ -261,6 +270,7 @@ def summarize_bucket(label, bucket):
         pc_tail = (
             f" | PC capMax={avg([float(p.get('capMaxMs', 0)) for p in pcs]):.1f}ms"
             f" encMax={avg([float(p.get('encMaxMs', 0)) for p in pcs]):.1f}ms"
+            f" sendMax={avg([float(p.get('sendMaxMs', 0)) for p in pcs]):.1f}ms"
             f" waitMax={avg([float(p.get('creditWaitMaxMs', 0)) for p in pcs]):.1f}ms"
         )
     print(
@@ -325,10 +335,15 @@ if has_v2:
     pc_rpi = sum(int(p.get("rpiSent", 0) or 0) for p in pcs)
     enc_flags = [p.get("encDirect") for p in pcs if p.get("encDirect") is not None]
     enc_mode = "NVENC-Direct" if (enc_flags and all(enc_flags)) else ("MFT" if (enc_flags and not any(enc_flags)) else "mixed/unknown")
+    nvenc_errs = [str(p.get("nvencErr")) for p in pcs if p.get("nvencErr")]
+    if enc_mode == "MFT" and nvenc_errs:
+        enc_mode = f"MFT ({nvenc_errs[-1]})"
+    send_max_vals = [float(p.get("sendMaxMs", 0) or 0) for p in pcs]
+    send_tail = f" | sendMax p50={p50(send_max_vals):.1f}ms p95={p95(send_max_vals):.1f}ms" if send_max_vals else ""
     print(
         f"  Transport v2: enc={enc_mode} | RS-FEC recovered={rs_rec} | "
         f"NACK sent={nack_sent} | RTX recovered={rtx_rec} | PC RTX shards={pc_rtx} | "
-        f"RPI req={rpi_req} rec={rpi_rec} host={pc_rpi}"
+        f"RPI req={rpi_req} rec={rpi_rec} host={pc_rpi}{send_tail}"
     )
 
 vsync_phases = [float(e["vsyncMs"]) for e in shown if e.get("vsyncMs") is not None]

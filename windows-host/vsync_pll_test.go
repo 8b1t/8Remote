@@ -123,3 +123,53 @@ func TestVSyncPLLFailsClosedOnInvalidInputs(t *testing.T) {
 		t.Fatalf("Reset did not clear PLL state: %v %d %v", adj, adjUs, locked)
 	}
 }
+
+func TestVSyncPLLCadenceGuard(t *testing.T) {
+	pll := NewVSyncPLL(120, true)
+	const period = uint32(16667)
+	lead := float64(targetVSyncLeadUs(period))
+	now := time.Unix(6000, 0)
+
+	// ~92 fps measured cadence under 120 fps target pauses PLL instead of pegging offset.
+	for i := 0; i < 30; i++ {
+		now = now.Add(10870 * time.Microsecond)
+		pll.ObserveFrameInterval(10870*time.Microsecond, now)
+	}
+	if pll.Observe(uint32(lead)+4000, period, now) {
+		t.Fatal("expected PLL Observe to pause at 92fps under 120fps target")
+	}
+	if adj, adjUs, locked := pll.Adjustment(now); adj != 0 || adjUs != 0 || locked {
+		t.Fatalf("expected zero adjustment at 92fps, got %v %d %v", adj, adjUs, locked)
+	}
+
+	// ~60 fps garage cadence under 120 fps target stays paused.
+	for i := 0; i < 30; i++ {
+		now = now.Add(16667 * time.Microsecond)
+		pll.ObserveFrameInterval(16667*time.Microsecond, now)
+	}
+	if pll.Observe(uint32(lead)+4000, period, now) {
+		t.Fatal("expected PLL Observe to pause at 60fps under 120fps target")
+	}
+	if adj, adjUs, locked := pll.Adjustment(now); adj != 0 || adjUs != 0 || locked {
+		t.Fatalf("expected zero adjustment at 60fps garage, got %v %d %v", adj, adjUs, locked)
+	}
+
+	// Restoring ~120 fps cadence re-engages PLL and converges to lock.
+	for i := 0; i < 40; i++ {
+		now = now.Add(8333 * time.Microsecond)
+		pll.ObserveFrameInterval(8333*time.Microsecond, now)
+	}
+	pos := lead + 4000
+	for tick := 1; tick <= 60; tick++ {
+		now = now.Add(100 * time.Millisecond)
+		pll.ObserveFrameInterval(8333*time.Microsecond, now)
+		if !pll.Observe(uint32(math.Mod(pos+float64(period)*4, float64(period))), period, now) {
+			t.Fatalf("tick %d: expected PLL to re-engage at 120fps", tick)
+		}
+		_, adjUs, _ := pll.Adjustment(now)
+		pos = math.Mod(pos-12*float64(adjUs)+float64(period)*4, float64(period))
+	}
+	if _, _, locked := pll.Adjustment(now); !locked {
+		t.Fatalf("expected PLL lock after restoring 120fps cadence, pos=%.0fus", pos)
+	}
+}

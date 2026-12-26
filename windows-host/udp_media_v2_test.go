@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"net"
+	"os"
+	"regexp"
 	"testing"
 	"time"
 )
@@ -202,18 +204,39 @@ func TestUDPMediaV2LoopbackRSFECAndNACKRTX(t *testing.T) {
 	}
 }
 
+func TestOversizedFramesAreKeptOutOfTheUDPNumbering(t *testing.T) {
+	const largest = RSMaxDataShards * UDPMediaV2PayloadBytes
+	if !udpV2FrameFits(1) || !udpV2FrameFits(largest) || udpV2FrameFits(largest+1) || udpV2FrameFits(0) {
+		t.Fatalf("wrong size limit: 1=%v largest=%v largest+1=%v 0=%v",
+			udpV2FrameFits(1), udpV2FrameFits(largest), udpV2FrameFits(largest+1), udpV2FrameFits(0))
+	}
+	// The sending loop only builds for Windows. A frame that goes over TCP must not use up a
+	// number: the viewer would wait for it, time out and ask for a whole new picture.
+	source, err := os.ReadFile("platform_windows.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !regexp.MustCompile(`udpV2FrameFits\(len\(raw\)\)\) \{\s*pIndex\+\+`).Match(source) {
+		t.Fatal("the P-frame number is taken before the frame is known to fit into UDP")
+	}
+}
+
 func TestUDPV2MicroPacePlan(t *testing.T) {
-	if b, g := udpV2MicroPacePlan(12); b != 12 || g != 0 {
-		t.Fatalf("plan(12) = (%d, %v)", b, g)
+	for _, n := range []int{12, 24} {
+		if b, g := udpV2MicroPacePlan(n); b != n || g != 0 {
+			t.Fatalf("plan(%d) = (%d, %v), want (%d, 0)", n, b, g, n)
+		}
 	}
-	if b, g := udpV2MicroPacePlan(28); b != 10 || g != 220*time.Microsecond {
-		t.Fatalf("plan(28) = (%d, %v)", b, g)
+	for _, n := range []int{28, 64} {
+		if b, g := udpV2MicroPacePlan(n); b != 16 || g != 180*time.Microsecond {
+			t.Fatalf("plan(%d) = (%d, %v), want (16, 180us)", n, b, g)
+		}
 	}
-	for _, n := range []int{49, 64, 96, 160, 200} {
+	for _, n := range []int{65, 96, 160, 200} {
 		b, g := udpV2MicroPacePlan(n)
 		sleeps := (n - 1) / b
 		total := time.Duration(sleeps) * g
-		if b < 10 || g <= 0 || total > 2200*time.Microsecond {
+		if b < 16 || g <= 0 || total > 1800*time.Microsecond {
 			t.Fatalf("plan(%d) = (batch=%d, gap=%v, total=%v) out of bounds", n, b, g, total)
 		}
 	}

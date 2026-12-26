@@ -115,7 +115,7 @@ func TestFramePacerVBlankAndDriftFreeGrid(t *testing.T) {
 	if diff := p.nextAt.Sub(wantNext); diff != 0 {
 		t.Fatalf("grid drifted by %v (got %v want %v)", diff, p.nextAt, wantNext)
 	}
-	// A stall > interval/2 resets the grid instead of bursting catch-up frames.
+	// A stall > interval resets the grid instead of bursting catch-up frames.
 	stallAt := p.nextAt.Add(120 * time.Millisecond)
 	p.OnFrameCaptured(stallAt)
 	wantReset := stallAt.Add(time.Second / 60)
@@ -123,21 +123,45 @@ func TestFramePacerVBlankAndDriftFreeGrid(t *testing.T) {
 		t.Fatalf("stall reset = %v, want %v", p.nextAt, wantReset)
 	}
 
-	// Simulate 240Hz display where CaptureNext blocks ~14ms per frame:
-	// anchoring after capture keeps steady ~16.67ms cadence without double-waiting.
+	// Simulate 240Hz display at 60fps where CaptureNext blocks ~14ms per frame (< 16.67ms):
+	// keeping the grid advances nextAt by exact 16.67ms so wait is ~2.67ms instead of double-waiting.
 	p240 := newFramePacer(60, 240.0, true)
 	cur := t0
-	cur = cur.Add(14 * time.Millisecond)
 	p240.OnFrameCaptured(cur)
+	cur = cur.Add(14 * time.Millisecond)
 	for i := 0; i < 10; i++ {
 		w := p240.WaitDuration(cur)
-		if w < 16*time.Millisecond || w > 17*time.Millisecond {
-			t.Fatalf("iter %d: unexpected 240Hz wait duration %v", i, w)
+		if w < 2*time.Millisecond || w > 3*time.Millisecond {
+			t.Fatalf("iter %d: unexpected 240Hz/60fps wait duration %v", i, w)
 		}
 		cur = cur.Add(w)
-		// Capture finishes 14ms later (> interval/2 past slot) and re-anchors cleanly.
+		p240.OnFrameCaptured(cur.Add(14 * time.Millisecond))
 		cur = cur.Add(14 * time.Millisecond)
-		p240.OnFrameCaptured(cur)
+	}
+
+	// Simulate 240Hz display at 120fps with 4.5ms capture jitter (> interval/2 = 4.16ms):
+	// grid must hold zero drift over 600 frames and reset cleanly on a 16.7ms stall.
+	p120 := newFramePacer(120, 240.0, true)
+	t120 := t0
+	p120.OnFrameCaptured(t120)
+	now120 := t120
+	for i := 1; i <= 600; i++ {
+		if d := p120.WaitDuration(now120); d > 0 {
+			now120 = now120.Add(d)
+		}
+		capAt := now120.Add(4500 * time.Microsecond)
+		p120.OnFrameCaptured(capAt)
+		now120 = capAt
+	}
+	want120 := t120.Add(601 * (time.Second / 120))
+	if diff := p120.nextAt.Sub(want120); diff != 0 {
+		t.Fatalf("120fps grid drifted by %v (got %v want %v)", diff, p120.nextAt, want120)
+	}
+	stall120 := p120.nextAt.Add(16700 * time.Microsecond)
+	p120.OnFrameCaptured(stall120)
+	wantReset120 := stall120.Add(time.Second / 120)
+	if p120.nextAt != wantReset120 {
+		t.Fatalf("120fps stall reset = %v, want %v", p120.nextAt, wantReset120)
 	}
 }
 

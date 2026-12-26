@@ -749,7 +749,7 @@ func TestUDPMediaV2ControlAndTelemetry(t *testing.T) {
 		t.Fatal("accepted truncated 8RU2 request")
 	}
 	sample := HostTelemetrySample{
-		V: 1, Seq: 5, FPS: 60, UDP: true, UDPV2: true, RtxSent: 3, EncDirect: true, RpiSent: 2,
+		V: 1, Seq: 5, FPS: 60, UDP: true, UDPV2: true, RtxSent: 3, EncDirect: true, NvencErr: "init:8", RpiSent: 2,
 		VsyncAdjUs: -180, VsyncLock: true,
 	}
 	enc, err := EncodeHostTelemetrySample(sample)
@@ -757,13 +757,24 @@ func TestUDPMediaV2ControlAndTelemetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	dec, err := DecodeHostTelemetrySample(enc)
-	if err != nil || !dec.UDPV2 || dec.RtxSent != 3 || !dec.EncDirect || dec.RpiSent != 2 || dec.VsyncAdjUs != -180 || !dec.VsyncLock {
+	if err != nil || !dec.UDPV2 || dec.RtxSent != 3 || !dec.EncDirect || dec.NvencErr != "init:8" || dec.RpiSent != 2 || dec.VsyncAdjUs != -180 || !dec.VsyncLock {
 		t.Fatalf("8RTM v2 round trip failed: %+v err=%v", dec, err)
 	}
 	bad := sample
 	bad.VsyncAdjUs = 1001
 	if _, err := EncodeHostTelemetrySample(bad); err == nil {
 		t.Fatal("accepted out-of-range VsyncAdjUs")
+	}
+	for _, badErr := range []string{"bad/path", "has space", "012345678901234567890123456789012"} {
+		badSample := sample
+		badSample.NvencErr = badErr
+		if _, err := EncodeHostTelemetrySample(badSample); err == nil {
+			t.Fatalf("accepted invalid NvencErr %q", badErr)
+		}
+		badWire := []byte(`8RTM` + "\x01\x02" + `{"v":1,"seq":1,"nvencErr":"` + badErr + `"}`)
+		if _, err := DecodeHostTelemetrySample(badWire); err == nil {
+			t.Fatalf("decoded invalid NvencErr %q", badErr)
+		}
 	}
 	// Verify CreditWindow accepts up to 8.
 	w := NewCreditWindow(8)

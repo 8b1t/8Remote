@@ -2522,6 +2522,7 @@ struct HostTelemetrySample: Codable, Equatable, Sendable {
     let udpV2: Bool?
     let rtxSent: UInt32?
     let encDirect: Bool?
+    let nvencErr: String?
     let rpiSent: UInt32?
     let vsyncAdjUs: Int32?
     let vsyncLock: Bool?
@@ -2558,7 +2559,8 @@ struct HostTelemetrySample: Codable, Equatable, Sendable {
         encDirect: Bool? = nil,
         rpiSent: UInt32? = nil,
         vsyncAdjUs: Int32? = nil,
-        vsyncLock: Bool? = nil
+        vsyncLock: Bool? = nil,
+        nvencErr: String? = nil
     ) {
         self.v = v
         self.seq = seq
@@ -2589,9 +2591,21 @@ struct HostTelemetrySample: Codable, Equatable, Sendable {
         self.udpV2 = udpV2
         self.rtxSent = rtxSent
         self.encDirect = encDirect
+        self.nvencErr = nvencErr
         self.rpiSent = rpiSent
         self.vsyncAdjUs = vsyncAdjUs
         self.vsyncLock = vsyncLock
+    }
+
+    private static func isValidNvencErrCode(_ value: String) -> Bool {
+        let bytes = value.utf8
+        guard bytes.count <= 32 else { return false }
+        return bytes.allSatisfy { b in
+            (b >= 0x41 && b <= 0x5A) // A-Z
+                || (b >= 0x61 && b <= 0x7A) // a-z
+                || (b >= 0x30 && b <= 0x39) // 0-9
+                || b == 0x2E || b == 0x5F || b == 0x3A || b == 0x2D // . _ : -
+        }
     }
 
     fileprivate var isFiniteAndNonNegative: Bool {
@@ -2599,6 +2613,7 @@ struct HostTelemetrySample: Codable, Equatable, Sendable {
         return values.allSatisfy { $0.isFinite && $0 >= 0 }
             && (dispHz.map { $0.isFinite && $0 >= 0 } ?? true)
             && (vsyncAdjUs.map { (-1000...1000).contains($0) } ?? true)
+            && (nvencErr.map(Self.isValidNvencErrCode) ?? true)
     }
 }
 
