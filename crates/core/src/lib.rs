@@ -1,7 +1,7 @@
 use serde::Deserialize;
 use std::ffi::c_void;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 const VERSION: u32 = 1;
 const MAX_MESSAGE_BYTES: usize = 4096;
@@ -227,6 +227,218 @@ pub extern "C" fn er_protocol_version() -> u32 {
     VERSION
 }
 
+const RS_MAX_DATA_SHARDS: usize = 160;
+const RS_MAX_TOTAL_SHARDS: usize = 255;
+const RS_MAX_SHARD_LEN: usize = 2048;
+const RS_MAX_PAYLOAD_BYTES: usize = 2 * 1024 * 1024;
+
+struct RsTables {
+    exp: [u8; 512],
+    log: [u8; 256],
+    mul: Box<[u8]>,
+    lo_tbl: Box<[[u8; 16]]>,
+    hi_tbl: Box<[[u8; 16]]>,
+}
+
+impl RsTables {
+    fn new() -> Self {
+        let mut exp = [0u8; 512];
+        let mut log = [0u8; 256];
+        let mut x: u16 = 1;
+        for i in 0..255usize {
+            exp[i] = x as u8;
+            exp[i + 255] = x as u8;
+            log[x as usize] = i as u8;
+            x <<= 1;
+            if (x & 0x100) != 0 {
+                x ^= 0x11d;
+            }
+        }
+        let mut mul = vec![0u8; 256 * 256].into_boxed_slice();
+        let mut lo_tbl = vec![[0u8; 16]; 256].into_boxed_slice();
+        let mut hi_tbl = vec![[0u8; 16]; 256].into_boxed_slice();
+        for a in 1..256usize {
+            let log_a = log[a] as usize;
+            let base = a << 8;
+            for b in 1..256usize {
+                mul[base | b] = exp[log_a + log[b] as usize];
+            }
+            for n in 0..16usize {
+                lo_tbl[a][n] = mul[base | n];
+                hi_tbl[a][n] = mul[base | (n << 4)];
+            }
+        }
+        Self {
+            exp,
+            log,
+            mul,
+            lo_tbl,
+            hi_tbl,
+        }
+    }
+
+    #[inline]
+    fn inv(&self, a: u8) -> u8 {
+        debug_assert!(a != 0);
+        self.exp[255 - self.log[a as usize] as usize]
+    }
+
+    #[inline]
+    fn cauchy_coeff(&self, data_count: usize, parity_row: usize, data_col: usize) -> u8 {
+        self.inv(((data_count + parity_row) ^ data_col) as u8)
+    }
+}
+
+fn rs_tables() -> &'static RsTables {
+    static TABLES: OnceLock<RsTables> = OnceLock::new();
+    TABLES.get_or_init(RsTables::new)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn rs_mul_xor_slice(dst: &mut [u8], src: &[u8], coeff: u8, tables: &RsTables) {
+    use core::arch::aarch64::*;
+    let len = src.len();
+    debug_assert_eq!(dst.len(), len);
+    if coeff == 0 || len == 0 {
+        return;
+    }
+    if coeff == 1 {
+        let mut i = 0usize;
+        while i + 16 <= len {
+            let d = vld1q_u8(dst.as_ptr().add(i));
+            let s = vld1q_u8(src.as_ptr().add(i));
+            vst1q_u8(dst.as_mut_ptr().add(i), veorq_u8(d, s));
+            i += 16;
+        }
+        while i < len {
+            dst[i] ^= src[i];
+            i += 1;
+        }
+        return;
+    }
+    let lo_lut = vld1q_u8(tables.lo_tbl[coeff as usize].as_ptr());
+    let hi_lut = vld1q_u8(tables.hi_tbl[coeff as usize].as_ptr());
+    let mask_0f = vdupq_n_u8(0x0f);
+    let mut i = 0usize;
+    while i + 16 <= len {
+        let d = vld1q_u8(dst.as_ptr().add(i));
+        let s = vld1q_u8(src.as_ptr().add(i));
+        let lo = vandq_u8(s, mask_0f);
+        let hi = vshrq_n_u8::<4>(s);
+        let prod = veorq_u8(vqtbl1q_u8(lo_lut, lo), vqtbl1q_u8(hi_lut, hi));
+        vst1q_u8(dst.as_mut_ptr().add(i), veorq_u8(d, prod));
+        i += 16;
+    }
+    let base = (coeff as usize) << 8;
+    while i < len {
+        dst[i] ^= tables.mul[base | src[i] as usize];
+        i += 1;
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+#[inline]
+fn rs_mul_xor_slice(dst: &mut [u8], src: &[u8], coeff: u8, tables: &RsTables) {
+    let len = src.len();
+    debug_assert_eq!(dst.len(), len);
+    if coeff == 0 || len == 0 {
+        return;
+    }
+    if coeff == 1 {
+        for i in 0..len {
+            dst[i] ^= src[i];
+        }
+        return;
+    }
+    let base = (coeff as usize) << 8;
+    for i in 0..len {
+        dst[i] ^= tables.mul[base | src[i] as usize];
+    }
+}
+
+fn rs_encode_parity_impl(
+    payload: &[u8],
+    shard_len: usize,
+    parity_count: usize,
+    parity_out: &mut [u8],
+) -> Status {
+    let payload_len = payload.len();
+    if !(1..=RS_MAX_SHARD_LEN).contains(&shard_len)
+        || !(1..=RS_MAX_PAYLOAD_BYTES).contains(&payload_len)
+        || parity_count == 0
+    {
+        return Status::InvalidArgument;
+    }
+    let data_count = payload_len.div_ceil(shard_len);
+    if data_count > RS_MAX_DATA_SHARDS
+        || data_count
+            .checked_add(parity_count)
+            .is_none_or(|total| total > RS_MAX_TOTAL_SHARDS)
+        || parity_count.checked_mul(shard_len) != Some(parity_out.len())
+    {
+        return Status::InvalidArgument;
+    }
+
+    let tables = rs_tables();
+    parity_out.fill(0);
+    for r in 0..parity_count {
+        let row = &mut parity_out[r * shard_len..(r + 1) * shard_len];
+        for c in 0..data_count {
+            let start = c * shard_len;
+            let len = (payload_len - start).min(shard_len);
+            let coeff = tables.cauchy_coeff(data_count, r, c);
+            #[cfg(target_arch = "aarch64")]
+            unsafe {
+                rs_mul_xor_slice(&mut row[..len], &payload[start..start + len], coeff, tables);
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            rs_mul_xor_slice(&mut row[..len], &payload[start..start + len], coeff, tables);
+        }
+    }
+    Status::Ok
+}
+
+/// # Safety
+/// `payload` must be readable for `payload_len` bytes, `parity_out` must be writable for
+/// `parity_out_len` bytes, and the two ranges must not overlap.
+#[no_mangle]
+pub unsafe extern "C" fn er_rs_encode_parity(
+    payload: *const u8,
+    payload_len: usize,
+    shard_len: usize,
+    parity_count: usize,
+    parity_out: *mut u8,
+    parity_out_len: usize,
+) -> i32 {
+    if payload.is_null()
+        || parity_out.is_null()
+        || !(1..=RS_MAX_SHARD_LEN).contains(&shard_len)
+        || !(1..=RS_MAX_PAYLOAD_BYTES).contains(&payload_len)
+        || parity_count == 0
+    {
+        return Status::InvalidArgument as i32;
+    }
+    let data_count = payload_len.div_ceil(shard_len);
+    if data_count > RS_MAX_DATA_SHARDS
+        || data_count
+            .checked_add(parity_count)
+            .is_none_or(|total| total > RS_MAX_TOTAL_SHARDS)
+        || parity_count.checked_mul(shard_len) != Some(parity_out_len)
+    {
+        return Status::InvalidArgument as i32;
+    }
+
+    match catch_unwind(AssertUnwindSafe(|| {
+        let input = std::slice::from_raw_parts(payload, payload_len);
+        let output = std::slice::from_raw_parts_mut(parity_out, parity_out_len);
+        rs_encode_parity_impl(input, shard_len, parity_count, output)
+    })) {
+        Ok(status) => status as i32,
+        Err(_) => Status::InternalError as i32,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -393,6 +605,162 @@ mod tests {
             er_guard_end(handle);
             assert_eq!(validate(), Status::Inactive as i32);
             er_guard_free(handle);
+        }
+    }
+
+    fn gf256_peasant_mul(mut a: u8, mut b: u8) -> u8 {
+        let mut p: u8 = 0;
+        for _ in 0..8 {
+            if (b & 1) != 0 {
+                p ^= a;
+            }
+            let carry = (a & 0x80) != 0;
+            a <<= 1;
+            if carry {
+                a ^= 0x1d;
+            }
+            b >>= 1;
+        }
+        p
+    }
+
+    fn gf256_peasant_inv(a: u8) -> u8 {
+        assert_ne!(a, 0);
+        for candidate in 1u8..=255 {
+            if gf256_peasant_mul(a, candidate) == 1 {
+                return candidate;
+            }
+        }
+        unreachable!();
+    }
+
+    fn reference_rs_encode(payload: &[u8], shard_len: usize, parity_count: usize) -> Vec<u8> {
+        let data_count = payload.len().div_ceil(shard_len);
+        let mut out = vec![0u8; parity_count * shard_len];
+        for r in 0..parity_count {
+            let row = &mut out[r * shard_len..(r + 1) * shard_len];
+            for c in 0..data_count {
+                let coeff = gf256_peasant_inv(((data_count + r) ^ c) as u8);
+                let start = c * shard_len;
+                let len = (payload.len() - start).min(shard_len);
+                for i in 0..len {
+                    row[i] ^= gf256_peasant_mul(coeff, payload[start + i]);
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn rs_encode_parity_rejects_invalid_args() {
+        let src = [0x5au8; 32];
+        let mut dst = [0u8; 64];
+        unsafe {
+            assert_eq!(
+                er_rs_encode_parity(std::ptr::null(), 32, 16, 2, dst.as_mut_ptr(), 32),
+                Status::InvalidArgument as i32
+            );
+            assert_eq!(
+                er_rs_encode_parity(src.as_ptr(), 32, 16, 2, std::ptr::null_mut(), 32),
+                Status::InvalidArgument as i32
+            );
+            assert_eq!(
+                er_rs_encode_parity(src.as_ptr(), 0, 16, 1, dst.as_mut_ptr(), 16),
+                Status::InvalidArgument as i32
+            );
+            assert_eq!(
+                er_rs_encode_parity(src.as_ptr(), 32, 0, 1, dst.as_mut_ptr(), 16),
+                Status::InvalidArgument as i32
+            );
+            assert_eq!(
+                er_rs_encode_parity(src.as_ptr(), 32, 2049, 1, dst.as_mut_ptr(), 64),
+                Status::InvalidArgument as i32
+            );
+            assert_eq!(
+                er_rs_encode_parity(src.as_ptr(), 32, 16, 0, dst.as_mut_ptr(), 0),
+                Status::InvalidArgument as i32
+            );
+            assert_eq!(
+                er_rs_encode_parity(src.as_ptr(), 32, 16, 2, dst.as_mut_ptr(), 31),
+                Status::InvalidArgument as i32
+            );
+        }
+        let oversized_payload = vec![0x33u8; RS_MAX_PAYLOAD_BYTES + 1];
+        let mut one_shard = vec![0u8; 2048];
+        unsafe {
+            assert_eq!(
+                er_rs_encode_parity(
+                    oversized_payload.as_ptr(),
+                    oversized_payload.len(),
+                    2048,
+                    1,
+                    one_shard.as_mut_ptr(),
+                    2048,
+                ),
+                Status::InvalidArgument as i32
+            );
+        }
+        let too_many_data = vec![0x11u8; 161 * 16];
+        let mut small_out = vec![0u8; 16];
+        unsafe {
+            assert_eq!(
+                er_rs_encode_parity(
+                    too_many_data.as_ptr(),
+                    too_many_data.len(),
+                    16,
+                    1,
+                    small_out.as_mut_ptr(),
+                    16,
+                ),
+                Status::InvalidArgument as i32
+            );
+        }
+        let max_data = vec![0x22u8; 160 * 16];
+        let mut too_many_parity_out = vec![0u8; 96 * 16];
+        unsafe {
+            assert_eq!(
+                er_rs_encode_parity(
+                    max_data.as_ptr(),
+                    max_data.len(),
+                    16,
+                    96,
+                    too_many_parity_out.as_mut_ptr(),
+                    96 * 16,
+                ),
+                Status::InvalidArgument as i32
+            );
+        }
+    }
+
+    #[test]
+    fn rs_encode_parity_matches_scalar_gf256_reference() {
+        let cases = [
+            (13usize, 17usize, 1usize),
+            (3000, 1138, 2),
+            (19000, 1138, 5),
+            (159 * 1138 - 7, 1138, 32),
+        ];
+        for (payload_len, shard_len, parity_count) in cases {
+            let payload: Vec<u8> = (0..payload_len)
+                .map(|i| ((i.wrapping_mul(131)).wrapping_add(i >> 3) ^ 0x5d) as u8)
+                .collect();
+            let expected = reference_rs_encode(&payload, shard_len, parity_count);
+            let mut actual = vec![0xaau8; parity_count * shard_len];
+            let rc = unsafe {
+                er_rs_encode_parity(
+                    payload.as_ptr(),
+                    payload.len(),
+                    shard_len,
+                    parity_count,
+                    actual.as_mut_ptr(),
+                    actual.len(),
+                )
+            };
+            assert_eq!(rc, Status::Ok as i32);
+            assert_eq!(
+                actual, expected,
+                "mismatch for len={payload_len} shard={shard_len} parity={parity_count}"
+            );
         }
     }
 }

@@ -1175,6 +1175,8 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
     private var completedEncodes: [UInt64: () -> Void] = [:]
     private var encodingTimestamp: UInt64? { pendingEncodes.first }
     private var sendingTimestamp: UInt64?
+    private var sendingKeyframe = false
+    private var udpLastKeyframeSentNs: UInt64 = 0
     private var encodedFrames: [EncodedFrame] = []
     private var encodedFrame: EncodedFrame? { encodedFrames.first }
     private var newestRawFrame: RawFrame?
@@ -1658,6 +1660,7 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
             self.udpReady = false
             self.udpEnabled = false
             self.udpLossTolerant = false
+            self.udpLastKeyframeSentNs = 0
             self.clearUDPKeyFrameDrainLocked()
             self.highRateVSyncCaptureApplied = false
             self.capturePhaseGate.active = false
@@ -1691,6 +1694,7 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
             self.pendingEncodes.removeAll()
             self.completedEncodes.removeAll()
             self.sendingTimestamp = nil
+            self.sendingKeyframe = false
             self.creditWindow = self.initialCreditWindow
             self.metricsTimer?.cancel()
             self.metricsTimer = nil
@@ -1884,6 +1888,16 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
         queue.async {
             guard !self.stopped, !self.failed else { return }
             self.udpSender?.markLossEvent()
+            let now = DispatchTime.now().uptimeNanoseconds
+            if self.sendingKeyframe || self.forceKeyframe || self.encodedFrames.contains(where: { $0.packet.isKeyframe }) {
+                return
+            }
+            if self.udpLastKeyframeSentNs > 0 && now >= self.udpLastKeyframeSentNs {
+                let cooldownNs: UInt64 = self.udpLastKeyframeAcked ? 60_000_000 : 250_000_000
+                if now - self.udpLastKeyframeSentNs < cooldownNs {
+                    return
+                }
+            }
             self.clearUDPKeyFrameDrainLocked()
             self.needRecoveryIDR = true
             self.recoverySkipped = 0
@@ -1977,6 +1991,7 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
         udpReady = false
         udpLossTolerant = false
         udpPeerPort = 0
+        sendingKeyframe = false
         clearUDPKeyFrameDrainLocked()
         if lastSentTimestamp > clearedAckTimestamp {
             clearedAckTimestamp = lastSentTimestamp
@@ -2145,6 +2160,7 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
     private func failTransport(_ reason: String) {
         guard !failed else { return }
         failed = true
+        sendingKeyframe = false
         newestRawFrame = nil
         encodedFrames.removeAll()
         pendingEncodes.removeAll()
@@ -2156,6 +2172,7 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
                              message: String? = nil) {
         guard !failed else { return }
         failed = true
+        sendingKeyframe = false
         newestRawFrame = nil
         encodedFrames.removeAll()
         pendingEncodes.removeAll()
@@ -2733,6 +2750,10 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
         }
         #endif
         sendingTimestamp = timestamp
+        sendingKeyframe = packet.isKeyframe
+        if packet.isKeyframe {
+            udpLastKeyframeSentNs = sendStarted
+        }
         let submittedAt = DispatchTime.now().uptimeNanoseconds
         captureToSend.record(from: frame.capturedAt, to: submittedAt)
         if packet.isKeyframe {
@@ -2785,6 +2806,7 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
                         self.sendOverTCP(payload: payload, timestamp: timestamp, sendStarted: sendStarted, isKeyframe: true)
                     case .failed:
                         self.sendingTimestamp = nil
+                        self.sendingKeyframe = false
                         self.downgradeUDPToTCPLocked(notifyPeer: true)
                     }
                 }
@@ -2824,6 +2846,7 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
                         self.sendOverTCP(payload: payload, timestamp: timestamp, sendStarted: sendStarted, isKeyframe: false)
                     case .failed:
                         self.sendingTimestamp = nil
+                        self.sendingKeyframe = false
                         self.downgradeUDPToTCPLocked(notifyPeer: true)
                     }
                 }
@@ -2861,6 +2884,7 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
             return
         }
         sendingTimestamp = nil
+        sendingKeyframe = false
         #if DEBUG
         sendingLiveCreditKeyframe = false
         #endif
@@ -2892,10 +2916,12 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
                     }
                     Self.latencyLogger.notice("udpMedia=active gop=\(self.udpGopID) v2Caps=\(self.udpV2Caps)")
                 }
-                if udpEnabled && acceptedBytes > 24_000 {
+                if udpEnabled && acceptedBytes > 24_000
+                    && !(udpLastKeyframeTs == timestamp && udpLastKeyframeAcked) {
                     clearUDPKeyFrameDrainLocked()
+                    let drainMs = min(120, max(35, acceptedBytes / 2_500))
                     udpPendingTCPKeyframeTs = timestamp
-                    udpTCPKeyframeDrainDeadlineNs = completedAt &+ 35_000_000
+                    udpTCPKeyframeDrainDeadlineNs = completedAt &+ UInt64(drainMs) * 1_000_000
                     let work = DispatchWorkItem { [weak self] in
                         guard let self, !self.stopped, !self.failed,
                               self.udpPendingTCPKeyframeTs == timestamp else { return }
@@ -2903,7 +2929,7 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
                         self.pump()
                     }
                     udpTCPDrainWork = work
-                    queue.asyncAfter(deadline: .now() + .milliseconds(35), execute: work)
+                    queue.asyncAfter(deadline: .now() + .milliseconds(drainMs), execute: work)
                 }
             }
         }

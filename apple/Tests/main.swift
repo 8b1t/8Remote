@@ -1846,6 +1846,64 @@ func testUDPMediaHostSenderLoopback() throws {
     try expect(rebound, "UDP socket FD leaked after close() + immediate release (port \(boundPort))")
 }
 
+func testRustRSFECBitExactAndFast() throws {
+    let saved = GF256RS.currentPayloadParityEncoder()
+    defer { GF256RS.setPayloadParityEncoder(saved) }
+    RustCoreRSFEC.install()
+    let shardLen = UDPMediaCodec.v2PayloadBytes
+    let cases: [(k: Int, p: Int, len: Int)] = [
+        (1, 1, 500),
+        (3, 2, 3000),
+        (33, 5, 33 * shardLen - 19),
+        (159, 32, 159 * shardLen - 7),
+    ]
+    for c in cases {
+        let payload = Data((0..<c.len).map { UInt8((($0 &* 131 &+ ($0 >> 3)) ^ 0x5d) & 0xff) })
+        var dataShards: [Data] = []
+        dataShards.reserveCapacity(c.k)
+        for i in 0..<c.k {
+            let start = i * shardLen
+            dataShards.append(payload.subdata(in: start..<min(start + shardLen, payload.count)))
+        }
+        guard let rustParities = RustCoreRSFEC.encodeParity(payload: payload, parityCount: c.p, shardLen: shardLen) else {
+            throw TestFailure.expectation("RustCoreRSFEC returned nil for k=\(c.k) p=\(c.p)")
+        }
+        let hookParities = try GF256RS.encodeParity(payload: payload, parityCount: c.p, shardLen: shardLen)
+        let swiftParities = try GF256RS.encodeParity(dataShards: dataShards, parityCount: c.p, shardLen: shardLen)
+        try expect(rustParities == swiftParities, "Rust RS-FEC mismatch vs Swift for k=\(c.k) p=\(c.p)")
+        try expect(hookParities == swiftParities, "Hook RS-FEC mismatch vs Swift for k=\(c.k) p=\(c.p)")
+
+        var shards: [Data?] = dataShards.map { Optional($0) } + rustParities.map { Optional($0) }
+        shards[0] = nil
+        if c.p >= 2 && c.k >= 2 { shards[c.k - 1] = nil }
+        let decoded = try GF256RS.decode(shards: &shards, dataCount: c.k, parityCount: c.p, shardLen: shardLen, totalBytes: c.len)
+        try expect(decoded == payload, "GF256RS.decode failed on Rust parities for k=\(c.k) p=\(c.p)")
+    }
+
+    // Verify pure-Swift payload fallback matches reference.
+    GF256RS.setPayloadParityEncoder(nil)
+    let fallbackPayload = Data((0..<3000).map { UInt8(($0 &* 37 &+ 11) & 0xff) })
+    var fallbackShards: [Data] = []
+    for i in 0..<3 {
+        let start = i * shardLen
+        fallbackShards.append(fallbackPayload.subdata(in: start..<min(start + shardLen, fallbackPayload.count)))
+    }
+    let fallbackOut = try GF256RS.encodeParity(payload: fallbackPayload, parityCount: 2, shardLen: shardLen)
+    let fallbackRef = try GF256RS.encodeParity(dataShards: fallbackShards, parityCount: 2, shardLen: shardLen)
+    try expect(fallbackOut == fallbackRef, "Pure-Swift payload RS-FEC fallback mismatch")
+
+    // Performance regression check under unoptimized Swift (-Onone).
+    RustCoreRSFEC.install()
+    let maxLen = 159 * shardLen - 7
+    let maxPayload = Data((0..<maxLen).map { UInt8(($0 &* 29 &+ 3) & 0xff) })
+    let t0 = DispatchTime.now().uptimeNanoseconds
+    let perfOut = try GF256RS.encodeParity(payload: maxPayload, parityCount: 32, shardLen: shardLen)
+    let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000.0
+    try expect(perfOut.count == 32, "Rust RS-FEC perf output count mismatch")
+    print(String(format: "  Rust RS-FEC k=159 p=32: %.2f ms", elapsedMs))
+    try expect(elapsedMs < 25.0, "Rust RS-FEC k=159 p=32 too slow: \(elapsedMs) ms")
+}
+
 var tests: [(String, () throws -> Void)] = [
     ("Handshake authentication", testHandshake),
     ("AEAD direction and sequence", testCipher),
@@ -1871,6 +1929,7 @@ var tests: [(String, () throws -> Void)] = [
     ("VSync PLL and 120->60 capture phase gate", testVSyncPLLAndPhaseGate),
     ("VideoCreditWindow loss-tolerant extensions", testCreditWindowLossTolerant),
     ("UDPMediaHostSender real loopback (FEC, NACK/RTX, ACK, VSync, input)", testUDPMediaHostSenderLoopback),
+    ("Rust NEON RS-FEC bit-exact and fast", testRustRSFECBitExactAndFast),
 ]
 
 guard CommandLine.arguments.dropFirst().allSatisfy({ $0 == "--network" }) else {

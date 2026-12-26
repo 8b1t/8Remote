@@ -35,6 +35,18 @@ int32_t er_guard_validate_json(void *guard, const uint8_t *bytes, size_t length)
 
 uint32_t er_protocol_version(void);
 
+/* Computes systematic Cauchy RS-FEC parity shards over GF(2^8) (poly 0x11d, generator 2).
+ * payload and parity_out must be non-null, non-overlapping, and valid for payload_len and
+ * parity_out_len bytes respectively. Returns ER_GUARD_OK on success. */
+int32_t er_rs_encode_parity(
+    const uint8_t *payload,
+    size_t payload_len,
+    size_t shard_len,
+    size_t parity_count,
+    uint8_t *parity_out,
+    size_t parity_out_len
+);
+
 #ifdef __cplusplus
 }
 #endif
