@@ -1088,6 +1088,8 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
     private var recoverySkipped = 0
     private var lastSentTimestamp: UInt64 = 0
     private var clearedAckTimestamp: UInt64 = 0
+    private var lastAckedTimestamp: UInt64 = 0
+    private var udpStaleAckRecoveries = 0
     private var telemetrySeq: UInt32 = 0
     private var winEncMaxMs = 0.0
     private var winCreditWaitMaxMs = 0.0
@@ -1661,6 +1663,8 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
             self.udpEnabled = false
             self.udpLossTolerant = false
             self.udpLastKeyframeSentNs = 0
+            self.lastAckedTimestamp = 0
+            self.udpStaleAckRecoveries = 0
             self.clearUDPKeyFrameDrainLocked()
             self.highRateVSyncCaptureApplied = false
             self.capturePhaseGate.active = false
@@ -1992,12 +1996,16 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
         udpLossTolerant = false
         udpPeerPort = 0
         sendingKeyframe = false
+        udpStaleAckRecoveries = 0
         clearUDPKeyFrameDrainLocked()
         if lastSentTimestamp > clearedAckTimestamp {
             clearedAckTimestamp = lastSentTimestamp
         }
         creditWindow.clearOutstanding()
         creditWindow.setUDPCapacity(initialCreditWindow.maximumCount)
+        encodedFrames.removeAll()
+        invalidatingEncodes = !pendingEncodes.isEmpty
+        drainEncodedCallbacks()
         needRecoveryIDR = true
         recoverySkipped = 0
         forceKeyframe = true
@@ -2083,6 +2091,8 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
         guard let result = try? creditWindow.acknowledgeUpTo(timestampUs: timestampUs, at: now) else {
             return
         }
+        udpStaleAckRecoveries = 0
+        lastAckedTimestamp = max(lastAckedTimestamp, timestampUs)
         if udpLastKeyframeTs > 0 && timestampUs >= udpLastKeyframeTs {
             udpLastKeyframeAcked = true
         }
@@ -2124,6 +2134,8 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
             do {
                 let elapsed = try creditWindow.acknowledge(timestampUs: timestampUs,
                                                            at: DispatchTime.now().uptimeNanoseconds)
+                udpStaleAckRecoveries = 0
+                lastAckedTimestamp = max(lastAckedTimestamp, timestampUs)
                 #if DEBUG
                 frameTrace?.buffer.update(timestampUs) {
                     $0.decodedACKEntryNs = started
@@ -2405,7 +2417,7 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
 
     private func pump() {
         guard !stopped, !failed else { return }
-        if sendingTimestamp == nil, let frame = encodedFrame {
+        if sendingTimestamp == nil, !(feedbackState == .active && creditWindow.isFull), let frame = encodedFrame {
             var waitForTCPKeyframeDrain = false
             if !frame.packet.isKeyframe && udpPendingTCPKeyframeTs > 0 {
                 if DispatchTime.now().uptimeNanoseconds >= udpTCPKeyframeDrainDeadlineNs {
@@ -2800,7 +2812,7 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
                     case .sent(let dg, _):
                         self.finishSendCompletion(timestamp: timestamp, acceptedBytes: payload.count,
                                                   completedAt: completedAt, sendStarted: sendStarted,
-                                                  udpDatagrams: dg, keyframeOverTCP: false)
+                                                  udpDatagrams: dg, sentOverTCP: false, keyframeOverTCP: false)
                     case .tooLarge:
                         self.udpLastKeyframeWasUDP = false
                         self.sendOverTCP(payload: payload, timestamp: timestamp, sendStarted: sendStarted, isKeyframe: true)
@@ -2824,11 +2836,13 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
             sendOverTCP(payload: payload, timestamp: timestamp, sendStarted: sendStarted, isKeyframe: true)
             return
         }
-        if udpEnabled, udpGopID > 0, let sender = udpSender, sender.isConfirmed {
+        let useV2 = udpV2Caps != 0
+        let maxUDPBytes = UDPMediaCodec.v2MaxDataShards * UDPMediaCodec.v2PayloadBytes
+        if udpEnabled, udpGopID > 0, !useV2 || payload.count <= maxUDPBytes,
+           let sender = udpSender, sender.isConfirmed {
             udpPIndex = udpPIndex == UInt32.max ? 1 : udpPIndex &+ 1
             let gop = udpGopID
             let pIdx = udpPIndex
-            let useV2 = udpV2Caps != 0
             udpSendQueue.async { [weak self] in
                 let result: UDPMediaHostSender.SendResult = useV2
                     ? sender.sendFrameV2(gopID: gop, frameIndex: pIdx, rawPacket: payload, isKeyframe: false)
@@ -2841,8 +2855,11 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
                     case .sent(let dg, _):
                         self.finishSendCompletion(timestamp: timestamp, acceptedBytes: payload.count,
                                                   completedAt: completedAt, sendStarted: sendStarted,
-                                                  udpDatagrams: dg, keyframeOverTCP: false)
+                                                  udpDatagrams: dg, sentOverTCP: false, keyframeOverTCP: false)
                     case .tooLarge:
+                        if self.udpPIndex == pIdx && pIdx > 0 {
+                            self.udpPIndex -= 1
+                        }
                         self.sendOverTCP(payload: payload, timestamp: timestamp, sendStarted: sendStarted, isKeyframe: false)
                     case .failed:
                         self.sendingTimestamp = nil
@@ -2864,13 +2881,14 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
                 guard !self.stopped, !self.failed, self.sendingTimestamp == timestamp else { return }
                 self.finishSendCompletion(timestamp: timestamp, acceptedBytes: acceptedBytes,
                                           completedAt: completedAt, sendStarted: sendStarted,
-                                          udpDatagrams: 0, keyframeOverTCP: isKeyframe)
+                                          udpDatagrams: 0, sentOverTCP: true, keyframeOverTCP: isKeyframe)
             }
         }
     }
 
     private func finishSendCompletion(timestamp: UInt64, acceptedBytes: Int?, completedAt: UInt64,
-                                      sendStarted: UInt64, udpDatagrams: Int, keyframeOverTCP: Bool) {
+                                      sendStarted: UInt64, udpDatagrams: Int, sentOverTCP: Bool,
+                                      keyframeOverTCP: Bool) {
         let elapsed = completedAt >= sendStarted ? completedAt - sendStarted : 0
         #if DEBUG
         frameTrace?.buffer.update(timestamp) {
@@ -2916,21 +2934,22 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
                     }
                     Self.latencyLogger.notice("udpMedia=active gop=\(self.udpGopID) v2Caps=\(self.udpV2Caps)")
                 }
-                if udpEnabled && acceptedBytes > 24_000
-                    && !(udpLastKeyframeTs == timestamp && udpLastKeyframeAcked) {
-                    clearUDPKeyFrameDrainLocked()
-                    let drainMs = min(120, max(35, acceptedBytes / 2_500))
-                    udpPendingTCPKeyframeTs = timestamp
-                    udpTCPKeyframeDrainDeadlineNs = completedAt &+ UInt64(drainMs) * 1_000_000
-                    let work = DispatchWorkItem { [weak self] in
-                        guard let self, !self.stopped, !self.failed,
-                              self.udpPendingTCPKeyframeTs == timestamp else { return }
-                        self.clearUDPKeyFrameDrainLocked()
-                        self.pump()
-                    }
-                    udpTCPDrainWork = work
-                    queue.asyncAfter(deadline: .now() + .milliseconds(drainMs), execute: work)
+            }
+            if udpEnabled && sentOverTCP && acceptedBytes > 24_000
+                && lastAckedTimestamp < timestamp
+                && !(udpLastKeyframeTs == timestamp && udpLastKeyframeAcked) {
+                clearUDPKeyFrameDrainLocked()
+                let drainMs = min(120, max(35, acceptedBytes / 2_500))
+                udpPendingTCPKeyframeTs = timestamp
+                udpTCPKeyframeDrainDeadlineNs = completedAt &+ UInt64(drainMs) * 1_000_000
+                let work = DispatchWorkItem { [weak self] in
+                    guard let self, !self.stopped, !self.failed,
+                          self.udpPendingTCPKeyframeTs == timestamp else { return }
+                    self.clearUDPKeyFrameDrainLocked()
+                    self.pump()
                 }
+                udpTCPDrainWork = work
+                queue.asyncAfter(deadline: .now() + .milliseconds(drainMs), execute: work)
             }
         }
         pump()
@@ -3051,8 +3070,39 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
         fastRecoveryTrace?.publish()
         #endif
         let oldestOutstanding = creditWindow.oldestAgeMilliseconds(at: now.uptimeNanoseconds)
-        let ackTimeoutMs = udpLossTolerant ? 6_000.0 : 3_000.0
-        if let oldestOutstanding, oldestOutstanding >= ackTimeoutMs {
+        if udpLossTolerant, let oldest = oldestOutstanding, oldest >= 3_000.0 {
+            if !creditWindow.isFull && sentFrames == 0 && newestRawFrame == nil
+                && pendingEncodes.isEmpty && encodedFrames.isEmpty {
+                if lastSentTimestamp > clearedAckTimestamp {
+                    clearedAckTimestamp = lastSentTimestamp
+                }
+                creditWindow.clearOutstanding()
+                forceKeyframe = true
+                Self.latencyLogger.notice("udpMedia=staleIdleClear")
+            } else if creditWindow.isFull {
+                if udpStaleAckRecoveries < 2 {
+                    udpStaleAckRecoveries += 1
+                    if lastSentTimestamp > clearedAckTimestamp {
+                        clearedAckTimestamp = lastSentTimestamp
+                    }
+                    creditWindow.clearOutstanding()
+                    clearUDPKeyFrameDrainLocked()
+                    needRecoveryIDR = true
+                    recoverySkipped = 0
+                    forceKeyframe = true
+                    encodedFrames.removeAll()
+                    invalidatingEncodes = !pendingEncodes.isEmpty
+                    drainEncodedCallbacks()
+                    pump()
+                    Self.latencyLogger.notice("udpMedia=staleCreditRecover attempt=\(self.udpStaleAckRecoveries)")
+                } else {
+                    downgradeUDPToTCPLocked(notifyPeer: true)
+                }
+            }
+        }
+        let remainingOldest = creditWindow.oldestAgeMilliseconds(at: now.uptimeNanoseconds)
+        let ackTimeoutMs = udpLossTolerant ? 14_000.0 : 3_000.0
+        if let remainingOldest, remainingOldest >= ackTimeoutMs {
             failTransport("Viewer stopped acknowledging decoded video")
             return
         }
@@ -3099,7 +3149,7 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
                           outstandingVideoFrames: outstandingVideoFrames,
                           meanDecodedACKMilliseconds: decodedACKRoundTrip.meanMilliseconds,
                           maxDecodedACKMilliseconds: decodedACKRoundTrip.meanMilliseconds == nil ? nil : decodedACKRoundTrip.maxMilliseconds,
-                          oldestOutstandingAtSampleEndMs: oldestOutstanding,
+                          oldestOutstandingAtSampleEndMs: remainingOldest,
                           decodedACKValidation: decodedACKValidation,
                           rawReplacements: busySkips, totalSentFrames: totalSentFrames))
         if hostTelemetryEnabled {
