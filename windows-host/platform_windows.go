@@ -915,9 +915,10 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 						}
 						return
 					}
-					if pkt.IsKeyframe && udpEnabled.Load() && len(pkt.AVCC) > 80_000 {
-						// Brief drain only after large TCP IDRs so the next GOP's UDP P-frames do not pile behind them.
-						gate.WaitForEmpty(10*time.Millisecond, stopCh)
+					if pkt.IsKeyframe && udpEnabled.Load() && len(pkt.AVCC) > 24_000 {
+						// Brief drain after recovery TCP IDRs (wakes immediately on viewer ACK, ~9-12 ms on LAN)
+						// so the new GOP's first UDP P-frame does not collide with TCP IDR segments in the Wi-Fi AP queue.
+						gate.WaitForEmpty(14*time.Millisecond, stopCh)
 					}
 					select {
 					case <-stopCh:

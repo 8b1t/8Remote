@@ -642,11 +642,29 @@ func TestUDPPaceBatch(t *testing.T) {
 			t.Fatalf("udpPaceBatch(%d) = (%d, %d), want (10, 3)", n, batch, sleeps)
 		}
 	}
-	for _, n := range []int{60, 80, 120} {
+	for n := 41; n <= 56; n++ {
 		batch, sleeps := udpPaceBatch(n)
-		if sleeps != 3 {
-			t.Fatalf("udpPaceBatch(%d) sleeps = %d, want 3", n, sleeps)
+		if sleeps != 3 || batch > 14 {
+			t.Fatalf("udpPaceBatch(%d) = (batch=%d, sleeps=%d), want sleeps=3 batch<=14", n, batch, sleeps)
 		}
+	}
+	for n := 57; n <= 70; n++ {
+		batch, sleeps := udpPaceBatch(n)
+		if sleeps != 4 || batch > 14 {
+			t.Fatalf("udpPaceBatch(%d) = (batch=%d, sleeps=%d), want sleeps=4 batch<=14", n, batch, sleeps)
+		}
+	}
+	for n := 71; n <= 200; n++ {
+		batch, sleeps := udpPaceBatch(n)
+		if sleeps != 5 {
+			t.Fatalf("udpPaceBatch(%d) sleeps = %d, want 5", n, sleeps)
+		}
+		if n <= 90 && batch > 15 {
+			t.Fatalf("udpPaceBatch(%d) batch = %d, want <=15", n, batch)
+		}
+	}
+	for n := 11; n <= 200; n++ {
+		batch, sleeps := udpPaceBatch(n)
 		actualSleeps := 0
 		for i := 0; i < n; i++ {
 			if i > 0 && i%batch == 0 && actualSleeps < sleeps {

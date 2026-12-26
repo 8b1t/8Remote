@@ -77,6 +77,7 @@ var (
 	codecAPIRateControlMode = guid{0x1c0608e9, 0x370c, 0x4710, [8]byte{0x8a, 0x58, 0xcb, 0x61, 0x81, 0xc4, 0x24, 0x23}}
 	codecAPIMeanBitRate     = guid{0xf7222374, 0x2144, 0x4815, [8]byte{0xb5, 0x50, 0xa3, 0x7f, 0x8e, 0x12, 0xee, 0x52}}
 	codecAPIMaxBitRate      = guid{0x9651eae4, 0x39b9, 0x4ebf, [8]byte{0x85, 0xef, 0xd7, 0xf4, 0x44, 0xec, 0x74, 0x65}}
+	codecAPIBufferSize      = guid{0x0db96574, 0xb6a4, 0x4c8b, [8]byte{0x81, 0x06, 0x37, 0x73, 0xde, 0x03, 0x10, 0xcd}}
 	codecAPIQualityVsSpeed  = guid{0x98332df8, 0x03cd, 0x476b, [8]byte{0x89, 0xfa, 0x3f, 0x9e, 0x44, 0x2d, 0xec, 0x9f}}
 )
 
@@ -212,6 +213,11 @@ type MFH264Encoder struct {
 	lowLatencyOK     bool
 	zeroBFramesOK    bool
 	rateCtrlOK       bool
+	rcModeName       string
+	meanBrOK         bool
+	maxBrOK          bool
+	vbvBytes         uint32
+	gopFrames        uint32
 	qualityVsSpeedOK bool
 	packer           H264Packer
 	hevcPacker       HEVCPacker
@@ -576,6 +582,15 @@ func (e *MFH264Encoder) configureAndStartMFT(profile string) error {
 	return nil
 }
 
+func (e *MFH264Encoder) applyVBVBufferSize(bps int) uint32 {
+	for _, vbv := range encoderVBVBufferLadder(bps, e.fps) {
+		if e.setCodecU32(&codecAPIBufferSize, vbv) == nil {
+			return vbv
+		}
+	}
+	return 0
+}
+
 func (e *MFH264Encoder) applyCodecAPISettings() {
 	if e.codecAPI == nil {
 		return
@@ -591,30 +606,60 @@ func (e *MFH264Encoder) applyCodecAPISettings() {
 	if e.setCodecU32(&codecAPIDefaultBPics, 0) == nil {
 		e.zeroBFramesOK = true
 	}
-	_ = e.setCodecU32(&codecAPIMPVGOPSize, uint32(e.fps*300))
+	for _, gop := range encoderGOPLadder(e.fps) {
+		if e.setCodecU32(&codecAPIMPVGOPSize, gop) == nil {
+			e.gopFrames = gop
+			break
+		}
+	}
 
-	rcErr := e.setCodecU32(&codecAPIRateControlMode, eAVEncCommonRateControlModeLowDelayVBR)
-	if rcErr != nil {
-		rcErr = e.setCodecU32(&codecAPIRateControlMode, eAVEncCommonRateControlModeCBR)
+	// Prefer strict CBR for predictable per-frame UDP burst sizes; fall back to LowDelayVBR.
+	rcErr := e.setCodecU32(&codecAPIRateControlMode, eAVEncCommonRateControlModeCBR)
+	if rcErr == nil {
+		e.rcModeName = "CBR"
+	} else {
+		rcErr = e.setCodecU32(&codecAPIRateControlMode, eAVEncCommonRateControlModeLowDelayVBR)
+		if rcErr == nil {
+			e.rcModeName = "LowDelayVBR"
+		}
 	}
 	maxBrErr := e.setCodecU32(&codecAPIMaxBitRate, uint32(e.bitrate))
-	if rcErr == nil && maxBrErr == nil {
+	if maxBrErr == nil {
+		e.maxBrOK = true
+	}
+	meanBrErr := e.setCodecU32(&codecAPIMeanBitRate, uint32(e.bitrate))
+	if meanBrErr == nil {
+		e.meanBrOK = true
+	}
+	if rcErr == nil && (meanBrErr == nil || maxBrErr == nil) {
 		e.rateCtrlOK = true
+	}
+	if vbv := e.applyVBVBufferSize(e.bitrate); vbv > 0 {
+		e.vbvBytes = vbv
 	}
 }
 
 func (e *MFH264Encoder) Bitrate() int { return e.bitrate }
 
-// SetBitrate dynamically adjusts mean and max encoder bitrate via ICodecAPI.
+// SetBitrate dynamically adjusts mean, max, and VBV buffer size via ICodecAPI.
 // Must only be called on the stream loop goroutine that owns e.
 func (e *MFH264Encoder) SetBitrate(bps int) bool {
 	if e == nil || e.codecAPI == nil || bps <= 0 {
 		return false
 	}
-	meanErr := e.setCodecU32(&codecAPIMeanBitRate, uint32(bps))
-	maxErr := e.setCodecU32(&codecAPIMaxBitRate, uint32(bps))
+	var meanErr, maxErr error
+	if bps > e.bitrate {
+		maxErr = e.setCodecU32(&codecAPIMaxBitRate, uint32(bps))
+		meanErr = e.setCodecU32(&codecAPIMeanBitRate, uint32(bps))
+	} else {
+		meanErr = e.setCodecU32(&codecAPIMeanBitRate, uint32(bps))
+		maxErr = e.setCodecU32(&codecAPIMaxBitRate, uint32(bps))
+	}
 	if meanErr == nil || maxErr == nil {
 		e.bitrate = bps
+		if vbv := e.applyVBVBufferSize(bps); vbv > 0 {
+			e.vbvBytes = vbv
+		}
 		return true
 	}
 	return false
@@ -640,9 +685,13 @@ func (e *MFH264Encoder) Summary() string {
 	if e.codec == CodecHEVC {
 		codecName = "HEVC"
 	}
-	return fmt.Sprintf("encoder=%q codec=%s path=%s mode=%s profile=%s providesSamples=%v outBufSize=%d codecAPI=%v qVsS=%v lowLatency=%v zeroB=%v rateCtrl=%v",
+	rc := e.rcModeName
+	if rc == "" {
+		rc = "default"
+	}
+	return fmt.Sprintf("encoder=%q codec=%s path=%s mode=%s profile=%s providesSamples=%v outBufSize=%d codecAPI=%v qVsS=%v lowLatency=%v zeroB=%v rateCtrl=%v rc=%s meanBr=%v maxBr=%v vbv=%dB gop=%d",
 		e.friendlyName, codecName, path, mode, e.profileName, e.providesSamples, e.outBufSize, e.codecAPI != nil,
-		e.qualityVsSpeedOK, e.lowLatencyOK, e.zeroBFramesOK, e.rateCtrlOK)
+		e.qualityVsSpeedOK, e.lowLatencyOK, e.zeroBFramesOK, e.rateCtrlOK, rc, e.meanBrOK, e.maxBrOK, e.vbvBytes, e.gopFrames)
 }
 
 func (e *MFH264Encoder) ShortSummary() string {

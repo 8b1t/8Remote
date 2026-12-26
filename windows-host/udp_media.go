@@ -513,20 +513,32 @@ func (s *UDPMediaSender) IsConfirmed() bool {
 	return s.confirmed && !s.closed
 }
 
-// udpPaceBatch spreads large UDP P-frames across at most 3 1ms gaps
-// (at least 10 datagrams/batch, ~4.5 ms max span) so trailing FEC shards
-// arrive well inside the viewer's reassembly window.
+// udpPaceBatch spreads UDP P-frames across 1ms gaps (at least 10 datagrams/batch,
+// keeping larger transient bursts at ~14-15 datagrams/batch across at most 5 sleeps)
+// so trailing FEC shards arrive smoothly without overflowing Wi-Fi A-MPDU queues.
 func udpPaceBatch(totalDatagrams int) (batchSize int, maxSleeps int) {
 	const minBatch = 10
-	const capSleeps = 3
+	const targetMaxBatch = 14
+	const baseSleeps = 3
+	const hardCapSleeps = 5
 	if totalDatagrams <= minBatch {
 		return totalDatagrams, 0
 	}
-	batch := (totalDatagrams + capSleeps) / (capSleeps + 1)
+	sleeps := baseSleeps
+	if totalDatagrams > targetMaxBatch*(baseSleeps+1) {
+		needed := (totalDatagrams+targetMaxBatch-1)/targetMaxBatch - 1
+		if needed > hardCapSleeps {
+			needed = hardCapSleeps
+		}
+		if needed > sleeps {
+			sleeps = needed
+		}
+	}
+	batch := (totalDatagrams + sleeps) / (sleeps + 1)
 	if batch < minBatch {
 		batch = minBatch
 	}
-	return batch, capSleeps
+	return batch, sleeps
 }
 
 func (s *UDPMediaSender) SendPFrame(gopID, pIndex uint32, rawPacket []byte) (int, error) {
