@@ -50,6 +50,24 @@ struct InputMessage {
 }
 
 impl InputMessage {
+    fn parse(json: &[u8]) -> Result<Self, Status> {
+        if json.is_empty() || json.len() > MAX_MESSAGE_BYTES {
+            return Err(Status::InvalidArgument);
+        }
+        // Serde's struct decoder also accepts arrays. The wire format requires an object.
+        if json
+            .iter()
+            .find(|&&byte| !matches!(byte, b' ' | b'\n' | b'\r' | b'\t'))
+            != Some(&b'{')
+        {
+            return Err(Status::InvalidMessage);
+        }
+        match serde_json::from_slice::<Self>(json) {
+            Ok(message) if message.is_valid() => Ok(message),
+            _ => Err(Status::InvalidMessage),
+        }
+    }
+
     fn is_valid(&self) -> bool {
         let valid_if_present =
             |value: Option<f64>, min, max| value.is_none_or(|value| (min..=max).contains(&value));
@@ -114,23 +132,10 @@ impl Guard {
         let Some(next_sequence) = self.next_sequence else {
             return Status::Inactive;
         };
-        if json.is_empty() || json.len() > MAX_MESSAGE_BYTES {
-            return Status::InvalidArgument;
-        }
-        // Serde's struct decoder also accepts arrays. The wire format requires an object.
-        if json
-            .iter()
-            .find(|&&byte| !matches!(byte, b' ' | b'\n' | b'\r' | b'\t'))
-            != Some(&b'{')
-        {
-            return Status::InvalidMessage;
-        }
-        let Ok(message) = serde_json::from_slice::<InputMessage>(json) else {
-            return Status::InvalidMessage;
+        let message = match InputMessage::parse(json) {
+            Ok(message) => message,
+            Err(status) => return status,
         };
-        if !message.is_valid() {
-            return Status::InvalidMessage;
-        }
         if message.seq != next_sequence {
             return Status::InvalidSequence;
         }
@@ -149,6 +154,25 @@ impl Guard {
             self.end();
         }
         Status::Ok
+    }
+
+    /// Checks input that came in a datagram. Datagrams get lost and overtake each other, so their numbers are
+    /// a count of their own, which neither uses nor moves the ordered one; the transport refuses replays.
+    /// Only kinds that hold nothing down may come this way.
+    fn validate_unordered(&self, json: &[u8]) -> Status {
+        if self.next_sequence.is_none() {
+            return Status::Inactive;
+        }
+        match InputMessage::parse(json) {
+            Ok(message)
+                if message.seq > 0
+                    && matches!(message.kind, Kind::Move | Kind::RelativeMove | Kind::Scroll) =>
+            {
+                Status::Ok
+            }
+            Ok(_) => Status::InvalidMessage,
+            Err(status) => status,
+        }
     }
 }
 
@@ -201,6 +225,29 @@ pub unsafe extern "C" fn er_guard_validate_json(
         |guard| {
             // The ABI caller supplies a readable immutable range for the duration of this call.
             guard.validate(std::slice::from_raw_parts(bytes, length))
+        },
+    ) as i32
+}
+
+/// # Safety
+/// The same rules as for er_guard_validate_json.
+#[no_mangle]
+pub unsafe extern "C" fn er_guard_validate_unordered_json(
+    handle: *mut c_void,
+    bytes: *const u8,
+    length: usize,
+) -> i32 {
+    if bytes.is_null() || !(1..=MAX_MESSAGE_BYTES).contains(&length) {
+        return Status::InvalidArgument as i32;
+    }
+
+    with_guard(
+        handle,
+        Status::InvalidArgument,
+        Status::InternalError,
+        |guard| {
+            // The ABI caller supplies a readable immutable range for the duration of this call.
+            guard.validate_unordered(std::slice::from_raw_parts(bytes, length))
         },
     ) as i32
 }
@@ -465,6 +512,57 @@ mod tests {
     }
 
     #[test]
+    fn datagram_input_has_no_part_in_the_ordered_count() {
+        let mut guard = Guard::default();
+        let datagram = |guard: &Guard, seq: u64, fields: &str| {
+            guard.validate_unordered(format!(r#"{{"v":1,"seq":{seq},{fields}}}"#).as_bytes())
+        };
+        let still = r#""kind":"move","x":0.5,"y":0.5"#;
+        assert_eq!(datagram(&guard, 1, still), Status::Inactive);
+
+        assert_ne!(guard.begin(), 0);
+        assert_eq!(submit(&mut guard, 1, still), Status::Ok);
+        // Lost, repeated and overtaken datagrams are all normal here; the transport refuses replays.
+        for seq in [1, 2, 5, 4, 5, 900] {
+            assert_eq!(datagram(&guard, seq, still), Status::Ok);
+        }
+        for (seq, fields) in [
+            (6, r#""kind":"relativeMove","dx":4,"dy":-2"#),
+            (7, r#""kind":"scroll","dx":0,"dy":12"#),
+        ] {
+            assert_eq!(datagram(&guard, seq, fields), Status::Ok);
+        }
+
+        // Nothing that is held down, typed or released may skip the ordered channel.
+        for fields in [
+            r#""kind":"down","button":0,"x":0.5,"y":0.5"#,
+            r#""kind":"up","button":0,"x":0.5,"y":0.5"#,
+            r#""kind":"keyDown","keyCode":0"#,
+            r#""kind":"keyUp","keyCode":0"#,
+            r#""kind":"text","text":"a""#,
+            r#""kind":"releaseAll""#,
+            r#""kind":"move","x":1.5,"y":0.5"#,
+            r#""kind":"move","x":0.5"#,
+            r#""kind":"move","x":0.5,"y":0.5,"y":0.6"#,
+            r#""kind":"move","x":0.5,"y":0.5,"extra":1"#,
+        ] {
+            let status = datagram(&guard, 8, fields);
+            assert_eq!(status, Status::InvalidMessage, "{fields}");
+        }
+        assert_eq!(datagram(&guard, 0, still), Status::InvalidMessage);
+        for bytes in [&b""[..], &[b' '; MAX_MESSAGE_BYTES + 1]] {
+            let status = guard.validate_unordered(bytes);
+            assert_eq!(status, Status::InvalidArgument);
+        }
+
+        // The click after the moves is still the second ordered message.
+        let click = r#""kind":"down","button":0,"x":0.5,"y":0.5"#;
+        assert_eq!(submit(&mut guard, 2, click), Status::Ok);
+        guard.end();
+        assert_eq!(datagram(&guard, 9, still), Status::Inactive);
+    }
+
+    #[test]
     fn rejects_malformed_or_out_of_bounds_values_without_advancing() {
         let mut guard = Guard::default();
         guard.begin();
@@ -602,8 +700,17 @@ mod tests {
             );
             assert_eq!(validate(), Status::Ok as i32);
             assert_eq!(validate(), Status::InvalidSequence as i32);
+            let scroll = br#"{"v":1,"seq":1,"kind":"scroll","dx":0,"dy":1}"#;
+            let unordered =
+                || er_guard_validate_unordered_json(handle, scroll.as_ptr(), scroll.len());
+            assert_eq!(unordered(), Status::Ok as i32);
+            assert_eq!(
+                er_guard_validate_unordered_json(handle, std::ptr::null(), 1),
+                Status::InvalidArgument as i32
+            );
             er_guard_end(handle);
             assert_eq!(validate(), Status::Inactive as i32);
+            assert_eq!(unordered(), Status::Inactive as i32);
             er_guard_free(handle);
         }
     }

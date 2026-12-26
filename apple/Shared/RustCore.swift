@@ -5,6 +5,7 @@ import Foundation
 @_silgen_name("er_guard_begin") private func er_guard_begin(_ handle: UnsafeMutableRawPointer?) -> UInt64
 @_silgen_name("er_guard_end") private func er_guard_end(_ handle: UnsafeMutableRawPointer?)
 @_silgen_name("er_guard_validate_json") private func er_guard_validate_json(_ handle: UnsafeMutableRawPointer?, _ bytes: UnsafePointer<UInt8>?, _ count: Int) -> Int32
+@_silgen_name("er_guard_validate_unordered_json") private func er_guard_validate_unordered_json(_ handle: UnsafeMutableRawPointer?, _ bytes: UnsafePointer<UInt8>?, _ count: Int) -> Int32
 @_silgen_name("er_rs_encode_parity") private func er_rs_encode_parity(
     _ payload: UnsafePointer<UInt8>?,
     _ payloadLen: Int,
@@ -56,5 +57,10 @@ final class HostInputGuard {
     func validateJSON(_ data: Data) -> Bool {
         lock.lock(); defer { lock.unlock() }
         return data.withUnsafeBytes { er_guard_validate_json(handle, $0.bindMemory(to: UInt8.self).baseAddress, data.count) == 0 }
+    }
+    /// For moves and scrolls that came over UDP: the device counts them apart from TCP input, and some get lost.
+    func validateUnorderedJSON(_ data: Data) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return data.withUnsafeBytes { er_guard_validate_unordered_json(handle, $0.bindMemory(to: UInt8.self).baseAddress, data.count) == 0 }
     }
 }

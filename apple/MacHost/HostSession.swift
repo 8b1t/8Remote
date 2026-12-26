@@ -3413,7 +3413,7 @@ final class HostSession: ObservableObject {
         _ = receivedAt
         guard authenticated, controlEnabled, hasSentFrame,
               data.count <= 4096,
-              inputGuard.validateJSON(data),
+              inputGuard.validateUnorderedJSON(data),
               let decoded = try? JSONDecoder().decode(InputMessage.self, from: data),
               (try? decoded.validate()) != nil else { return }
         switch decoded.kind {

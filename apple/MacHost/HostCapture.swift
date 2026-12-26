@@ -1991,6 +1991,9 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
         udpSender = nil
         sender?.close()
         let wasActive = udpEnabled || udpReady || udpLossTolerant
+        // The device decides when to try UDP again. An offer it did not ask for finds it still on TCP: it would
+        // throw the UDP pictures away and the picture would freeze.
+        udpRequested = false
         udpEnabled = false
         udpReady = false
         udpLossTolerant = false

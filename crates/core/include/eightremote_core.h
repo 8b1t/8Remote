@@ -33,6 +33,10 @@ void er_guard_end(void *guard);
  * Callers must serialize session transitions with actual OS input execution. */
 int32_t er_guard_validate_json(void *guard, const uint8_t *bytes, size_t length);
 
+/* The same for input that came in a datagram. Its number is not compared with the ordered
+ * count, which stays as it is; only move, relativeMove and scroll are accepted. */
+int32_t er_guard_validate_unordered_json(void *guard, const uint8_t *bytes, size_t length);
+
 uint32_t er_protocol_version(void);
 
 /* Computes systematic Cauchy RS-FEC parity shards over GF(2^8) (poly 0x11d, generator 2).
