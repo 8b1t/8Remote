@@ -333,7 +333,8 @@ enum UDPMediaV2Control: Equatable, Sendable {
     static let capNACKRTX: UInt16 = 1 << 1
     static let capUDPKeyframe: UInt16 = 1 << 2
     static let capRPI: UInt16 = 1 << 3
-    static let capAll: UInt16 = capRSFEC | capNACKRTX | capUDPKeyframe | capRPI
+    static let capVSyncLock: UInt16 = 1 << 4
+    static let capAll: UInt16 = capRSFEC | capNACKRTX | capUDPKeyframe | capRPI | capVSyncLock
 
     case request(caps: UInt16)
     case accepted(caps: UInt16)
@@ -591,6 +592,7 @@ enum UDPMediaCodec {
     static let gamepadFrameID: UInt64 = 5
     static let ackFrameID: UInt64 = 6
     static let nackFrameID: UInt64 = 7
+    static let vsyncFrameID: UInt64 = 8
     static let rpiFrameID: UInt64 = 9
     private static let headerBytes = 32
     private static let magicPrefix = Data([0x38, 0x52, 0x44, 0x47]) // "8RDG"
@@ -645,6 +647,26 @@ enum UDPMediaCodec {
         let lostFrameID: UInt64 = read(normalized, at: 8)
         guard lastCleanTsUs > 0, lostFrameID > 0, (lostFrameID >> 32) > 0 else { return nil }
         return (lastCleanTsUs, lostFrameID)
+    }
+
+    static func encodeVSync(arrivalToVsyncUs: UInt32, periodUs: UInt32) throws -> Data {
+        guard (3000...50000).contains(periodUs), arrivalToVsyncUs < periodUs else {
+            throw Failure.invalid
+        }
+        var out = Data()
+        out.reserveCapacity(8)
+        append(arrivalToVsyncUs, to: &out)
+        append(periodUs, to: &out)
+        return out
+    }
+
+    static func decodeVSync(_ data: Data) -> (arrivalToVsyncUs: UInt32, periodUs: UInt32)? {
+        guard data.count == 8 else { return nil }
+        let normalized = Data(data)
+        let arrivalToVsyncUs: UInt32 = read(normalized, at: 0)
+        let periodUs: UInt32 = read(normalized, at: 4)
+        guard (3000...50000).contains(periodUs), arrivalToVsyncUs < periodUs else { return nil }
+        return (arrivalToVsyncUs, periodUs)
     }
 
     enum Direction: UInt8, Sendable { case hostToViewer = 1, viewerToHost = 2 }
@@ -2208,6 +2230,8 @@ struct HostTelemetrySample: Codable, Equatable, Sendable {
     let rtxSent: UInt32?
     let encDirect: Bool?
     let rpiSent: UInt32?
+    let vsyncAdjUs: Int32?
+    let vsyncLock: Bool?
 
     init(
         v: Int,
@@ -2239,7 +2263,9 @@ struct HostTelemetrySample: Codable, Equatable, Sendable {
         udpV2: Bool? = nil,
         rtxSent: UInt32? = nil,
         encDirect: Bool? = nil,
-        rpiSent: UInt32? = nil
+        rpiSent: UInt32? = nil,
+        vsyncAdjUs: Int32? = nil,
+        vsyncLock: Bool? = nil
     ) {
         self.v = v
         self.seq = seq
@@ -2271,11 +2297,15 @@ struct HostTelemetrySample: Codable, Equatable, Sendable {
         self.rtxSent = rtxSent
         self.encDirect = encDirect
         self.rpiSent = rpiSent
+        self.vsyncAdjUs = vsyncAdjUs
+        self.vsyncLock = vsyncLock
     }
 
     fileprivate var isFiniteAndNonNegative: Bool {
         let values = [fps, capAvgMs, capMaxMs, encAvgMs, encMaxMs, sendMaxMs, creditWaitMaxMs, hostGapMaxMs, ackRttMs, brMbps]
-        return values.allSatisfy { $0.isFinite && $0 >= 0 } && (dispHz.map { $0.isFinite && $0 >= 0 } ?? true)
+        return values.allSatisfy { $0.isFinite && $0 >= 0 }
+            && (dispHz.map { $0.isFinite && $0 >= 0 } ?? true)
+            && (vsyncAdjUs.map { (-1000...1000).contains($0) } ?? true)
     }
 }
 

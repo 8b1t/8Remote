@@ -22,11 +22,34 @@ const (
 	UDPMediaV2CapNACKRTX     = uint16(1 << 1)
 	UDPMediaV2CapUDPKeyframe = uint16(1 << 2)
 	UDPMediaV2CapRPI         = uint16(1 << 3)
-	UDPMediaV2CapBase        = UDPMediaV2CapRSFEC | UDPMediaV2CapNACKRTX | UDPMediaV2CapUDPKeyframe
+	UDPMediaV2CapVSyncLock   = uint16(1 << 4)
+	UDPMediaV2CapBase        = UDPMediaV2CapRSFEC | UDPMediaV2CapNACKRTX | UDPMediaV2CapUDPKeyframe | UDPMediaV2CapVSyncLock
 	UDPMediaV2CapAll         = UDPMediaV2CapBase | UDPMediaV2CapRPI
 
 	udpV2ElevatedLossWindow = 5 * time.Second
 )
+
+func EncodeUDPVSync(arrivalToVsyncUs, periodUs uint32) ([]byte, error) {
+	if periodUs < vsyncMinPeriodUs || periodUs > vsyncMaxPeriodUs || arrivalToVsyncUs >= periodUs {
+		return nil, errors.New("invalid UDP VSync hint parameters")
+	}
+	out := make([]byte, 8)
+	binary.BigEndian.PutUint32(out[0:4], arrivalToVsyncUs)
+	binary.BigEndian.PutUint32(out[4:8], periodUs)
+	return out, nil
+}
+
+func DecodeUDPVSync(payload []byte) (arrivalToVsyncUs, periodUs uint32, ok bool) {
+	if len(payload) != 8 {
+		return 0, 0, false
+	}
+	arrivalToVsyncUs = binary.BigEndian.Uint32(payload[0:4])
+	periodUs = binary.BigEndian.Uint32(payload[4:8])
+	if periodUs < vsyncMinPeriodUs || periodUs > vsyncMaxPeriodUs || arrivalToVsyncUs >= periodUs {
+		return 0, 0, false
+	}
+	return arrivalToVsyncUs, periodUs, true
+}
 
 func EncodeUDPRPI(lastCleanTsUs, lostFrameID uint64) ([]byte, error) {
 	if lastCleanTsUs == 0 || lostFrameID == 0 || uint32(lostFrameID>>32) == 0 {
@@ -385,6 +408,25 @@ func (s *UDPMediaSender) handleNACK(payload []byte, addr *net.UDPAddr) {
 		s.rtxSent.Add(sentCount)
 		s.datagramsSent.Add(sentCount)
 		s.bytesSent.Add(uint64(sentBytes))
+	}
+}
+
+func (s *UDPMediaSender) handleVSync(payload []byte) {
+	s.mu.Lock()
+	ok := s.confirmed && !s.closed
+	cb := s.onVSync
+	s.mu.Unlock()
+	if !ok || (s.v2Caps.Load()&uint32(UDPMediaV2CapVSyncLock)) == 0 {
+		s.rejectedProbes.Add(1)
+		return
+	}
+	arrivalToVsyncUs, periodUs, valid := DecodeUDPVSync(payload)
+	if !valid {
+		s.rejectedProbes.Add(1)
+		return
+	}
+	if cb != nil {
+		cb(arrivalToVsyncUs, periodUs)
 	}
 }
 

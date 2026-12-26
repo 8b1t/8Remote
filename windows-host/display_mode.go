@@ -130,6 +130,8 @@ func effectiveStreamFPS(cfgFPS int, matchDisplay bool, profile ViewerDisplayProf
 // or enforces a phase-locked monotonic grid with zero cumulative drift.
 type framePacer struct {
 	interval     time.Duration
+	phaseOffset  time.Duration
+	maxOffset    time.Duration
 	displayHz    float64
 	targetFPS    int
 	dxgi         bool
@@ -141,13 +143,31 @@ func newFramePacer(targetFPS int, displayHz float64, dxgi bool) *framePacer {
 	if targetFPS <= 0 {
 		targetFPS = 60
 	}
+	maxOffset := 350 * time.Microsecond
+	if targetFPS > 60 {
+		maxOffset = 200 * time.Microsecond
+	}
 	return &framePacer{
 		interval:     time.Second / time.Duration(targetFPS),
+		maxOffset:    maxOffset,
 		displayHz:    displayHz,
 		targetFPS:    targetFPS,
 		dxgi:         dxgi,
 		vblankLocked: dxgi && displayHz > 0 && displayHz <= float64(targetFPS)+1.5,
 	}
+}
+
+func (p *framePacer) SetPhaseOffset(offset time.Duration) {
+	if p.vblankLocked {
+		p.phaseOffset = 0
+		return
+	}
+	if offset > p.maxOffset {
+		offset = p.maxOffset
+	} else if offset < -p.maxOffset {
+		offset = -p.maxOffset
+	}
+	p.phaseOffset = offset
 }
 
 func (p *framePacer) VBlankLocked() bool {
@@ -168,13 +188,15 @@ func (p *framePacer) OnFrameCaptured(now time.Time) {
 	if p.vblankLocked {
 		return
 	}
-	if p.nextAt.IsZero() || now.Sub(p.nextAt) > p.interval/2 || p.nextAt.Sub(now) > p.interval {
-		p.nextAt = now.Add(p.interval)
+	step := p.interval + p.phaseOffset
+	if p.nextAt.IsZero() || now.Sub(p.nextAt) > p.interval/2 || p.nextAt.Sub(now) > step {
+		p.nextAt = now.Add(step)
 		return
 	}
-	p.nextAt = p.nextAt.Add(p.interval)
+	p.nextAt = p.nextAt.Add(step)
 }
 
 func (p *framePacer) Reset() {
+	p.phaseOffset = 0
 	p.nextAt = time.Time{}
 }

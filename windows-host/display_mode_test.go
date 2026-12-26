@@ -140,3 +140,48 @@ func TestFramePacerVBlankAndDriftFreeGrid(t *testing.T) {
 		p240.OnFrameCaptured(cur)
 	}
 }
+
+func TestFramePacerPhaseOffset(t *testing.T) {
+	t0 := time.Unix(5000, 0)
+
+	// VBlank-locked pacer ignores phase offsets.
+	locked := newFramePacer(60, 60.0, true)
+	locked.SetPhaseOffset(250 * time.Microsecond)
+	if locked.phaseOffset != 0 {
+		t.Fatalf("vblankLocked pacer accepted phaseOffset %v", locked.phaseOffset)
+	}
+
+	// Non-locked 60fps pacer clamps to +/-350us and shifts nextAt by interval+offset.
+	p60 := newFramePacer(60, 240.0, true)
+	p60.SetPhaseOffset(2 * time.Millisecond)
+	if p60.phaseOffset != 350*time.Microsecond {
+		t.Fatalf("60fps positive clamp = %v, want 350us", p60.phaseOffset)
+	}
+	p60.OnFrameCaptured(t0)
+	wantPos := t0.Add(time.Second/60 + 350*time.Microsecond)
+	if p60.nextAt != wantPos {
+		t.Fatalf("nextAt = %v, want %v", p60.nextAt, wantPos)
+	}
+
+	p60.SetPhaseOffset(-2 * time.Millisecond)
+	if p60.phaseOffset != -350*time.Microsecond {
+		t.Fatalf("60fps negative clamp = %v, want -350us", p60.phaseOffset)
+	}
+	p60.OnFrameCaptured(wantPos)
+	wantNeg := wantPos.Add(time.Second/60 - 350*time.Microsecond)
+	if p60.nextAt != wantNeg {
+		t.Fatalf("nextAt negative = %v, want %v", p60.nextAt, wantNeg)
+	}
+
+	p60.Reset()
+	if p60.phaseOffset != 0 || !p60.nextAt.IsZero() {
+		t.Fatalf("Reset did not clear phaseOffset/nextAt")
+	}
+
+	// 120fps pacer clamps to +/-200us.
+	p120 := newFramePacer(120, 240.0, true)
+	p120.SetPhaseOffset(500 * time.Microsecond)
+	if p120.phaseOffset != 200*time.Microsecond {
+		t.Fatalf("120fps clamp = %v, want 200us", p120.phaseOffset)
+	}
+}

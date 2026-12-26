@@ -342,6 +342,8 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 	}
 	var rpiReqMu sync.Mutex
 	var pendingRPI *rpiRequest
+	var vsyncPLLMu sync.Mutex
+	var vsyncPLL *VSyncPLL
 	keyframeWakeCh := make(chan struct{}, 1)
 	wakeForKeyframe := func() {
 		select {
@@ -358,6 +360,9 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 		rpiOK := enc != nil && enc.SupportsRPI()
 		encMu.Unlock()
 		accepted := req & UDPMediaV2CapBase
+		if cfg.NoVSyncLock {
+			accepted &^= UDPMediaV2CapVSyncLock
+		}
 		if rpiOK && (req&UDPMediaV2CapRPI) != 0 {
 			accepted |= UDPMediaV2CapRPI
 		}
@@ -370,12 +375,13 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 		}
 		if forceSend || prev != accepted {
 			sendControl(EncodeUDPMediaV2Accepted(accepted))
-			hostLogf("8RU2 Transport v2 negotiated (caps=0x%x: rsFEC=%v nackRTX=%v udpKF=%v rpi=%v)",
+			hostLogf("8RU2 Transport v2 negotiated (caps=0x%x: rsFEC=%v nackRTX=%v udpKF=%v rpi=%v vsync=%v)",
 				accepted,
 				accepted&UDPMediaV2CapRSFEC != 0,
 				accepted&UDPMediaV2CapNACKRTX != 0,
 				accepted&UDPMediaV2CapUDPKeyframe != 0,
-				accepted&UDPMediaV2CapRPI != 0)
+				accepted&UDPMediaV2CapRPI != 0,
+				accepted&UDPMediaV2CapVSyncLock != 0)
 		}
 	}
 	var audioStarted atomic.Bool
@@ -544,6 +550,17 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 			pendingRPI = &rpiRequest{lastCleanTsUs: lastCleanTsUs, lostFrameID: lostFrameID}
 			rpiReqMu.Unlock()
 			wakeForKeyframe()
+		})
+		sender.SetVSyncHandler(func(arrivalToVsyncUs, periodUs uint32) {
+			if !udpEnabled.Load() {
+				return
+			}
+			vsyncPLLMu.Lock()
+			pll := vsyncPLL
+			vsyncPLLMu.Unlock()
+			if pll != nil {
+				pll.Observe(arrivalToVsyncUs, periodUs, time.Now())
+			}
 		})
 		hostLogf("8RUD UDP media listener bound on port %d (fec=%v pace=%v)", port, useFEC, paceBatches)
 		udpSender = sender
@@ -721,8 +738,12 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 		}
 	}
 	pacer := newFramePacer(effectiveFPS, displayHz, isDXGI)
-	hostLogf("Frame pacing: display=%.2fHz target=%dfps vblankLocked=%v (capture max=%dx%d)",
-		displayHz, effectiveFPS, pacer.VBlankLocked(), effectiveMaxW, effectiveMaxH)
+	pll := NewVSyncPLL(effectiveFPS, !cfg.NoVSyncLock)
+	vsyncPLLMu.Lock()
+	vsyncPLL = pll
+	vsyncPLLMu.Unlock()
+	hostLogf("Frame pacing: display=%.2fHz target=%dfps vblankLocked=%v vsyncPLL=%v (capture max=%dx%d)",
+		displayHz, effectiveFPS, pacer.VBlankLocked(), !cfg.NoVSyncLock, effectiveMaxW, effectiveMaxH)
 
 	strictHEVC := false
 	buildEncoderForCapturer := func(d *DXGICapturer, dxgiOK bool, outW, outH, targetBitrate int, allowHEVC, allowDirectNVENC bool) (VideoEncoder, bool, error) {
@@ -1243,6 +1264,8 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 						displayHz = 0
 					}
 					pacer = newFramePacer(effectiveFPS, displayHz, newIsDXGI)
+					pacer.Reset()
+					pll.Reset()
 					if wantCursor.Load() && newIsDXGI {
 						attachLocalCursor(newDXGI)
 					}
@@ -1376,6 +1399,11 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 			encMu.Lock()
 			encDirect := enc != nil && enc.IsDirectNVENC()
 			encMu.Unlock()
+			var vsyncAdjUs int32
+			var vsyncLock bool
+			if !pacer.VBlankLocked() {
+				_, vsyncAdjUs, vsyncLock = pll.Adjustment(now)
+			}
 			teleSeq++
 			sample := HostTelemetrySample{
 				V:               1,
@@ -1408,6 +1436,8 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 				RtxSent:         rtxSent,
 				EncDirect:       encDirect,
 				RpiSent:         winRPISent,
+				VsyncAdjUs:      vsyncAdjUs,
+				VsyncLock:       vsyncLock,
 			}
 			winFrames, winCapNs, winCapMaxNs, winEncNs, winEncMaxNs, winCreditWaitMaxNs, winHostGapMaxUs, winNoNew, winRPISent = 0, 0, 0, 0, 0, 0, 0, 0, 0
 			if payload, terr := EncodeHostTelemetrySample(sample); terr == nil {
@@ -1438,6 +1468,12 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 			continue
 		}
 
+		if !pacer.VBlankLocked() {
+			adj, _, _ := pll.Adjustment(time.Now())
+			pacer.SetPhaseOffset(adj)
+		} else {
+			pacer.SetPhaseOffset(0)
+		}
 		if rem := pacer.WaitDuration(time.Now()); rem > 0 {
 			if !waitPacing(rem) {
 				return

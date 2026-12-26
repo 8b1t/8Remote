@@ -331,6 +331,15 @@ if has_v2:
         f"RPI req={rpi_req} rec={rpi_rec} host={pc_rpi}"
     )
 
+vsync_phases = [float(e["vsyncMs"]) for e in shown if e.get("vsyncMs") is not None]
+vsync_locks = [bool(p["vsyncLock"]) for p in pcs if p.get("vsyncLock") is not None]
+vsync_adjs = [int(p["vsyncAdjUs"]) for p in pcs if p.get("vsyncAdjUs") is not None]
+if vsync_phases or vsync_locks or vsync_adjs:
+    lock_str = "ON" if (vsync_locks and vsync_locks[-1]) else ("OFF" if vsync_locks else "unknown")
+    phase_str = f"{avg(vsync_phases):.1f}ms" if vsync_phases else "n/a"
+    adj_str = f"{vsync_adjs[-1]:+d}us" if vsync_adjs else "n/a"
+    print(f"  VSync PLL: lock={lock_str} | phase={phase_str} | adj={adj_str}")
+
 has_pc = any(e.get("pc") for e in shown)
 if not has_pc:
     print("\nNote: No 8RTM host telemetry received from PC yet (update Windows Host to v0.1.31-windows).")

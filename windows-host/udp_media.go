@@ -28,6 +28,7 @@ const (
 	UDPMediaGamepadFrameID = uint64(5)
 	UDPMediaAckFrameID     = uint64(6)
 	UDPMediaNACKFrameID    = uint64(7)
+	UDPMediaVSyncFrameID   = uint64(8)
 	UDPMediaRPIFrameID     = uint64(9)
 	UDPMediaDirHostToView  = uint8(1)
 	UDPMediaDirViewToHost  = uint8(2)
@@ -277,6 +278,7 @@ type UDPMediaSender struct {
 	onInput      func(InputMessage)
 	onGamepad    func(GamepadState)
 	onDecodedAck func(uint64)
+	onVSync      func(arrivalToVsyncUs, periodUs uint32)
 	onRPI        func(lastCleanTsUs, lostFrameID uint64)
 
 	// Confined to readLoop goroutine.
@@ -365,6 +367,12 @@ func (s *UDPMediaSender) SetInputHandlers(onInput func(InputMessage), onGamepad 
 func (s *UDPMediaSender) SetAckHandler(onAck func(uint64)) {
 	s.mu.Lock()
 	s.onDecodedAck = onAck
+	s.mu.Unlock()
+}
+
+func (s *UDPMediaSender) SetVSyncHandler(onVSync func(arrivalToVsyncUs, periodUs uint32)) {
+	s.mu.Lock()
+	s.onVSync = onVSync
 	s.mu.Unlock()
 }
 
@@ -536,6 +544,10 @@ func (s *UDPMediaSender) readLoop() {
 		}
 		if frag.FrameID == UDPMediaNACKFrameID && frag.Count == 1 {
 			s.handleNACK(frag.Payload, addr)
+			continue
+		}
+		if frag.FrameID == UDPMediaVSyncFrameID && frag.Count == 1 {
+			s.handleVSync(frag.Payload)
 			continue
 		}
 		if frag.FrameID == UDPMediaRPIFrameID && frag.Count == 1 {

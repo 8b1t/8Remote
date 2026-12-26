@@ -336,3 +336,98 @@ func TestUDPMediaV2RPICodecFlagAndLoopback(t *testing.T) {
 		t.Fatalf("expected FlagRPI|FlagRSFEC on outbound shard, got flags=0x%x", frag.Flags)
 	}
 }
+
+func TestUDPMediaV2VSyncCodecAndLoopback(t *testing.T) {
+	enc, err := EncodeUDPVSync(4166, 16667)
+	if err != nil || len(enc) != 8 {
+		t.Fatalf("EncodeUDPVSync = (len=%d, err=%v)", len(enc), err)
+	}
+	arr, per, ok := DecodeUDPVSync(enc)
+	if !ok || arr != 4166 || per != 16667 {
+		t.Fatalf("DecodeUDPVSync = (%d, %d, %v)", arr, per, ok)
+	}
+	for _, bad := range [][]byte{enc[:7], append(append([]byte(nil), enc...), 0)} {
+		if _, _, ok := DecodeUDPVSync(bad); ok {
+			t.Fatalf("accepted malformed VSync payload len=%d", len(bad))
+		}
+	}
+	if _, err := EncodeUDPVSync(16667, 16667); err == nil {
+		t.Fatal("accepted arrival >= period")
+	}
+	if _, err := EncodeUDPVSync(1000, 2999); err == nil {
+		t.Fatal("accepted period < 3000")
+	}
+	if _, err := EncodeUDPVSync(1000, 50001); err == nil {
+		t.Fatal("accepted period > 50000")
+	}
+
+	secret := bytes.Repeat([]byte{0x44}, 32)
+	sessionID := bytes.Repeat([]byte{0x77}, 16)
+	confirmedCh := make(chan uint16, 1)
+	vsyncCh := make(chan [2]uint32, 2)
+
+	sender, port, err := NewUDPMediaSender(secret, sessionID, net.ParseIP("127.0.0.1"), func(peerPort uint16) {
+		select {
+		case confirmedCh <- peerPort:
+		default:
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sender.Close()
+	sender.SetVSyncHandler(func(arrivalToVsyncUs, periodUs uint32) {
+		vsyncCh <- [2]uint32{arrivalToVsyncUs, periodUs}
+	})
+	// Disable CapVSyncLock initially to verify fail-closed rejection.
+	sender.EnableV2(UDPMediaV2CapRSFEC | UDPMediaV2CapNACKRTX | UDPMediaV2CapUDPKeyframe)
+
+	client, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	target := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(port)}
+
+	v2hSealer, _ := NewUDPMediaSealer(secret, sessionID, UDPMediaDirViewToHost)
+	probes, _ := v2hSealer.Seal(UDPMediaProbeFrameID, sessionID, false)
+	if _, err := client.WriteToUDP(probes[0], target); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-confirmedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("UDP sender did not confirm probe")
+	}
+
+	w1, err := v2hSealer.Seal(UDPMediaVSyncFrameID, enc, false)
+	if err != nil || len(w1) != 1 {
+		t.Fatalf("seal VSync failed: %v", err)
+	}
+	if _, err := client.WriteToUDP(w1[0], target); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case got := <-vsyncCh:
+		t.Fatalf("expected VSync rejection when cap off, got %v", got)
+	case <-time.After(80 * time.Millisecond):
+	}
+	_, _, _, rej := sender.Stats()
+	if rej == 0 {
+		t.Fatal("expected rejectedProbes increment when CapVSyncLock disabled")
+	}
+
+	sender.EnableV2(UDPMediaV2CapAll)
+	w2, _ := v2hSealer.Seal(UDPMediaVSyncFrameID, enc, false)
+	if _, err := client.WriteToUDP(w2[0], target); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case got := <-vsyncCh:
+		if got[0] != 4166 || got[1] != 16667 {
+			t.Fatalf("VSync handler got %v, want [4166 16667]", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("UDP sender did not deliver VSync hint when cap enabled")
+	}
+}

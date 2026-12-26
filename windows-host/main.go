@@ -35,6 +35,7 @@ type HostConfig struct {
 	ForceH264          bool
 	ForceCPUNV12       bool
 	NoNVENC            bool
+	NoVSyncLock        bool
 	AdaptiveBitrate    bool
 	DisableUDP          bool
 	DisableFEC          bool
@@ -180,6 +181,7 @@ func main() {
 	codecFlag := flag.String("codec", "auto", "Video codec preference: auto, hevc (h265), or h264")
 	cpuNV12Flag := flag.Bool("cpu-nv12", false, "Disable D3D11 zero-copy GPU NV12 path and use CPU conversion")
 	noNVENCFlag := flag.Bool("no-nvenc", false, "Disable direct NVIDIA NVENC SDK encoder and use Media Foundation MFT")
+	noVSyncLockFlag := flag.Bool("no-vsync-lock", false, "Disable sender-side VSync phase lock PLL")
 	adaptiveBitrateFlag := flag.Bool("adaptive-bitrate", false, "Enable experimental dynamic NVENC bitrate stepping on ACK RTT pressure (off by default)")
 	noUDPFlag := flag.Bool("no-udp", false, "Disable hybrid UDP + XOR FEC P-frames and keep all video on TCP")
 	noFECFlag := flag.Bool("no-fec", false, "Disable single-shard XOR FEC parity on UDP P-frames")
@@ -319,6 +321,7 @@ func main() {
 		ForceH264:      codec == "h264",
 		ForceCPUNV12:    *cpuNV12Flag,
 		NoNVENC:         *noNVENCFlag,
+		NoVSyncLock:     *noVSyncLockFlag,
 		AdaptiveBitrate:     *adaptiveBitrateFlag,
 		DisableUDP:          *noUDPFlag,
 		DisableFEC:          *noFECFlag,

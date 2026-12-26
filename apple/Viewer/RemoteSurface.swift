@@ -784,6 +784,7 @@ final class RemoteVideoView: MTKView, UIGestureRecognizerDelegate, UIPointerInte
     private var metalDisplayLink: CAMetalDisplayLink?
     private var pendingMetalDisplayTimer: DispatchSourceTimer?
     private var pendingMetalDisplayTimerToken: UUID?
+    private var lastMetalTargetTimestamp: CFTimeInterval = 0
 
     deinit {
         pendingMetalDisplayTimer?.cancel()
@@ -3332,6 +3333,7 @@ private final class AVVideoSurface: NSObject, @unchecked Sendable {
         }
         if let link = displayLink, link.duration > 0.002 && link.duration < 0.05 {
             lock.withLock { panelRefreshInterval = link.duration }
+            renderer?.recordDisplayVsync(targetTimestamp: link.targetTimestamp, duration: link.duration)
         }
         tickIndex &+= 1
         #if DEBUG
@@ -3794,6 +3796,10 @@ extension RemoteVideoView: CAMetalDisplayLinkDelegate {
     func metalDisplayLink(_ link: CAMetalDisplayLink, needsUpdate update: CAMetalDisplayLink.Update) {
         guard link === metalDisplayLink, window != nil else { return }
         let callbackTime = CACurrentMediaTime()
+        let delta = update.targetTimestamp - lastMetalTargetTimestamp
+        lastMetalTargetTimestamp = update.targetTimestamp
+        let period = (0.003...0.05).contains(delta) ? delta : (1.0 / Double(max(30, preferredFramesPerSecond)))
+        session?.renderer?.recordDisplayVsync(targetTimestamp: update.targetTimestamp, duration: period)
         #if DEBUG
         if VideoRenderer.usesMetalDeadlineFill {
             clearMetalDeadlineUpdate()

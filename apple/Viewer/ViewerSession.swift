@@ -1041,6 +1041,17 @@ final class ViewerSession: ObservableObject {
             hybridUDP.partialExpiryWork = work
             decoderQueue.asyncAfter(deadline: .now() + .milliseconds(48), execute: work)
         }
+        let maybeSendVSyncHint: () -> Void = { [weak self, weak renderer] in
+            guard let renderer, let sample = renderer.currentArrivalToVsyncUs() else { return }
+            renderer.recordVsyncPhase(arrivalToVsyncUs: sample.arrivalToVsyncUs, generation: generation)
+            guard !hybridUDP.downgradedToTCP,
+                  (hybridUDP.v2Caps & UDPMediaV2Control.capVSyncLock) != 0 else { return }
+            let nowNs = DispatchTime.now().uptimeNanoseconds
+            guard hybridUDP.lastVsyncHintNs == 0
+                || (nowNs >= hybridUDP.lastVsyncHintNs && nowNs - hybridUDP.lastVsyncHintNs >= 80_000_000) else { return }
+            hybridUDP.lastVsyncHintNs = nowNs
+            self?.udpReceiverBox.sendVSync(arrivalToVsyncUs: sample.arrivalToVsyncUs, periodUs: sample.periodUs)
+        }
         let decodeOrderedUDPChain: (VideoPacket, Int) -> Void = { [weak self, weak renderer] firstPacket, firstByteCount in
             guard let renderer else { return }
             var nextToDecode: (packet: VideoPacket, byteCount: Int)? = (firstPacket, firstByteCount)
@@ -1068,6 +1079,7 @@ final class ViewerSession: ObservableObject {
                     }
                     let completed = DispatchTime.now().uptimeNanoseconds
                     _ = renderer.recordDecodeDuration(startedAt: started, completedAt: completed, packetTimestampUs: current.packet.timestampUs, generation: generation)
+                    maybeSendVSyncHint()
                     hybridUDP.consecutiveUDPFailures = 0
                     hybridUDP.decodedUDPFrames += 1
                     if hybridUDP.decodedUDPFrames == 60 {
@@ -1271,6 +1283,7 @@ final class ViewerSession: ObservableObject {
                     hybridUDP.decodedUDPFrames += 1
                     let completed = DispatchTime.now().uptimeNanoseconds
                     _ = renderer.recordDecodeDuration(startedAt: started, completedAt: completed, packetTimestampUs: packet.timestampUs, generation: generation)
+                    maybeSendVSyncHint()
                     let observedCodec = packet.codec
                     DispatchQueue.main.async { [weak self] in
                         guard let self, self.generation == generation, !self.terminating else { return }
@@ -4741,6 +4754,13 @@ private final class UDPMediaReceiverBox: @unchecked Sendable {
         lock.unlock()
         current?.sendRPI(lastCleanTsUs: lastCleanTsUs, lostFrameID: lostFrameID)
     }
+
+    func sendVSync(arrivalToVsyncUs: UInt32, periodUs: UInt32) {
+        lock.lock()
+        let current = receiver
+        lock.unlock()
+        current?.sendVSync(arrivalToVsyncUs: arrivalToVsyncUs, periodUs: periodUs)
+    }
 }
 
 private struct HybridUDPDecodeState {
@@ -4757,6 +4777,7 @@ private struct HybridUDPDecodeState {
     var needsDecoderReset = false
     var lastKeyframeReqNs: UInt64 = 0
     var lastRPISentNs: UInt64 = 0
+    var lastVsyncHintNs: UInt64 = 0
     var consecutiveUDPFailures = 0
     var consecutiveTCPDecodeErrors = 0
     var pendingOrderedPackets: [UInt32: (packet: VideoPacket, byteCount: Int)] = [:]
@@ -5102,6 +5123,17 @@ private final class UDPMediaReceiver {
         }
     }
 
+    func sendVSync(arrivalToVsyncUs: UInt32, periodUs: UInt32) {
+        guard let payload = try? UDPMediaCodec.encodeVSync(arrivalToVsyncUs: arrivalToVsyncUs, periodUs: periodUs) else { return }
+        sendQueue.async { [weak self] in
+            guard let self, !self.stoppedBox.value else { return }
+            if let datagrams = try? self.sealer.seal(frameID: UDPMediaCodec.vsyncFrameID, payload: payload, addParity: false),
+               let wire = datagrams.first {
+                self.connection.send(content: wire, completion: .contentProcessed { _ in })
+            }
+        }
+    }
+
     func stop() {
         stoppedBox.value = true
         sendQueue.async { [weak self] in
@@ -5295,6 +5327,7 @@ private final class LivePipelineRecorder: @unchecked Sendable {
         let mouseEvents: Int
         let keyEvents: Int
         let gameLock: Bool
+        let vsyncMs: Double?
         let pc: HostTelemetrySample?
     }
 
@@ -5413,6 +5446,7 @@ private final class LivePipelineRecorder: @unchecked Sendable {
             mouseEvents: mouseEvents,
             keyEvents: keyEvents,
             gameLock: gameLock,
+            vsyncMs: rates.meanVsyncPhaseMs.map { Self.round1($0) },
             pc: host
         )
         queue.async { [weak self] in

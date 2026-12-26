@@ -1403,13 +1403,33 @@ func testTransportV2AndRSFEC() throws {
         hostGapMaxMs: 17, ackRttMs: 6, out: 1, brMbps: 18,
         udp: true, gpuPrio: true, noNew: 0, idrSent: 0, idrSkip: 0,
         udpPkts: 1800, udpMaxDg: 32, maxKB: 35, udpV2: true, rtxSent: 4,
-        encDirect: true, rpiSent: 2
+        encDirect: true, rpiSent: 2, vsyncAdjUs: -180, vsyncLock: true
     )
     let v2Enc = try HostTelemetryControl.sample(v2Sample).encode()
     try expect((try HostTelemetryControl.decode(v2Enc)) == .sample(v2Sample), "8RTM v2 round trip differs")
+    let badVsyncSample = HostTelemetrySample(
+        v: 1, seq: 100, fps: 60, capAvgMs: 2, capMaxMs: 5,
+        encAvgMs: 2, encMaxMs: 4, sendMaxMs: 3, creditWaitMaxMs: 0,
+        hostGapMaxMs: 17, ackRttMs: 6, out: 1, brMbps: 18,
+        udp: true, gpuPrio: true, noNew: 0, idrSent: 0, idrSkip: 0,
+        udpPkts: 1800, udpMaxDg: 32, maxKB: 35, vsyncAdjUs: 2000
+    )
+    try rejects("encoded out-of-range vsyncAdjUs") { _ = try HostTelemetryControl.sample(badVsyncSample).encode() }
 
-    // Milestone 2: RPI capability bit, frameID=9 codec, and FlagRPI wire round trip.
-    try expect(UDPMediaV2Control.capRPI == (1 << 3) && UDPMediaV2Control.capAll == 0x000f, "unexpected capRPI/capAll")
+    // Milestone 2 & 3: RPI + VSync Phase Lock capability bits, frameID=8/9 codecs, and FlagRPI wire round trip.
+    try expect(UDPMediaV2Control.capRPI == (1 << 3) && UDPMediaV2Control.capVSyncLock == (1 << 4) && UDPMediaV2Control.capAll == 0x001f, "unexpected capRPI/capVSyncLock/capAll")
+    let vsync60 = try UDPMediaCodec.encodeVSync(arrivalToVsyncUs: 4166, periodUs: 16667)
+    try expect(vsync60.count == 8, "expected 8-byte VSync payload")
+    let vsync60Dec = UDPMediaCodec.decodeVSync(vsync60)
+    try expect(vsync60Dec?.arrivalToVsyncUs == 4166 && vsync60Dec?.periodUs == 16667, "VSync 60Hz decode mismatch")
+    let vsync120 = try UDPMediaCodec.encodeVSync(arrivalToVsyncUs: 2500, periodUs: 8333)
+    let vsync120Dec = UDPMediaCodec.decodeVSync(vsync120)
+    try expect(vsync120Dec?.arrivalToVsyncUs == 2500 && vsync120Dec?.periodUs == 8333, "VSync 120Hz decode mismatch")
+    try expect(UDPMediaCodec.decodeVSync(vsync60.dropLast()) == nil, "accepted truncated VSync")
+    try rejects("encoded VSync arrival >= period") { _ = try UDPMediaCodec.encodeVSync(arrivalToVsyncUs: 16667, periodUs: 16667) }
+    try rejects("encoded VSync period < 3000") { _ = try UDPMediaCodec.encodeVSync(arrivalToVsyncUs: 1000, periodUs: 2999) }
+    try rejects("encoded VSync period > 50000") { _ = try UDPMediaCodec.encodeVSync(arrivalToVsyncUs: 1000, periodUs: 50001) }
+
     let rpiLostFID = UDPMediaCodec.makeFrameID(gopID: 4, pIndex: 9)
     let rpiEnc = try UDPMediaCodec.encodeRPI(lastCleanTsUs: 123_456, lostFrameID: rpiLostFID)
     try expect(rpiEnc.count == 16, "expected 16-byte RPI payload")

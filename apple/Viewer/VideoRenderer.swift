@@ -51,6 +51,7 @@ final class VideoRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
         var meanGPUEndToDisplayMs = 0.0
         var metalGPUTimingSamples: UInt64 = 0
         var metalDeadlineFillSubmissions: UInt64 = 0
+        var meanVsyncPhaseMs: Double?
         var refreshTargets: RefreshTargetSample?
     }
 
@@ -182,6 +183,8 @@ final class VideoRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
         var totalFrameSelectionAgeSeconds: CFTimeInterval = 0
         var totalPresentRequestToDisplaySeconds: CFTimeInterval = 0
         var maximumPresentRequestToDisplaySeconds: CFTimeInterval = 0
+        var vsyncPhaseSamples: UInt64 = 0
+        var totalVsyncPhaseUs: UInt64 = 0
 
         func rates(since previous: Statistics, elapsed: TimeInterval) -> Rates {
             guard elapsed.isFinite, elapsed >= 1,
@@ -262,6 +265,10 @@ final class VideoRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
                 }
             }
             #endif
+            if vsyncPhaseSamples > previous.vsyncPhaseSamples, totalVsyncPhaseUs >= previous.totalVsyncPhaseUs {
+                let count = vsyncPhaseSamples - previous.vsyncPhaseSamples
+                result.meanVsyncPhaseMs = Double(totalVsyncPhaseUs - previous.totalVsyncPhaseUs) / Double(count) / 1_000.0
+            }
             return result
         }
     }
@@ -553,6 +560,8 @@ final class VideoRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
     private var lastSuccessfulDecodeUptime: UInt64?
     #endif
     private var lastUniquePresentationTime: CFTimeInterval?
+    private var lastVsyncTargetSeconds: CFTimeInterval = 0
+    private var lastVsyncPeriodSeconds: CFTimeInterval = 0
     let gpuInflightLimit: Int
     private let availableGPU: DispatchSemaphore
     #if DEBUG
@@ -752,6 +761,8 @@ final class VideoRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
             #endif
             lastPresentedFrameID = 0
             lastUniquePresentationTime = nil
+            lastVsyncTargetSeconds = 0
+            lastVsyncPeriodSeconds = 0
             lastTextureReadyTime = nil
             lastDecodeCompletedUptime = nil
             lastDecodedPacketTimestampUs = nil
@@ -778,6 +789,36 @@ final class VideoRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
         defer { lock.unlock() }
         guard generation == self.generation else { return }
         statistics.decoderFormat = metadata
+    }
+
+    func recordDisplayVsync(targetTimestamp: CFTimeInterval, duration: CFTimeInterval) {
+        guard targetTimestamp.isFinite, targetTimestamp > 0,
+              duration.isFinite, (0.003...0.05).contains(duration) else { return }
+        lock.withLock {
+            lastVsyncTargetSeconds = targetTimestamp
+            lastVsyncPeriodSeconds = duration
+        }
+    }
+
+    func currentArrivalToVsyncUs(at now: CFTimeInterval = CACurrentMediaTime()) -> (arrivalToVsyncUs: UInt32, periodUs: UInt32)? {
+        let state = lock.withLock { () -> (CFTimeInterval, CFTimeInterval)? in
+            guard lastVsyncTargetSeconds > 0, (0.003...0.05).contains(lastVsyncPeriodSeconds) else { return nil }
+            return (lastVsyncTargetSeconds, lastVsyncPeriodSeconds)
+        }
+        guard let (target, period) = state, now.isFinite, abs(now - target) < 0.25 else { return nil }
+        let rawRem = (target - now).truncatingRemainder(dividingBy: period)
+        let rem = rawRem < 0 ? rawRem + period : rawRem
+        let periodUs = UInt32(max(3000, min(50000, Int((period * 1_000_000.0).rounded()))))
+        let remUs = UInt32(max(0, min(Int(periodUs - 1), Int((rem * 1_000_000.0).rounded()))))
+        return (remUs, periodUs)
+    }
+
+    func recordVsyncPhase(arrivalToVsyncUs: UInt32, generation: UUID) {
+        lock.withLock {
+            guard generation == self.generation else { return }
+            statistics.vsyncPhaseSamples &+= 1
+            statistics.totalVsyncPhaseUs &+= UInt64(arrivalToVsyncUs)
+        }
     }
 
     @discardableResult

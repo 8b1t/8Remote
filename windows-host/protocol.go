@@ -382,6 +382,8 @@ type HostTelemetrySample struct {
 	RtxSent         uint32  `json:"rtxSent,omitempty"`
 	EncDirect       bool    `json:"encDirect,omitempty"`
 	RpiSent         uint32  `json:"rpiSent,omitempty"`
+	VsyncAdjUs      int32   `json:"vsyncAdjUs,omitempty"`
+	VsyncLock       bool    `json:"vsyncLock,omitempty"`
 }
 
 func IsHostTelemetryRequest(data []byte) bool {
@@ -397,8 +399,8 @@ func EncodeHostTelemetrySample(s HostTelemetrySample) ([]byte, error) {
 			return nil, errors.New("invalid host telemetry metric")
 		}
 	}
-	if s.Out < 0 {
-		return nil, errors.New("invalid host telemetry outstanding count")
+	if s.Out < 0 || s.VsyncAdjUs < -1000 || s.VsyncAdjUs > 1000 {
+		return nil, errors.New("invalid host telemetry field bounds")
 	}
 	body, err := json.Marshal(s)
 	if err != nil {
@@ -422,7 +424,7 @@ func DecodeHostTelemetrySample(data []byte) (HostTelemetrySample, error) {
 	if err := json.Unmarshal(data[6:], &s); err != nil {
 		return HostTelemetrySample{}, err
 	}
-	if s.V != 1 || s.Out < 0 {
+	if s.V != 1 || s.Out < 0 || s.VsyncAdjUs < -1000 || s.VsyncAdjUs > 1000 {
 		return HostTelemetrySample{}, errors.New("invalid host telemetry payload")
 	}
 	for _, f := range []float64{s.FPS, s.CapAvgMs, s.CapMaxMs, s.EncAvgMs, s.EncMaxMs, s.SendMaxMs, s.CreditWaitMaxMs, s.HostGapMaxMs, s.AckRttMs, s.BrMbps, s.DispHz} {
