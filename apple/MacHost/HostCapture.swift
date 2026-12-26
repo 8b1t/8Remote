@@ -1080,6 +1080,9 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
     private var udpLastKeyframeTs: UInt64 = 0
     private var udpLastKeyframeWasUDP = false
     private var udpLastKeyframeAcked = false
+    private var udpPendingTCPKeyframeTs: UInt64 = 0
+    private var udpTCPKeyframeDrainDeadlineNs: UInt64 = 0
+    private var udpTCPDrainWork: DispatchWorkItem?
     private var firstKeyframeSent = false
     private var needRecoveryIDR = false
     private var recoverySkipped = 0
@@ -1655,6 +1658,7 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
             self.udpReady = false
             self.udpEnabled = false
             self.udpLossTolerant = false
+            self.clearUDPKeyFrameDrainLocked()
             self.highRateVSyncCaptureApplied = false
             self.capturePhaseGate.active = false
             self.capturePhaseGate.reset()
@@ -1880,6 +1884,7 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
         queue.async {
             guard !self.stopped, !self.failed else { return }
             self.udpSender?.markLossEvent()
+            self.clearUDPKeyFrameDrainLocked()
             self.needRecoveryIDR = true
             self.recoverySkipped = 0
             self.forceKeyframe = true
@@ -1956,6 +1961,13 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
         }
     }
 
+    private func clearUDPKeyFrameDrainLocked() {
+        udpPendingTCPKeyframeTs = 0
+        udpTCPKeyframeDrainDeadlineNs = 0
+        udpTCPDrainWork?.cancel()
+        udpTCPDrainWork = nil
+    }
+
     private func downgradeUDPToTCPLocked(notifyPeer: Bool) {
         let sender = udpSender
         udpSender = nil
@@ -1965,6 +1977,7 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
         udpReady = false
         udpLossTolerant = false
         udpPeerPort = 0
+        clearUDPKeyFrameDrainLocked()
         if lastSentTimestamp > clearedAckTimestamp {
             clearedAckTimestamp = lastSentTimestamp
         }
@@ -2057,6 +2070,9 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
         }
         if udpLastKeyframeTs > 0 && timestampUs >= udpLastKeyframeTs {
             udpLastKeyframeAcked = true
+        }
+        if udpPendingTCPKeyframeTs > 0 && timestampUs >= udpPendingTCPKeyframeTs {
+            clearUDPKeyFrameDrainLocked()
         }
         lastAckRttMs = result.elapsedMs
         decodedACKRoundTrip.record(milliseconds: result.elapsedMs)
@@ -2373,9 +2389,19 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
     private func pump() {
         guard !stopped, !failed else { return }
         if sendingTimestamp == nil, let frame = encodedFrame {
-            encodedFrames.removeFirst()
-            send(frame)
-            guard !failed else { return }
+            var waitForTCPKeyframeDrain = false
+            if !frame.packet.isKeyframe && udpPendingTCPKeyframeTs > 0 {
+                if DispatchTime.now().uptimeNanoseconds >= udpTCPKeyframeDrainDeadlineNs {
+                    clearUDPKeyFrameDrainLocked()
+                } else {
+                    waitForTCPKeyframeDrain = true
+                }
+            }
+            if !waitForTCPKeyframeDrain {
+                encodedFrames.removeFirst()
+                send(frame)
+                guard !failed else { return }
+            }
         }
 
         applyPendingCodecIfDrained()
@@ -2432,6 +2458,7 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
         // Continue sending all staged dependent pictures while a VT replacement
         // drains. Only new raw submissions pause; one newest capture is retained.
         guard pendingLatencyEncoder == nil, pendingCodec == nil else { return }
+        guard !(udpPendingTCPKeyframeTs > 0 && !encodedFrames.isEmpty) else { return }
         if lowerLatency, !udpLossTolerant, !quality.isBalanced60(at: frameRate), feedbackState == .active,
            let oldest = creditWindow.oldestAgeMilliseconds(at: DispatchTime.now().uptimeNanoseconds),
            oldest > Self.freshnessAdmissionThresholdMilliseconds(for: frameRate) {
@@ -2864,6 +2891,19 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
                         enableHighRateVSyncCaptureLocked()
                     }
                     Self.latencyLogger.notice("udpMedia=active gop=\(self.udpGopID) v2Caps=\(self.udpV2Caps)")
+                }
+                if udpEnabled && acceptedBytes > 24_000 {
+                    clearUDPKeyFrameDrainLocked()
+                    udpPendingTCPKeyframeTs = timestamp
+                    udpTCPKeyframeDrainDeadlineNs = completedAt &+ 35_000_000
+                    let work = DispatchWorkItem { [weak self] in
+                        guard let self, !self.stopped, !self.failed,
+                              self.udpPendingTCPKeyframeTs == timestamp else { return }
+                        self.clearUDPKeyFrameDrainLocked()
+                        self.pump()
+                    }
+                    udpTCPDrainWork = work
+                    queue.asyncAfter(deadline: .now() + .milliseconds(35), execute: work)
                 }
             }
         }

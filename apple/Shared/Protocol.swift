@@ -2557,7 +2557,7 @@ enum HostTelemetryControl: Equatable, Sendable {
 /// Bounded ring of recent plaintext `8RDG v2` shards matching `windows-host/udp_rtx_cache.go`.
 final class UDPRTXCache: @unchecked Sendable {
     static let maxFrames = 16
-    static let maxAgeNs: UInt64 = 75_000_000
+    static let maxAgeNs: UInt64 = 150_000_000
     static let maxBytes = 4 * 1024 * 1024
     static let maxPerShard: UInt8 = 2
     static let maxIndicesPerNACK = UDPMediaCodec.maxNACKIndices
@@ -3026,8 +3026,6 @@ final class UDPMediaHostSender: @unchecked Sendable {
         _ = Darwin.setsockopt(sock, SOL_SOCKET, SO_SNDBUF, &sendBuf, socklen_t(MemoryLayout<Int32>.size))
         var recvBuf: Int32 = 131_072
         _ = Darwin.setsockopt(sock, SOL_SOCKET, SO_RCVBUF, &recvBuf, socklen_t(MemoryLayout<Int32>.size))
-        var serviceType: Int32 = NET_SERVICE_TYPE_VI
-        _ = Darwin.setsockopt(sock, SOL_SOCKET, SO_NET_SERVICE_TYPE, &serviceType, socklen_t(MemoryLayout<Int32>.size))
 
         let boundPort: UInt16
         if preferredPort > 0, let p = Self.bindSocket(sock, family: family, port: preferredPort) {
