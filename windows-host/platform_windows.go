@@ -326,20 +326,56 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 	var firstKeyframeSent atomic.Bool
 	var forceKeyPending atomic.Bool
 	var encMu sync.Mutex
-	var enc *MFH264Encoder
+	var enc VideoEncoder
 	var udpSenderMu sync.Mutex
 	var udpSender *UDPMediaSender
 	var udpReady atomic.Bool
 	var udpEnabled atomic.Bool
+	var requestedV2Caps atomic.Uint32
 	var udpV2Caps atomic.Uint32
 	var udpAckedCount atomic.Uint64
 	var udpPeerPort atomic.Uint32
 	var needRecoveryIDR atomic.Bool
+	type rpiRequest struct {
+		lastCleanTsUs uint64
+		lostFrameID   uint64
+	}
+	var rpiReqMu sync.Mutex
+	var pendingRPI *rpiRequest
 	keyframeWakeCh := make(chan struct{}, 1)
 	wakeForKeyframe := func() {
 		select {
 		case keyframeWakeCh <- struct{}{}:
 		default:
+		}
+	}
+	syncUDPV2Caps := func(forceSend bool) {
+		req := uint16(requestedV2Caps.Load())
+		if req == 0 {
+			return
+		}
+		encMu.Lock()
+		rpiOK := enc != nil && enc.SupportsRPI()
+		encMu.Unlock()
+		accepted := req & UDPMediaV2CapBase
+		if rpiOK && (req&UDPMediaV2CapRPI) != 0 {
+			accepted |= UDPMediaV2CapRPI
+		}
+		prev := uint16(udpV2Caps.Swap(uint32(accepted)))
+		udpSenderMu.Lock()
+		s := udpSender
+		udpSenderMu.Unlock()
+		if s != nil {
+			s.EnableV2(accepted)
+		}
+		if forceSend || prev != accepted {
+			sendControl(EncodeUDPMediaV2Accepted(accepted))
+			hostLogf("8RU2 Transport v2 negotiated (caps=0x%x: rsFEC=%v nackRTX=%v udpKF=%v rpi=%v)",
+				accepted,
+				accepted&UDPMediaV2CapRSFEC != 0,
+				accepted&UDPMediaV2CapNACKRTX != 0,
+				accepted&UDPMediaV2CapUDPKeyframe != 0,
+				accepted&UDPMediaV2CapRPI != 0)
 		}
 	}
 	var audioStarted atomic.Bool
@@ -500,6 +536,15 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 				abr.ObserveAckRTT(elapsed, now)
 			}
 		})
+		sender.SetRPIHandler(func(lastCleanTsUs, lostFrameID uint64) {
+			if !udpEnabled.Load() {
+				return
+			}
+			rpiReqMu.Lock()
+			pendingRPI = &rpiRequest{lastCleanTsUs: lastCleanTsUs, lostFrameID: lostFrameID}
+			rpiReqMu.Unlock()
+			wakeForKeyframe()
+		})
 		hostLogf("8RUD UDP media listener bound on port %d (fec=%v pace=%v)", port, useFEC, paceBatches)
 		udpSender = sender
 		udpSenderMu.Unlock()
@@ -561,27 +606,15 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 				}
 			},
 			OnUDPMediaV2Req: func(caps uint16) {
-				accepted := caps & UDPMediaV2CapAll
-				udpV2Caps.Store(uint32(accepted))
-				udpSenderMu.Lock()
-				s := udpSender
-				udpSenderMu.Unlock()
-				if s != nil {
-					s.EnableV2(accepted)
-				}
-				if accepted != 0 && cfg.CreditWindow == 0 {
+				requestedV2Caps.Store(uint32(caps & UDPMediaV2CapAll))
+				if (caps&UDPMediaV2CapAll) != 0 && cfg.CreditWindow == 0 {
 					if cfg.FPS > 60 {
 						gate.SetMaxWindow(8)
 					} else {
 						gate.SetMaxWindow(6)
 					}
 				}
-				sendControl(EncodeUDPMediaV2Accepted(accepted))
-				hostLogf("8RU2 Transport v2 negotiated (caps=0x%x: rsFEC=%v nackRTX=%v udpKF=%v)",
-					accepted,
-					accepted&UDPMediaV2CapRSFEC != 0,
-					accepted&UDPMediaV2CapNACKRTX != 0,
-					accepted&UDPMediaV2CapUDPKeyframe != 0)
+				syncUDPV2Caps(true)
 			},
 			OnUDPInputReq: func() {
 				wantUDPInput.Store(true)
@@ -692,7 +725,7 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 		displayHz, effectiveFPS, pacer.VBlankLocked(), effectiveMaxW, effectiveMaxH)
 
 	strictHEVC := false
-	buildEncoderForCapturer := func(d *DXGICapturer, dxgiOK bool, outW, outH, targetBitrate int, allowHEVC bool) (*MFH264Encoder, bool, error) {
+	buildEncoderForCapturer := func(d *DXGICapturer, dxgiOK bool, outW, outH, targetBitrate int, allowHEVC, allowDirectNVENC bool) (VideoEncoder, bool, error) {
 		var dxgiMgr unsafe.Pointer
 		gpuZC := false
 		if dxgiOK && d != nil && !cfg.ForceCPUNV12 && !cfg.ForceSW {
@@ -704,6 +737,22 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 			}
 		}
 		tryHEVC := allowHEVC && codecMode != "h264" && !cfg.ForceSW
+		if allowDirectNVENC && !cfg.NoNVENC && gpuZC && dxgiOK && d != nil {
+			if ring, rok := d.NV12RingTextures(); rok && len(ring) > 0 && d.D3D11Device() != nil {
+				nvCodec := CodecH264
+				nvLabel := "NVENC Direct H.264"
+				if tryHEVC {
+					nvCodec = CodecHEVC
+					nvLabel = "NVENC Direct HEVC"
+				}
+				if nvEnc, nverr := NewNVENCEncoder(d.D3D11Device(), ring, outW, outH, effectiveFPS, targetBitrate, nvCodec, cfg.Profile); nverr == nil {
+					hostLogf("Selected encoder path: %s", nvLabel)
+					return nvEnc, true, nil
+				} else {
+					hostLogf("Direct NVENC (%s) unavailable (%v); falling back to Media Foundation MFT", nvLabel, nverr)
+				}
+			}
+		}
 		type encAttempt struct {
 			codec VideoCodec
 			mgr   unsafe.Pointer
@@ -746,12 +795,13 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 	}
 	var useGPUZeroCopy bool
 	var initErr error
-	enc, useGPUZeroCopy, initErr = buildEncoderForCapturer(dxgiCap, isDXGI, w, h, cfg.Bitrate, wantHEVC.Load())
+	enc, useGPUZeroCopy, initErr = buildEncoderForCapturer(dxgiCap, isDXGI, w, h, cfg.Bitrate, wantHEVC.Load(), true)
 	if enc == nil {
-		hostLogf("Media Foundation encoder init failed: %v", initErr)
+		hostLogf("Video encoder init failed: %v", initErr)
 		ch.Close("video encoder failed: " + initErr.Error())
 		return
 	}
+	syncUDPV2Caps(false)
 	defer func() {
 		encMu.Lock()
 		e := enc
@@ -772,7 +822,7 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 
 	hostLogf("Screen capture ready (%s): %dx%d -> %dx%d", capturer.BackendName(), srcW, srcH, w, h)
 	streamInfo := enc.ShortSummary() + " · " + capturer.BackendName()
-	hostLogf("Media Foundation encoder ready: %s | capture=%s | streaming %dx%d @ %d fps (%d Mbps)",
+	hostLogf("Video encoder ready: %s | capture=%s | streaming %dx%d @ %d fps (%d Mbps)",
 		enc.Summary(), capturer.BackendName(), w, h, effectiveFPS, cfg.Bitrate/1_000_000)
 	if cfg.OnStreamInfo != nil {
 		cfg.OnStreamInfo(w, h, streamInfo)
@@ -837,8 +887,12 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 		txStatsMu.Unlock()
 	}
 
+	type encodedFrameBatch struct {
+		pkts        []VideoPacket
+		rpiRecovery bool
+	}
 	errUDPFallback := errors.New("udp send failed")
-	sendCh := make(chan []VideoPacket, 1)
+	sendCh := make(chan encodedFrameBatch, 1)
 	sendErrCh := make(chan error, 1)
 	var senderWG sync.WaitGroup
 	senderWG.Add(1)
@@ -857,12 +911,17 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 			select {
 			case <-stopCh:
 				return
-			case pkts, ok := <-sendCh:
+			case batch, ok := <-sendCh:
 				if !ok {
 					return
 				}
+				pkts := batch.pkts
 				for i := range pkts {
 					pkt := pkts[i]
+					extraFlags := uint8(0)
+					if batch.rpiRecovery && i == 0 && !pkt.IsKeyframe {
+						extraFlags = UDPMediaV2FlagRPI
+					}
 					if pkt.IsKeyframe {
 						recoverySkipped = 0
 					} else if needRecoveryIDR.Load() {
@@ -947,7 +1006,7 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 								}
 								if udpV2Caps.Load() != 0 {
 									tTx := time.Now()
-									dg, tooLarge, uerr := s.SendFrameV2(gopID, pIndex, raw, false)
+									dg, tooLarge, uerr := s.SendFrameV2WithFlags(gopID, pIndex, raw, false, extraFlags)
 									if uerr == nil && !tooLarge {
 										recordTxSend(time.Since(tTx), len(raw), false, dg)
 										return nil
@@ -1045,6 +1104,8 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 	var winCapNs, winCapMaxNs, winEncNs, winEncMaxNs, winCreditWaitMaxNs int64
 	var winHostGapMaxUs uint64
 	var winNoNew uint32
+	var winRPISent uint32
+	var rpiTracker rpiRefTracker
 	var creditWaitStarted time.Time
 	var prevEncodedTsUs uint64
 	var lastUDPStallRecovery time.Time
@@ -1152,7 +1213,7 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 				newSrcW, newSrcH := newCap.SourceSize()
 				newW, newH := newCap.Size()
 				newDXGI, newIsDXGI := newCap.(*DXGICapturer)
-				newEnc, newGPUZC, eerr := buildEncoderForCapturer(newDXGI, newIsDXGI, newW, newH, targetBitrate, wantHEVC.Load())
+				newEnc, newGPUZC, eerr := buildEncoderForCapturer(newDXGI, newIsDXGI, newW, newH, targetBitrate, wantHEVC.Load(), true)
 				if eerr == nil && newEnc != nil {
 					capMu.Lock()
 					capturer = newCap
@@ -1167,6 +1228,11 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 					w, h = newW, newH
 					appliedBitrate = targetBitrate
 					abrSupported = cfg.AdaptiveBitrate
+					rpiTracker = rpiRefTracker{}
+					rpiReqMu.Lock()
+					pendingRPI = nil
+					rpiReqMu.Unlock()
+					syncUDPV2Caps(false)
 					if newIsDXGI && newDXGI != nil {
 						displayHz = newDXGI.DisplayHz()
 						if cfg.SetInputDisplayBounds != nil {
@@ -1307,6 +1373,9 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 				rtxSent, _ = udpSender.DrainV2Stats()
 			}
 			udpSenderMu.Unlock()
+			encMu.Lock()
+			encDirect := enc != nil && enc.IsDirectNVENC()
+			encMu.Unlock()
 			teleSeq++
 			sample := HostTelemetrySample{
 				V:               1,
@@ -1337,8 +1406,10 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 				VBlankLock:      pacer.VBlankLocked(),
 				UDPV2:           udpEnabled.Load() && udpV2Caps.Load() != 0,
 				RtxSent:         rtxSent,
+				EncDirect:       encDirect,
+				RpiSent:         winRPISent,
 			}
-			winFrames, winCapNs, winCapMaxNs, winEncNs, winEncMaxNs, winCreditWaitMaxNs, winHostGapMaxUs, winNoNew = 0, 0, 0, 0, 0, 0, 0, 0
+			winFrames, winCapNs, winCapMaxNs, winEncNs, winEncMaxNs, winCreditWaitMaxNs, winHostGapMaxUs, winNoNew, winRPISent = 0, 0, 0, 0, 0, 0, 0, 0, 0
 			if payload, terr := EncodeHostTelemetrySample(sample); terr == nil {
 				enqueueSide(payload)
 			}
@@ -1402,12 +1473,112 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 		var pkts []VideoPacket
 		var capNs, nv12Ns, encNs int64
 		var err error
-		forceFrame := !gotFirstPacket || forceKeyPending.Load() || needRecoveryIDR.Load()
+		var frameIsRPIRecovery bool
+		var rpiReq *rpiRequest
+		rpiReqMu.Lock()
+		if pendingRPI != nil {
+			rpiReq = pendingRPI
+			pendingRPI = nil
+		}
+		rpiReqMu.Unlock()
+		if rpiReq != nil && !forceKeyPending.Load() && !needRecoveryIDR.Load() {
+			invalTs, stale, ok := rpiTracker.PlanInvalidation(rpiReq.lastCleanTsUs, rpiReq.lostFrameID)
+			if stale {
+				// Older GOP already retired; ignore cleanly without forcing a redundant IDR.
+			} else if ok && enc.SupportsRPI() {
+				if ierr := enc.InvalidateRefFrames(invalTs); ierr == nil {
+					frameIsRPIRecovery = true
+					winRPISent++
+					hostLogf("8RU2 RPI invalidated %d ref frame(s) after cleanTs=%d (no IDR)", len(invalTs), rpiReq.lastCleanTsUs)
+				} else {
+					hostLogf("8RU2 RPI invalidate failed (%v); failing closed to IDR", ierr)
+					needRecoveryIDR.Store(true)
+					forceKeyPending.Store(true)
+					gate.ResetForKeyframe()
+				}
+			} else {
+				needRecoveryIDR.Store(true)
+				forceKeyPending.Store(true)
+				gate.ResetForKeyframe()
+			}
+		}
+		forceFrame := !gotFirstPacket || forceKeyPending.Load() || needRecoveryIDR.Load() || frameIsRPIRecovery
 		capTimeoutMs := uint32(16)
-		if gotFirstPacket && (forceKeyPending.Load() || needRecoveryIDR.Load()) {
+		if gotFirstPacket && (forceKeyPending.Load() || needRecoveryIDR.Load() || frameIsRPIRecovery) {
 			capTimeoutMs = 2
 		}
-		if useGPUZeroCopy && isDXGI && enc.IsZeroCopyGPU() {
+		if useGPUZeroCopy && isDXGI && enc.IsDirectNVENC() {
+			slot, cns, cerr := dxgiCap.CaptureNextNV12Slot(capTimeoutMs, forceFrame)
+			if cerr != nil {
+				if cerr == errNoNewFrame {
+					winNoNew++
+					if time.Since(iterStart) < 2*time.Millisecond {
+						if !waitBriefly(4 * time.Millisecond) {
+							return
+						}
+					}
+					continue
+				}
+				if errors.Is(cerr, errCaptureRecovering) {
+					if !waitBriefly(25 * time.Millisecond) {
+						return
+					}
+					continue
+				}
+				if errors.Is(cerr, errDisplayModeChanged) {
+					if reinitPipeline(cerr.Error()) {
+						continue
+					}
+					hostLogf("Capture error (NVENC): %v", cerr)
+					ch.Close("capture error: " + cerr.Error())
+					return
+				}
+				if gotFirstPacket && recoveryBudget.Allow(time.Now()) {
+					if reinitPipeline("capture error: " + cerr.Error()) {
+						continue
+					}
+				}
+				hostLogf("Capture error (NVENC): %v", cerr)
+				ch.Close("capture error: " + cerr.Error())
+				return
+			}
+			capNs = cns
+			pacer.OnFrameCaptured(time.Now())
+			if forceKeyPending.Swap(false) {
+				enc.ForceKeyframe()
+			}
+			tEnc := time.Now()
+			pkts, err = enc.EncodeNV12Slot(slot, tsUs, durationUs)
+			encNs = time.Since(tEnc).Nanoseconds()
+			if err != nil && !gotFirstPacket {
+				hostLogf("Direct NVENC failed before first frame (%v); falling back to Media Foundation MFT", err)
+				encMu.Lock()
+				enc.Close()
+				enc = nil
+				encMu.Unlock()
+				dxgiCap.DisableGPUZeroCopy()
+				useGPUZeroCopy = false
+				newEnc, newGPUZC, nerr := buildEncoderForCapturer(dxgiCap, isDXGI, w, h, cfg.Bitrate, wantHEVC.Load(), false)
+				if nerr != nil || newEnc == nil {
+					hostLogf("MFT fallback encoder init failed: %v", nerr)
+					ch.Close("video encoder failed: " + fmt.Sprint(nerr))
+					return
+				}
+				encMu.Lock()
+				enc = newEnc
+				encMu.Unlock()
+				useGPUZeroCopy = newGPUZC
+				appliedBitrate = cfg.Bitrate
+				abrSupported = cfg.AdaptiveBitrate
+				syncUDPV2Caps(false)
+				streamInfo = enc.ShortSummary() + " · " + capturer.BackendName()
+				if cfg.OnStreamInfo != nil {
+					cfg.OnStreamInfo(w, h, streamInfo)
+				}
+				enc.ForceKeyframe()
+				continue
+			}
+		} else if useGPUZeroCopy && isDXGI && enc.IsZeroCopyGPU() {
 			sample, cns, cerr := dxgiCap.CaptureNextGPU(capTimeoutMs, forceFrame, tsUs, durationUs)
 			if cerr != nil {
 				if cerr == errNoNewFrame {
@@ -1482,6 +1653,7 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 				encMu.Unlock()
 				appliedBitrate = cfg.Bitrate
 				abrSupported = cfg.AdaptiveBitrate
+				syncUDPV2Caps(false)
 				streamInfo = enc.ShortSummary() + " · " + capturer.BackendName()
 				if cfg.OnStreamInfo != nil {
 					cfg.OnStreamInfo(w, h, streamInfo)
@@ -1532,30 +1704,33 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 
 			tEnc := time.Now()
 			pkts, err = enc.Encode(nv12, tsUs, durationUs)
-			if err != nil && !gotFirstPacket && enc.isHardware {
-				hostLogf("Hardware encoder failed before first frame (%v); falling back to software CMSH264EncoderMFT", err)
-				encMu.Lock()
-				enc.Close()
-				enc = nil
-				encMu.Unlock()
-				newEnc, nerr := NewMFH264EncoderWithOptions(w, h, effectiveFPS, cfg.Bitrate, cfg.Profile, true)
-				if nerr != nil {
-					hostLogf("Software fallback encoder init failed: %v", nerr)
-					ch.Close("H.264 encoder failed: " + nerr.Error())
-					return
+			if err != nil && !gotFirstPacket {
+				if mf, ok := enc.(*MFH264Encoder); ok && mf.isHardware {
+					hostLogf("Hardware encoder failed before first frame (%v); falling back to software CMSH264EncoderMFT", err)
+					encMu.Lock()
+					enc.Close()
+					enc = nil
+					encMu.Unlock()
+					newEnc, nerr := NewMFH264EncoderWithOptions(w, h, effectiveFPS, cfg.Bitrate, cfg.Profile, true)
+					if nerr != nil {
+						hostLogf("Software fallback encoder init failed: %v", nerr)
+						ch.Close("H.264 encoder failed: " + nerr.Error())
+						return
+					}
+					encMu.Lock()
+					enc = newEnc
+					encMu.Unlock()
+					appliedBitrate = cfg.Bitrate
+					abrSupported = cfg.AdaptiveBitrate
+					syncUDPV2Caps(false)
+					streamInfo = enc.ShortSummary() + " · " + capturer.BackendName()
+					if cfg.OnStreamInfo != nil {
+						cfg.OnStreamInfo(w, h, streamInfo)
+					}
+					enc.ForceKeyframe()
+					tEnc = time.Now()
+					pkts, err = enc.Encode(nv12, tsUs, durationUs)
 				}
-				encMu.Lock()
-				enc = newEnc
-				encMu.Unlock()
-				appliedBitrate = cfg.Bitrate
-				abrSupported = cfg.AdaptiveBitrate
-				streamInfo = enc.ShortSummary() + " · " + capturer.BackendName()
-				if cfg.OnStreamInfo != nil {
-					cfg.OnStreamInfo(w, h, streamInfo)
-				}
-				enc.ForceKeyframe()
-				tEnc = time.Now()
-				pkts, err = enc.Encode(nv12, tsUs, durationUs)
 			}
 			encNs = time.Since(tEnc).Nanoseconds()
 		}
@@ -1594,10 +1769,13 @@ func runLiveStreamLoop(cfg HostConfig, ch *HostChannel, stopCh <-chan struct{}) 
 			continue
 		}
 		gotFirstPacket = true
+		for i := range pkts {
+			rpiTracker.RecordEncoded(pkts[i].TimestampUs, pkts[i].IsKeyframe)
+		}
 
 		// Never drop encoded dependent P-frames once fed to the encoder.
 		select {
-		case sendCh <- pkts:
+		case sendCh <- encodedFrameBatch{pkts: pkts, rpiRecovery: frameIsRPIRecovery}:
 		case <-stopCh:
 			hostLogf("Stream loop stopping cleanly (framesEncoded=%d)", framesEncoded)
 			return

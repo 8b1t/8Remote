@@ -218,3 +218,121 @@ func TestUDPV2MicroPacePlan(t *testing.T) {
 		}
 	}
 }
+
+func TestUDPMediaV2RPICodecFlagAndLoopback(t *testing.T) {
+	lostFID := MakeUDPMediaFrameID(4, 9)
+	enc, err := EncodeUDPRPI(123456, lostFID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(enc) != 16 {
+		t.Fatalf("expected 16-byte RPI payload, got %d", len(enc))
+	}
+	cleanTs, gotFID, ok := DecodeUDPRPI(enc)
+	if !ok || cleanTs != 123456 || gotFID != lostFID {
+		t.Fatalf("DecodeUDPRPI mismatch: ok=%v cleanTs=%d fid=%d", ok, cleanTs, gotFID)
+	}
+	for _, bad := range [][]byte{enc[:15], append(append([]byte(nil), enc...), 0), make([]byte, 16)} {
+		if _, _, ok := DecodeUDPRPI(bad); ok {
+			t.Fatalf("accepted malformed RPI payload len=%d", len(bad))
+		}
+	}
+	if _, err := EncodeUDPRPI(0, lostFID); err == nil {
+		t.Fatal("accepted zero cleanTs")
+	}
+	if _, err := EncodeUDPRPI(100, MakeUDPMediaFrameID(0, 1)); err == nil {
+		t.Fatal("accepted zero GOP in lostFrameID")
+	}
+
+	secret := bytes.Repeat([]byte{0x55}, 32)
+	sessionID := bytes.Repeat([]byte{0x99}, 16)
+	confirmedCh := make(chan uint16, 1)
+	rpiCh := make(chan [2]uint64, 2)
+
+	sender, port, err := NewUDPMediaSender(secret, sessionID, net.ParseIP("127.0.0.1"), func(peerPort uint16) {
+		select {
+		case confirmedCh <- peerPort:
+		default:
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sender.Close()
+	sender.SetRPIHandler(func(lastCleanTsUs, lostFrameID uint64) {
+		rpiCh <- [2]uint64{lastCleanTsUs, lostFrameID}
+	})
+	// Start with CapRPI disabled to confirm fail-closed rejection.
+	sender.EnableV2(UDPMediaV2CapBase)
+
+	client, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	target := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(port)}
+
+	v2hSealer, _ := NewUDPMediaSealer(secret, sessionID, UDPMediaDirViewToHost)
+	h2vOpener, _ := NewUDPMediaOpener(secret, sessionID, UDPMediaDirHostToView, true)
+
+	probes, _ := v2hSealer.Seal(UDPMediaProbeFrameID, sessionID, false)
+	if _, err := client.WriteToUDP(probes[0], target); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-confirmedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("UDP sender did not confirm probe")
+	}
+
+	rpiWires, err := v2hSealer.Seal(UDPMediaRPIFrameID, enc, false)
+	if err != nil || len(rpiWires) != 1 {
+		t.Fatalf("seal RPI failed: len=%d err=%v", len(rpiWires), err)
+	}
+	if _, err := client.WriteToUDP(rpiWires[0], target); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case got := <-rpiCh:
+		t.Fatalf("expected RPI rejection when CapRPI disabled, got %v", got)
+	case <-time.After(80 * time.Millisecond):
+	}
+	_, _, _, rejected := sender.Stats()
+	if rejected == 0 {
+		t.Fatal("expected rejectedProbes increment when CapRPI disabled")
+	}
+
+	// Enable CapRPI and verify accepted RPI + FlagRPI outbound seal/open round trip.
+	sender.EnableV2(UDPMediaV2CapAll)
+	rpiWires2, _ := v2hSealer.Seal(UDPMediaRPIFrameID, enc, false)
+	if _, err := client.WriteToUDP(rpiWires2[0], target); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case got := <-rpiCh:
+		if got[0] != 123456 || got[1] != lostFID {
+			t.Fatalf("RPI handler got %v, want [123456 %d]", got, lostFID)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("UDP sender did not deliver RPI when CapRPI enabled")
+	}
+
+	payload := bytes.Repeat([]byte{0xab}, 4*UDPMediaV2PayloadBytes-7)
+	dg, tooLarge, err := sender.SendFrameV2WithFlags(4, 10, payload, false, UDPMediaV2FlagRPI)
+	if err != nil || tooLarge || dg < 5 {
+		t.Fatalf("SendFrameV2WithFlags(RPI) got dg=%d tooLarge=%v err=%v", dg, tooLarge, err)
+	}
+	buf := make([]byte, UDPMediaMaxWireBytes)
+	_ = client.SetReadDeadline(time.Now().Add(2 * time.Second))
+	n, _, err := client.ReadFromUDP(buf)
+	if err != nil {
+		t.Fatalf("read RPI P-frame shard: %v", err)
+	}
+	frag, err := h2vOpener.Open(buf[:n])
+	if err != nil {
+		t.Fatalf("open RPI P-frame shard: %v", err)
+	}
+	if frag.Flags&UDPMediaV2FlagRPI == 0 || frag.Flags&UDPMediaV2FlagRSFEC == 0 {
+		t.Fatalf("expected FlagRPI|FlagRSFEC on outbound shard, got flags=0x%x", frag.Flags)
+	}
+}

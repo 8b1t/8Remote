@@ -732,27 +732,31 @@ func TestDisplayProfileControlRoundTripAndBounds(t *testing.T) {
 }
 
 func TestUDPMediaV2ControlAndTelemetry(t *testing.T) {
-	req := []byte{'8', 'R', 'U', '2', 1, 1, 0x00, 0x07}
+	req := []byte{'8', 'R', 'U', '2', 1, 1, 0x00, 0x0f}
 	caps, ok := DecodeUDPMediaV2Request(req)
 	if !ok || caps != UDPMediaV2CapAll {
 		t.Fatalf("DecodeUDPMediaV2Request = (%x, %v)", caps, ok)
 	}
 	acc := EncodeUDPMediaV2Accepted(caps)
-	if string(acc) != "8RU2\x01\x02\x00\x07" {
+	if string(acc) != "8RU2\x01\x02\x00\x0f" {
 		t.Fatalf("EncodeUDPMediaV2Accepted = %x", acc)
+	}
+	baseReq := []byte{'8', 'R', 'U', '2', 1, 1, 0x00, 0x07}
+	if baseCaps, bok := DecodeUDPMediaV2Request(baseReq); !bok || baseCaps != UDPMediaV2CapBase {
+		t.Fatalf("DecodeUDPMediaV2Request(base) = (%x, %v)", baseCaps, bok)
 	}
 	if _, ok := DecodeUDPMediaV2Request(req[:7]); ok {
 		t.Fatal("accepted truncated 8RU2 request")
 	}
 	sample := HostTelemetrySample{
-		V: 1, Seq: 5, FPS: 60, UDP: true, UDPV2: true, RtxSent: 3,
+		V: 1, Seq: 5, FPS: 60, UDP: true, UDPV2: true, RtxSent: 3, EncDirect: true, RpiSent: 2,
 	}
 	enc, err := EncodeHostTelemetrySample(sample)
 	if err != nil {
 		t.Fatal(err)
 	}
 	dec, err := DecodeHostTelemetrySample(enc)
-	if err != nil || !dec.UDPV2 || dec.RtxSent != 3 {
+	if err != nil || !dec.UDPV2 || dec.RtxSent != 3 || !dec.EncDirect || dec.RpiSent != 2 {
 		t.Fatalf("8RTM v2 round trip failed: %+v err=%v", dec, err)
 	}
 	// Verify CreditWindow accepts up to 8.

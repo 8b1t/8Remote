@@ -1402,10 +1402,27 @@ func testTransportV2AndRSFEC() throws {
         encAvgMs: 2, encMaxMs: 4, sendMaxMs: 3, creditWaitMaxMs: 0,
         hostGapMaxMs: 17, ackRttMs: 6, out: 1, brMbps: 18,
         udp: true, gpuPrio: true, noNew: 0, idrSent: 0, idrSkip: 0,
-        udpPkts: 1800, udpMaxDg: 32, maxKB: 35, udpV2: true, rtxSent: 4
+        udpPkts: 1800, udpMaxDg: 32, maxKB: 35, udpV2: true, rtxSent: 4,
+        encDirect: true, rpiSent: 2
     )
     let v2Enc = try HostTelemetryControl.sample(v2Sample).encode()
     try expect((try HostTelemetryControl.decode(v2Enc)) == .sample(v2Sample), "8RTM v2 round trip differs")
+
+    // Milestone 2: RPI capability bit, frameID=9 codec, and FlagRPI wire round trip.
+    try expect(UDPMediaV2Control.capRPI == (1 << 3) && UDPMediaV2Control.capAll == 0x000f, "unexpected capRPI/capAll")
+    let rpiLostFID = UDPMediaCodec.makeFrameID(gopID: 4, pIndex: 9)
+    let rpiEnc = try UDPMediaCodec.encodeRPI(lastCleanTsUs: 123_456, lostFrameID: rpiLostFID)
+    try expect(rpiEnc.count == 16, "expected 16-byte RPI payload")
+    let rpiDec = UDPMediaCodec.decodeRPI(rpiEnc)
+    try expect(rpiDec?.lastCleanTsUs == 123_456 && rpiDec?.lostFrameID == rpiLostFID, "RPI decode mismatch")
+    try expect(UDPMediaCodec.decodeRPI(rpiEnc.dropLast()) == nil, "accepted truncated RPI")
+    try expect(UDPMediaCodec.decodeRPI(Data(count: 16)) == nil, "accepted zero RPI")
+    try rejects("encoded zero cleanTs RPI") { _ = try UDPMediaCodec.encodeRPI(lastCleanTsUs: 0, lostFrameID: rpiLostFID) }
+    try rejects("encoded zero GOP RPI") { _ = try UDPMediaCodec.encodeRPI(lastCleanTsUs: 1, lostFrameID: 1) }
+
+    let rpiPktWires = try sealer.sealV2(frameID: rpiLostFID &+ 1, payload: pPayload, parityCount: 2, flags: UDPMediaCodec.flagRPI)
+    let rpiFrag = try opener.open(rpiPktWires[0])
+    try expect((rpiFrag.flags & UDPMediaCodec.flagRPI) != 0 && (rpiFrag.flags & UDPMediaCodec.flagRSFEC) != 0, "expected flagRPI|flagRSFEC")
 }
 
 var tests: [(String, () throws -> Void)] = [

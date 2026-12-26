@@ -332,7 +332,8 @@ enum UDPMediaV2Control: Equatable, Sendable {
     static let capRSFEC: UInt16 = 1 << 0
     static let capNACKRTX: UInt16 = 1 << 1
     static let capUDPKeyframe: UInt16 = 1 << 2
-    static let capAll: UInt16 = capRSFEC | capNACKRTX | capUDPKeyframe
+    static let capRPI: UInt16 = 1 << 3
+    static let capAll: UInt16 = capRSFEC | capNACKRTX | capUDPKeyframe | capRPI
 
     case request(caps: UInt16)
     case accepted(caps: UInt16)
@@ -572,6 +573,7 @@ enum UDPMediaCodec {
     static let flagKeyframe: UInt8 = 1 << 0
     static let flagRTX: UInt8 = 1 << 1
     static let flagRSFEC: UInt8 = 1 << 2
+    static let flagRPI: UInt8 = 1 << 3
 
     /// Interleaved XOR FEC parity shard count matching Go `udpParityCount`.
     static func parityCount(for dataShardCount: Int) -> Int {
@@ -589,6 +591,7 @@ enum UDPMediaCodec {
     static let gamepadFrameID: UInt64 = 5
     static let ackFrameID: UInt64 = 6
     static let nackFrameID: UInt64 = 7
+    static let rpiFrameID: UInt64 = 9
     private static let headerBytes = 32
     private static let magicPrefix = Data([0x38, 0x52, 0x44, 0x47]) // "8RDG"
     private static let magic = Data([0x38, 0x52, 0x44, 0x47, 1]) // 8RDG v1
@@ -622,6 +625,26 @@ enum UDPMediaCodec {
             indices.append(idx)
         }
         return (frameID, indices)
+    }
+
+    static func encodeRPI(lastCleanTsUs: UInt64, lostFrameID: UInt64) throws -> Data {
+        guard lastCleanTsUs > 0, lostFrameID > 0, (lostFrameID >> 32) > 0 else {
+            throw Failure.invalid
+        }
+        var out = Data()
+        out.reserveCapacity(16)
+        append(lastCleanTsUs, to: &out)
+        append(lostFrameID, to: &out)
+        return out
+    }
+
+    static func decodeRPI(_ data: Data) -> (lastCleanTsUs: UInt64, lostFrameID: UInt64)? {
+        guard data.count == 16 else { return nil }
+        let normalized = Data(data)
+        let lastCleanTsUs: UInt64 = read(normalized, at: 0)
+        let lostFrameID: UInt64 = read(normalized, at: 8)
+        guard lastCleanTsUs > 0, lostFrameID > 0, (lostFrameID >> 32) > 0 else { return nil }
+        return (lastCleanTsUs, lostFrameID)
     }
 
     enum Direction: UInt8, Sendable { case hostToViewer = 1, viewerToHost = 2 }
@@ -2183,6 +2206,8 @@ struct HostTelemetrySample: Codable, Equatable, Sendable {
     let vblankLock: Bool?
     let udpV2: Bool?
     let rtxSent: UInt32?
+    let encDirect: Bool?
+    let rpiSent: UInt32?
 
     init(
         v: Int,
@@ -2212,7 +2237,9 @@ struct HostTelemetrySample: Codable, Equatable, Sendable {
         dispHz: Double? = nil,
         vblankLock: Bool? = nil,
         udpV2: Bool? = nil,
-        rtxSent: UInt32? = nil
+        rtxSent: UInt32? = nil,
+        encDirect: Bool? = nil,
+        rpiSent: UInt32? = nil
     ) {
         self.v = v
         self.seq = seq
@@ -2242,6 +2269,8 @@ struct HostTelemetrySample: Codable, Equatable, Sendable {
         self.vblankLock = vblankLock
         self.udpV2 = udpV2
         self.rtxSent = rtxSent
+        self.encDirect = encDirect
+        self.rpiSent = rpiSent
     }
 
     fileprivate var isFiniteAndNonNegative: Bool {

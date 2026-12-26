@@ -315,10 +315,10 @@ func (p *DXGIGPUProcessor) wrapTextureSample(tex unsafe.Pointer, timestampUs, du
 	return sample, nil
 }
 
-// ConvertToSample blts a BGRA ID3D11Texture2D to the next GPU NV12 ring texture and returns an IMFSample.
-func (p *DXGIGPUProcessor) ConvertToSample(srcTex unsafe.Pointer, timestampUs, durationUs uint64) (unsafe.Pointer, error) {
+// ConvertToNV12Slot blts a BGRA ID3D11Texture2D into the next GPU NV12 ring texture and returns its slot index.
+func (p *DXGIGPUProcessor) ConvertToNV12Slot(srcTex unsafe.Pointer) (int, error) {
 	if p.srcTex == nil || p.srcView == nil {
-		return nil, fmt.Errorf("GPU source texture not initialized")
+		return -1, fmt.Errorf("GPU source texture not initialized")
 	}
 	// GPU->GPU copy from DXGI duplication texture into our persistent DEFAULT BGRA texture.
 	_, _, _ = syscall.SyscallN(comSlot(p.context, 47), uintptr(p.context), uintptr(p.srcTex), uintptr(srcTex)) // CopyResource
@@ -341,19 +341,42 @@ func (p *DXGIGPUProcessor) ConvertToSample(srcTex unsafe.Pointer, timestampUs, d
 	)
 	runtime.KeepAlive(stream)
 	if hrFailed(hr) {
-		return nil, fmt.Errorf("VideoProcessorBlt failed: 0x%08x", uint32(hr))
+		return -1, fmt.Errorf("VideoProcessorBlt failed: 0x%08x", uint32(hr))
 	}
 
 	p.lastIdx = idx
 	p.hasLast = true
+	return idx, nil
+}
+
+// ConvertToSample blts a BGRA ID3D11Texture2D to the next GPU NV12 ring texture and returns an IMFSample.
+func (p *DXGIGPUProcessor) ConvertToSample(srcTex unsafe.Pointer, timestampUs, durationUs uint64) (unsafe.Pointer, error) {
+	idx, err := p.ConvertToNV12Slot(srcTex)
+	if err != nil {
+		return nil, err
+	}
 	return p.wrapTextureSample(p.nv12Tex[idx], timestampUs, durationUs)
 }
 
-func (p *DXGIGPUProcessor) LastSample(timestampUs, durationUs uint64) (unsafe.Pointer, bool, error) {
+func (p *DXGIGPUProcessor) LastNV12Slot() (int, bool) {
 	if !p.hasLast || p.nv12Tex[p.lastIdx] == nil {
+		return -1, false
+	}
+	return p.lastIdx, true
+}
+
+func (p *DXGIGPUProcessor) NV12RingTextures() []unsafe.Pointer {
+	out := make([]unsafe.Pointer, gpuNV12RingSize)
+	copy(out, p.nv12Tex[:])
+	return out
+}
+
+func (p *DXGIGPUProcessor) LastSample(timestampUs, durationUs uint64) (unsafe.Pointer, bool, error) {
+	idx, ok := p.LastNV12Slot()
+	if !ok {
 		return nil, false, nil
 	}
-	s, err := p.wrapTextureSample(p.nv12Tex[p.lastIdx], timestampUs, durationUs)
+	s, err := p.wrapTextureSample(p.nv12Tex[idx], timestampUs, durationUs)
 	if err != nil {
 		return nil, false, err
 	}

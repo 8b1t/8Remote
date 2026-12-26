@@ -308,13 +308,28 @@ if disp_hz_vals:
     vb_str = "ON" if (vb_vals and all(vb_vals)) else ("OFF" if (vb_vals and not any(vb_vals)) else "mixed")
     print(f"  PC Display: latest={disp_hz_vals[-1]:.1f}Hz avg={avg(disp_hz_vals):.1f}Hz | vblankLock={vb_str}")
 
-has_v2 = any(p.get("udpV2") for p in pcs) or any(int(e.get("nackD", 0) or 0) > 0 or int(e.get("rtxRecD", 0) or 0) > 0 for e in shown)
+has_v2 = any(p.get("udpV2") for p in pcs) or any(
+    int(e.get("nackD", 0) or 0) > 0
+    or int(e.get("rtxRecD", 0) or 0) > 0
+    or int(e.get("rpiReqD", 0) or 0) > 0
+    or int(e.get("rpiRecD", 0) or 0) > 0
+    for e in shown
+)
 if has_v2:
     rs_rec = sum(int(e.get("fecD", 0) or 0) for e in shown)
     nack_sent = sum(int(e.get("nackD", 0) or 0) for e in shown)
     rtx_rec = sum(int(e.get("rtxRecD", 0) or 0) for e in shown)
     pc_rtx = sum(int(p.get("rtxSent", 0) or 0) for p in pcs)
-    print(f"  Transport v2: RS-FEC recovered={rs_rec} | NACK sent={nack_sent} | RTX recovered={rtx_rec} | PC RTX shards={pc_rtx}")
+    rpi_req = sum(int(e.get("rpiReqD", 0) or 0) for e in shown)
+    rpi_rec = sum(int(e.get("rpiRecD", 0) or 0) for e in shown)
+    pc_rpi = sum(int(p.get("rpiSent", 0) or 0) for p in pcs)
+    enc_flags = [p.get("encDirect") for p in pcs if p.get("encDirect") is not None]
+    enc_mode = "NVENC-Direct" if (enc_flags and all(enc_flags)) else ("MFT" if (enc_flags and not any(enc_flags)) else "mixed/unknown")
+    print(
+        f"  Transport v2: enc={enc_mode} | RS-FEC recovered={rs_rec} | "
+        f"NACK sent={nack_sent} | RTX recovered={rtx_rec} | PC RTX shards={pc_rtx} | "
+        f"RPI req={rpi_req} rec={rpi_rec} host={pc_rpi}"
+    )
 
 has_pc = any(e.get("pc") for e in shown)
 if not has_pc:

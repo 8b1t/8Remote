@@ -54,6 +54,8 @@ final class ViewerSession: ObservableObject {
     @Published private(set) var udpFECRecoveredCount = 0
     @Published private(set) var udpRTXRecoveredCount = 0
     @Published private(set) var udpNackSentCount = 0
+    @Published private(set) var udpRPISentCount = 0
+    @Published private(set) var udpRPIRecoveredCount = 0
     @Published private(set) var udpDroppedFrames = 0
     @Published private(set) var udpDropExpired = 0
     @Published private(set) var udpDropReorder = 0
@@ -830,6 +832,8 @@ final class ViewerSession: ObservableObject {
             hybridUDP.reorderTimerWork = nil
             hybridUDP.partialExpiryWork?.cancel()
             hybridUDP.partialExpiryWork = nil
+            hybridUDP.rpiFallbackWork?.cancel()
+            hybridUDP.rpiFallbackWork = nil
             for (_, w) in hybridUDP.nackTimers { w.cancel() }
             hybridUDP.nackTimers.removeAll()
             for (_, w) in hybridUDP.tailNackTimers { w.cancel() }
@@ -842,6 +846,8 @@ final class ViewerSession: ObservableObject {
                     hybridUDP.retiredGopID = max(hybridUDP.retiredGopID, old)
                     hybridUDP.activeGopID = nil
                 }
+                hybridUDP.awaitingRPI = false
+                hybridUDP.rpiRecoveryWindowFrames = 0
                 if enabled {
                     hybridUDP.downgradedToTCP = false
                     hybridUDP.consecutiveUDPFailures = 0
@@ -867,6 +873,8 @@ final class ViewerSession: ObservableObject {
             }
             hybridUDP.downgradedToTCP = true
             hybridUDP.awaitingKeyframe = true
+            hybridUDP.awaitingRPI = false
+            hybridUDP.rpiRecoveryWindowFrames = 0
             hybridUDP.pendingOrderedPackets.removeAll()
             hybridUDP.pendingFutureGops.removeAll()
             hybridUDP.reassembler.reset()
@@ -929,6 +937,10 @@ final class ViewerSession: ObservableObject {
         let enterAwaitingKeyframe: (UInt32?, Bool) -> Void = { retiringGopID, resetDecoder in
             hybridUDP.reorderTimerWork?.cancel()
             hybridUDP.reorderTimerWork = nil
+            hybridUDP.rpiFallbackWork?.cancel()
+            hybridUDP.rpiFallbackWork = nil
+            hybridUDP.awaitingRPI = false
+            hybridUDP.rpiRecoveryWindowFrames = 0
             if let old = hybridUDP.activeGopID {
                 hybridUDP.retiredGopID = max(hybridUDP.retiredGopID, old)
                 hybridUDP.activeGopID = nil
@@ -944,6 +956,42 @@ final class ViewerSession: ObservableObject {
             hybridUDP.reassembler.prune(retiredGopID: hybridUDP.retiredGopID)
             requestUDPKeyframe?()
         }
+        let triggerRPIOrKeyframe: (UInt32, UInt32) -> Void = { [weak self, weak channel] gopID, lostPIndex in
+            let nowNs = DispatchTime.now().uptimeNanoseconds
+            let canSendRPI = (hybridUDP.v2Caps & UDPMediaV2Control.capRPI) != 0
+                && !hybridUDP.rpiDisabledForSession
+                && !hybridUDP.awaitingRPI
+                && !hybridUDP.awaitingKeyframe
+                && !hybridUDP.needsDecoderReset
+                && hybridUDP.lastDecodedTs > 0
+                && hybridUDP.activeGopID == gopID
+                && (hybridUDP.lastRPISentNs == 0 || (nowNs >= hybridUDP.lastRPISentNs && nowNs - hybridUDP.lastRPISentNs >= 30_000_000))
+            guard canSendRPI else {
+                enterAwaitingKeyframe(gopID, false)
+                return
+            }
+            hybridUDP.reorderTimerWork?.cancel()
+            hybridUDP.reorderTimerWork = nil
+            hybridUDP.pendingOrderedPackets.removeAll()
+            hybridUDP.awaitingRPI = true
+            hybridUDP.lastRPISentNs = nowNs
+            let lostFrameID = UDPMediaCodec.makeFrameID(gopID: gopID, pIndex: lostPIndex)
+            let cleanTs = hybridUDP.lastDecodedTs
+            self?.udpReceiverBox.sendRPI(lastCleanTsUs: cleanTs, lostFrameID: lostFrameID)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.generation == generation, !self.terminating else { return }
+                self.udpRPISentCount += 1
+            }
+            let fallback = DispatchWorkItem { [weak channel] in
+                hybridUDP.rpiFallbackWork = nil
+                guard channel != nil, !hybridUDP.downgradedToTCP,
+                      hybridUDP.awaitingRPI, hybridUDP.activeGopID == gopID else { return }
+                hybridUDP.awaitingRPI = false
+                enterAwaitingKeyframe(gopID, false)
+            }
+            hybridUDP.rpiFallbackWork = fallback
+            decoderQueue.asyncAfter(deadline: .now() + .milliseconds(45), execute: fallback)
+        }
         let scheduleReorderTimer: (UInt32, UInt32) -> Void = { [weak self, weak channel] gopID, missingPIndex in
             guard hybridUDP.reorderTimerWork == nil else { return }
             let missingFrameID = UDPMediaCodec.makeFrameID(gopID: gopID, pIndex: missingPIndex)
@@ -954,7 +1002,7 @@ final class ViewerSession: ObservableObject {
                 hybridUDP.reorderTimerWork = nil
                 guard channel != nil, !hybridUDP.downgradedToTCP, !hybridUDP.awaitingKeyframe,
                       hybridUDP.activeGopID == gopID, hybridUDP.expectedPIndex == missingPIndex else { return }
-                enterAwaitingKeyframe(gopID, false)
+                triggerRPIOrKeyframe(gopID, missingPIndex)
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.generation == generation, !self.terminating else { return }
                     self.udpDroppedFrames += 1
@@ -975,8 +1023,10 @@ final class ViewerSession: ObservableObject {
                 try? hybridUDP.reassembler.expire(at: DispatchTime.now().uptimeNanoseconds)
                 if hybridUDP.reassembler.expiredFrameCount > prevExpired {
                     let delta = hybridUDP.reassembler.expiredFrameCount - prevExpired
-                    if hybridUDP.activeGopID != nil || !hybridUDP.awaitingKeyframe {
-                        enterAwaitingKeyframe(hybridUDP.activeGopID, false)
+                    if let activeGop = hybridUDP.activeGopID {
+                        triggerRPIOrKeyframe(activeGop, hybridUDP.expectedPIndex)
+                    } else if !hybridUDP.awaitingKeyframe {
+                        enterAwaitingKeyframe(nil, false)
                     }
                     DispatchQueue.main.async { [weak self] in
                         guard let self, self.generation == generation, !self.terminating else { return }
@@ -1013,6 +1063,9 @@ final class ViewerSession: ObservableObject {
                 do {
                     try decoder.decode(current.packet)
                     hybridUDP.lastDecodedTs = current.packet.timestampUs
+                    if hybridUDP.rpiRecoveryWindowFrames > 0 {
+                        hybridUDP.rpiRecoveryWindowFrames -= 1
+                    }
                     let completed = DispatchTime.now().uptimeNanoseconds
                     _ = renderer.recordDecodeDuration(startedAt: started, completedAt: completed, packetTimestampUs: current.packet.timestampUs, generation: generation)
                     hybridUDP.consecutiveUDPFailures = 0
@@ -1039,6 +1092,10 @@ final class ViewerSession: ObservableObject {
                         scheduleReorderTimer(activeGop, hybridUDP.expectedPIndex)
                     }
                 } catch {
+                    if hybridUDP.rpiRecoveryWindowFrames > 0 {
+                        hybridUDP.rpiDisabledForSession = true
+                        hybridUDP.rpiRecoveryWindowFrames = 0
+                    }
                     enterAwaitingKeyframe(hybridUDP.activeGopID, true)
                     DispatchQueue.main.async { [weak self] in
                         guard let self, self.generation == generation, !self.terminating else { return }
@@ -1134,8 +1191,10 @@ final class ViewerSession: ObservableObject {
             }
             if hybridUDP.reassembler.expiredFrameCount > prevExpired {
                 let delta = hybridUDP.reassembler.expiredFrameCount - prevExpired
-                if hybridUDP.activeGopID != nil || !hybridUDP.awaitingKeyframe {
-                    enterAwaitingKeyframe(hybridUDP.activeGopID, false)
+                if let activeGop = hybridUDP.activeGopID {
+                    triggerRPIOrKeyframe(activeGop, hybridUDP.expectedPIndex)
+                } else if !hybridUDP.awaitingKeyframe {
+                    enterAwaitingKeyframe(nil, false)
                 }
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.generation == generation, !self.terminating else { return }
@@ -1193,6 +1252,8 @@ final class ViewerSession: ObservableObject {
                 hybridUDP.activeGopID = fragGopID
                 hybridUDP.expectedPIndex = 1
                 hybridUDP.awaitingKeyframe = false
+                hybridUDP.awaitingRPI = false
+                hybridUDP.rpiRecoveryWindowFrames = 0
                 hybridUDP.pendingOrderedPackets.removeAll()
                 if hybridUDP.needsDecoderReset
                     || (hybridUDP.lastDecodedTs > 0 && packet.timestampUs <= hybridUDP.lastDecodedTs) {
@@ -1298,6 +1359,21 @@ final class ViewerSession: ObservableObject {
                     }
                     return
                 }
+            }
+            if hybridUDP.awaitingRPI {
+                if (fragment.flags & UDPMediaCodec.flagRPI) != 0 {
+                    hybridUDP.rpiFallbackWork?.cancel()
+                    hybridUDP.rpiFallbackWork = nil
+                    hybridUDP.awaitingRPI = false
+                    hybridUDP.expectedPIndex = fragPIndex
+                    hybridUDP.rpiRecoveryWindowFrames = 3
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.generation == generation, !self.terminating else { return }
+                        self.udpRPIRecoveredCount += 1
+                    }
+                    decodeOrderedUDPChain(packet, payload.count)
+                }
+                return
             }
             if fragPIndex < hybridUDP.expectedPIndex { return }
             if fragPIndex > hybridUDP.expectedPIndex {
@@ -1514,6 +1590,8 @@ final class ViewerSession: ObservableObject {
                         }
                         hybridUDP.downgradedToTCP = true
                         hybridUDP.awaitingKeyframe = true
+                        hybridUDP.awaitingRPI = false
+                        hybridUDP.rpiRecoveryWindowFrames = 0
                         hybridUDP.pendingOrderedPackets.removeAll()
                         hybridUDP.pendingFutureGops.removeAll()
                         hybridUDP.reassembler.reset()
@@ -1662,6 +1740,8 @@ final class ViewerSession: ObservableObject {
                         hybridUDP.activeGopID = nil
                         hybridUDP.expectedPIndex = 1
                         hybridUDP.awaitingKeyframe = false
+                        hybridUDP.awaitingRPI = false
+                        hybridUDP.rpiRecoveryWindowFrames = 0
                         hybridUDP.pendingOrderedPackets.removeAll()
                         if hybridUDP.needsDecoderReset
                             || (hybridUDP.hasReceivedUDP && hybridUDP.lastDecodedTs > 0 && packet.timestampUs <= hybridUDP.lastDecodedTs) {
@@ -2125,6 +2205,8 @@ final class ViewerSession: ObservableObject {
             fec: udpFECRecoveredCount,
             rtxRec: udpRTXRecoveredCount,
             nack: udpNackSentCount,
+            rpiReq: udpRPISentCount,
+            rpiRec: udpRPIRecoveredCount,
             drop: udpDroppedFrames,
             exp: udpDropExpired,
             reo: udpDropReorder,
@@ -2311,6 +2393,8 @@ final class ViewerSession: ObservableObject {
         udpFECRecoveredCount = 0
         udpRTXRecoveredCount = 0
         udpNackSentCount = 0
+        udpRPISentCount = 0
+        udpRPIRecoveredCount = 0
         udpDroppedFrames = 0
         udpDropExpired = 0
         udpDropReorder = 0
@@ -3001,6 +3085,8 @@ final class ViewerSession: ObservableObject {
         udpFECRecoveredCount = 0
         udpRTXRecoveredCount = 0
         udpNackSentCount = 0
+        udpRPISentCount = 0
+        udpRPIRecoveredCount = 0
         udpDroppedFrames = 0
         udpDropExpired = 0
         udpDropReorder = 0
@@ -3091,6 +3177,8 @@ final class ViewerSession: ObservableObject {
         udpFECRecoveredCount = 0
         udpRTXRecoveredCount = 0
         udpNackSentCount = 0
+        udpRPISentCount = 0
+        udpRPIRecoveredCount = 0
         udpDroppedFrames = 0
         udpDropExpired = 0
         udpDropReorder = 0
@@ -4646,6 +4734,13 @@ private final class UDPMediaReceiverBox: @unchecked Sendable {
         lock.unlock()
         current?.sendNACK(frameID: frameID, missing: missing)
     }
+
+    func sendRPI(lastCleanTsUs: UInt64, lostFrameID: UInt64) {
+        lock.lock()
+        let current = receiver
+        lock.unlock()
+        current?.sendRPI(lastCleanTsUs: lastCleanTsUs, lostFrameID: lostFrameID)
+    }
 }
 
 private struct HybridUDPDecodeState {
@@ -4656,8 +4751,12 @@ private struct HybridUDPDecodeState {
     var retiredGopID: UInt32 = 0
     var expectedPIndex: UInt32 = 1
     var awaitingKeyframe = false
+    var awaitingRPI = false
+    var rpiDisabledForSession = false
+    var rpiRecoveryWindowFrames = 0
     var needsDecoderReset = false
     var lastKeyframeReqNs: UInt64 = 0
+    var lastRPISentNs: UInt64 = 0
     var consecutiveUDPFailures = 0
     var consecutiveTCPDecodeErrors = 0
     var pendingOrderedPackets: [UInt32: (packet: VideoPacket, byteCount: Int)] = [:]
@@ -4670,6 +4769,7 @@ private struct HybridUDPDecodeState {
     var keyframeRetryWork: DispatchWorkItem?
     var reorderTimerWork: DispatchWorkItem?
     var partialExpiryWork: DispatchWorkItem?
+    var rpiFallbackWork: DispatchWorkItem?
     var nackTimers: [UInt64: DispatchWorkItem] = [:]
     var tailNackTimers: [UInt64: DispatchWorkItem] = [:]
 }
@@ -4990,6 +5090,18 @@ private final class UDPMediaReceiver {
         }
     }
 
+    func sendRPI(lastCleanTsUs: UInt64, lostFrameID: UInt64) {
+        guard lastCleanTsUs > 0, lostFrameID > 0 else { return }
+        guard let payload = try? UDPMediaCodec.encodeRPI(lastCleanTsUs: lastCleanTsUs, lostFrameID: lostFrameID) else { return }
+        sendQueue.async { [weak self] in
+            guard let self, !self.stoppedBox.value else { return }
+            if let datagrams = try? self.sealer.seal(frameID: UDPMediaCodec.rpiFrameID, payload: payload, addParity: false),
+               let wire = datagrams.first {
+                self.connection.send(content: wire, completion: .contentProcessed { _ in })
+            }
+        }
+    }
+
     func stop() {
         stoppedBox.value = true
         sendQueue.async { [weak self] in
@@ -5115,6 +5227,8 @@ private struct PipelineCounters {
     var fec = 0
     var rtxRec = 0
     var nack = 0
+    var rpiReq = 0
+    var rpiRec = 0
     var drop = 0
     var exp = 0
     var reo = 0
@@ -5129,6 +5243,8 @@ private struct PipelineCounters {
             fec: max(0, fec - previous.fec),
             rtxRec: max(0, rtxRec - previous.rtxRec),
             nack: max(0, nack - previous.nack),
+            rpiReq: max(0, rpiReq - previous.rpiReq),
+            rpiRec: max(0, rpiRec - previous.rpiRec),
             drop: max(0, drop - previous.drop),
             exp: max(0, exp - previous.exp),
             reo: max(0, reo - previous.reo),
@@ -5168,6 +5284,8 @@ private final class LivePipelineRecorder: @unchecked Sendable {
         let fecD: Int
         let rtxRecD: Int?
         let nackD: Int?
+        let rpiReqD: Int?
+        let rpiRecD: Int?
         let dropD: Int
         let expD: Int
         let reoD: Int
@@ -5284,6 +5402,8 @@ private final class LivePipelineRecorder: @unchecked Sendable {
             fecD: deltas.fec,
             rtxRecD: deltas.rtxRec,
             nackD: deltas.nack,
+            rpiReqD: deltas.rpiReq,
+            rpiRecD: deltas.rpiRec,
             dropD: deltas.drop,
             expD: deltas.exp,
             reoD: deltas.reo,

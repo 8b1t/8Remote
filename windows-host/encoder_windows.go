@@ -665,8 +665,16 @@ func (e *MFH264Encoder) SetBitrate(bps int) bool {
 	return false
 }
 
-func (e *MFH264Encoder) Codec() VideoCodec { return e.codec }
-func (e *MFH264Encoder) IsZeroCopyGPU() bool { return e.zeroCopyGPU }
+func (e *MFH264Encoder) Codec() VideoCodec    { return e.codec }
+func (e *MFH264Encoder) IsZeroCopyGPU() bool  { return e.zeroCopyGPU }
+func (e *MFH264Encoder) IsDirectNVENC() bool  { return false }
+func (e *MFH264Encoder) SupportsRPI() bool    { return false }
+func (e *MFH264Encoder) InvalidateRefFrames(_ []uint64) error {
+	return fmt.Errorf("RPI unsupported on Media Foundation encoder")
+}
+func (e *MFH264Encoder) EncodeNV12Slot(_ int, _, _ uint64) ([]VideoPacket, error) {
+	return nil, fmt.Errorf("NV12 ring slot encode unsupported on Media Foundation encoder")
+}
 
 func (e *MFH264Encoder) Summary() string {
 	mode := "SW-sync"

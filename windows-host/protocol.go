@@ -380,6 +380,8 @@ type HostTelemetrySample struct {
 	VBlankLock      bool    `json:"vblankLock,omitempty"`
 	UDPV2           bool    `json:"udpV2,omitempty"`
 	RtxSent         uint32  `json:"rtxSent,omitempty"`
+	EncDirect       bool    `json:"encDirect,omitempty"`
+	RpiSent         uint32  `json:"rpiSent,omitempty"`
 }
 
 func IsHostTelemetryRequest(data []byte) bool {

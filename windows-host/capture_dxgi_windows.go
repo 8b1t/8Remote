@@ -479,21 +479,31 @@ func (c *DXGICapturer) composeOutputWithCursor() []byte {
 	return c.nv12Buf
 }
 
-// CaptureNextGPU acquires a desktop texture and converts it directly on the GPU to an NV12 IMFSample.
-func (c *DXGICapturer) CaptureNextGPU(timeoutMs uint32, forceFrame bool, timestampUs, durationUs uint64) (unsafe.Pointer, int64, error) {
+func (c *DXGICapturer) D3D11Device() unsafe.Pointer {
+	return c.device
+}
+
+func (c *DXGICapturer) NV12RingTextures() ([]unsafe.Pointer, bool) {
 	if c.gpuProc == nil {
-		return nil, 0, errors.New("GPU zero-copy processor not enabled")
+		return nil, false
+	}
+	return c.gpuProc.NV12RingTextures(), true
+}
+
+func (c *DXGICapturer) captureNextNV12SlotInternal(timeoutMs uint32, forceFrame bool) (slot int, reused bool, capNs int64, err error) {
+	if c.gpuProc == nil {
+		return -1, false, 0, errors.New("GPU zero-copy processor not enabled")
 	}
 	t0 := time.Now()
 	if c.dupl == nil {
 		if err := c.createDuplication(); err != nil {
 			if errors.Is(err, errDisplayModeChanged) {
-				return nil, 0, err
+				return -1, false, 0, err
 			}
 			if captureAccessLostExpired(&c.accessLostSince, time.Now(), dxgiAccessLostTimeout) {
-				return nil, 0, err
+				return -1, false, 0, err
 			}
-			return nil, 0, errCaptureRecovering
+			return -1, false, 0, errCaptureRecovering
 		}
 		c.accessLostSince = time.Time{}
 	}
@@ -525,29 +535,29 @@ func (c *DXGICapturer) CaptureNextGPU(timeoutMs uint32, forceFrame bool, timesta
 				c.maybeEmitCursor()
 			}
 			if forceFrame && c.hasFrame {
-				if sample, ok, err := c.gpuProc.LastSample(timestampUs, durationUs); err == nil && ok {
-					return sample, time.Since(t0).Nanoseconds(), nil
+				if idx, ok := c.gpuProc.LastNV12Slot(); ok {
+					return idx, true, time.Since(t0).Nanoseconds(), nil
 				}
 			}
-			return nil, 0, errNoNewFrame
+			return -1, false, 0, errNoNewFrame
 		}
 		if uint32(hr) == dxgiErrorAccessLost || uint32(hr) == dxgiErrorInvalidCall {
 			comRelease(c.dupl)
 			c.dupl = nil
 			if captureAccessLostExpired(&c.accessLostSince, time.Now(), dxgiAccessLostTimeout) {
-				return nil, 0, errors.New("DXGI desktop duplication access lost")
+				return -1, false, 0, errors.New("DXGI desktop duplication access lost")
 			}
 			if err := c.createDuplication(); err != nil {
 				if errors.Is(err, errDisplayModeChanged) {
-					return nil, 0, err
+					return -1, false, 0, err
 				}
-				return nil, 0, errCaptureRecovering
+				return -1, false, 0, errCaptureRecovering
 			}
 			c.accessLostSince = time.Time{}
-			return nil, 0, errNoNewFrame
+			return -1, false, 0, errNoNewFrame
 		}
 		if hrFailed(hr) {
-			return nil, 0, fmt.Errorf("AcquireNextFrame failed: 0x%08x", uint32(hr))
+			return -1, false, 0, fmt.Errorf("AcquireNextFrame failed: 0x%08x", uint32(hr))
 		}
 		c.accessLostSince = time.Time{}
 
@@ -576,22 +586,22 @@ func (c *DXGICapturer) CaptureNextGPU(timeoutMs uint32, forceFrame bool, timesta
 				continue
 			}
 			if forceFrame && c.hasFrame {
-				if sample, ok, err := c.gpuProc.LastSample(timestampUs, durationUs); err == nil && ok {
-					return sample, time.Since(t0).Nanoseconds(), nil
+				if idx, ok := c.gpuProc.LastNV12Slot(); ok {
+					return idx, true, time.Since(t0).Nanoseconds(), nil
 				}
 			}
-			return nil, 0, errNoNewFrame
+			return -1, false, 0, errNoNewFrame
 		}
 		acquired = true
 		break
 	}
 	if !acquired {
 		if forceFrame && c.hasFrame {
-			if sample, ok, err := c.gpuProc.LastSample(timestampUs, durationUs); err == nil && ok {
-				return sample, time.Since(t0).Nanoseconds(), nil
+			if idx, ok := c.gpuProc.LastNV12Slot(); ok {
+				return idx, true, time.Since(t0).Nanoseconds(), nil
 			}
 		}
-		return nil, 0, errNoNewFrame
+		return -1, false, 0, errNoNewFrame
 	}
 
 	frameAcquired := true
@@ -604,7 +614,7 @@ func (c *DXGICapturer) CaptureNextGPU(timeoutMs uint32, forceFrame bool, timesta
 	defer releaseFrame()
 
 	if desktopRes == nil {
-		return nil, 0, errNoNewFrame
+		return -1, false, 0, errNoNewFrame
 	}
 
 	var tex unsafe.Pointer
@@ -616,7 +626,7 @@ func (c *DXGICapturer) CaptureNextGPU(timeoutMs uint32, forceFrame bool, timesta
 	)
 	if hrFailed(hr) || tex == nil {
 		comRelease(desktopRes)
-		return nil, 0, fmt.Errorf("QueryInterface(ID3D11Texture2D) failed: 0x%08x", uint32(hr))
+		return -1, false, 0, fmt.Errorf("QueryInterface(ID3D11Texture2D) failed: 0x%08x", uint32(hr))
 	}
 
 	var texDesc d3d11Texture2DDesc
@@ -624,18 +634,38 @@ func (c *DXGICapturer) CaptureNextGPU(timeoutMs uint32, forceFrame bool, timesta
 	if int(texDesc.width) != c.srcW || int(texDesc.height) != c.srcH {
 		comRelease(tex)
 		comRelease(desktopRes)
-		return nil, 0, fmt.Errorf("%w (%dx%d -> %dx%d)", errDisplayModeChanged, c.srcW, c.srcH, texDesc.width, texDesc.height)
+		return -1, false, 0, fmt.Errorf("%w (%dx%d -> %dx%d)", errDisplayModeChanged, c.srcW, c.srcH, texDesc.width, texDesc.height)
 	}
 
-	sample, err := c.gpuProc.ConvertToSample(tex, timestampUs, durationUs)
+	idx, convErr := c.gpuProc.ConvertToNV12Slot(tex)
 	comRelease(tex)
 	comRelease(desktopRes)
 	releaseFrame()
-	if err != nil {
-		return nil, 0, err
+	if convErr != nil {
+		return -1, false, 0, convErr
 	}
 	c.hasFrame = true
-	return sample, time.Since(t0).Nanoseconds(), nil
+	return idx, false, time.Since(t0).Nanoseconds(), nil
+}
+
+// CaptureNextNV12Slot acquires a desktop texture and converts it directly on the GPU into an NV12 ring slot
+// without allocating a per-frame COM IMFSample or IMFMediaBuffer.
+func (c *DXGICapturer) CaptureNextNV12Slot(timeoutMs uint32, forceFrame bool) (int, int64, error) {
+	slot, _, capNs, err := c.captureNextNV12SlotInternal(timeoutMs, forceFrame)
+	return slot, capNs, err
+}
+
+// CaptureNextGPU acquires a desktop texture and converts it directly on the GPU to an NV12 IMFSample.
+func (c *DXGICapturer) CaptureNextGPU(timeoutMs uint32, forceFrame bool, timestampUs, durationUs uint64) (unsafe.Pointer, int64, error) {
+	slot, _, capNs, err := c.captureNextNV12SlotInternal(timeoutMs, forceFrame)
+	if err != nil {
+		return nil, capNs, err
+	}
+	sample, werr := c.gpuProc.wrapTextureSample(c.gpuProc.nv12Tex[slot], timestampUs, durationUs)
+	if werr != nil {
+		return nil, capNs, werr
+	}
+	return sample, capNs, nil
 }
 
 func (c *DXGICapturer) CaptureNext(timeoutMs uint32, forceFrame bool) ([]byte, int64, int64, error) {

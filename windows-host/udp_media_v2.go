@@ -16,14 +16,39 @@ const (
 	UDPMediaV2FlagKeyframe = uint8(1 << 0)
 	UDPMediaV2FlagRTX      = uint8(1 << 1)
 	UDPMediaV2FlagRSFEC    = uint8(1 << 2)
+	UDPMediaV2FlagRPI      = uint8(1 << 3)
 
 	UDPMediaV2CapRSFEC       = uint16(1 << 0)
 	UDPMediaV2CapNACKRTX     = uint16(1 << 1)
 	UDPMediaV2CapUDPKeyframe = uint16(1 << 2)
-	UDPMediaV2CapAll         = UDPMediaV2CapRSFEC | UDPMediaV2CapNACKRTX | UDPMediaV2CapUDPKeyframe
+	UDPMediaV2CapRPI         = uint16(1 << 3)
+	UDPMediaV2CapBase        = UDPMediaV2CapRSFEC | UDPMediaV2CapNACKRTX | UDPMediaV2CapUDPKeyframe
+	UDPMediaV2CapAll         = UDPMediaV2CapBase | UDPMediaV2CapRPI
 
 	udpV2ElevatedLossWindow = 5 * time.Second
 )
+
+func EncodeUDPRPI(lastCleanTsUs, lostFrameID uint64) ([]byte, error) {
+	if lastCleanTsUs == 0 || lostFrameID == 0 || uint32(lostFrameID>>32) == 0 {
+		return nil, errors.New("invalid UDP RPI parameters")
+	}
+	out := make([]byte, 16)
+	binary.BigEndian.PutUint64(out[0:8], lastCleanTsUs)
+	binary.BigEndian.PutUint64(out[8:16], lostFrameID)
+	return out, nil
+}
+
+func DecodeUDPRPI(payload []byte) (lastCleanTsUs, lostFrameID uint64, ok bool) {
+	if len(payload) != 16 {
+		return 0, 0, false
+	}
+	lastCleanTsUs = binary.BigEndian.Uint64(payload[0:8])
+	lostFrameID = binary.BigEndian.Uint64(payload[8:16])
+	if lastCleanTsUs == 0 || lostFrameID == 0 || uint32(lostFrameID>>32) == 0 {
+		return 0, 0, false
+	}
+	return lastCleanTsUs, lostFrameID, true
+}
 
 var udpMediaV2Magic = [5]byte{0x38, 0x52, 0x44, 0x47, 2} // "8RDG", v2
 
@@ -363,7 +388,31 @@ func (s *UDPMediaSender) handleNACK(payload []byte, addr *net.UDPAddr) {
 	}
 }
 
+func (s *UDPMediaSender) handleRPI(payload []byte) {
+	s.mu.Lock()
+	ok := s.confirmed && !s.closed
+	cb := s.onRPI
+	s.mu.Unlock()
+	if !ok || (s.v2Caps.Load()&uint32(UDPMediaV2CapRPI)) == 0 {
+		s.rejectedProbes.Add(1)
+		return
+	}
+	lastCleanTsUs, lostFrameID, valid := DecodeUDPRPI(payload)
+	if !valid {
+		s.rejectedProbes.Add(1)
+		return
+	}
+	s.MarkLossEvent(time.Now())
+	if cb != nil {
+		cb(lastCleanTsUs, lostFrameID)
+	}
+}
+
 func (s *UDPMediaSender) SendFrameV2(gopID, frameIndex uint32, rawPacket []byte, isKeyframe bool) (datagrams int, tooLarge bool, err error) {
+	return s.SendFrameV2WithFlags(gopID, frameIndex, rawPacket, isKeyframe, 0)
+}
+
+func (s *UDPMediaSender) SendFrameV2WithFlags(gopID, frameIndex uint32, rawPacket []byte, isKeyframe bool, extraFlags uint8) (datagrams int, tooLarge bool, err error) {
 	s.mu.Lock()
 	if s.closed || !s.confirmed || s.peerAddr == nil {
 		s.mu.Unlock()
@@ -388,11 +437,13 @@ func (s *UDPMediaSender) SendFrameV2(gopID, frameIndex uint32, rawPacket []byte,
 	}
 
 	caps := uint16(s.v2Caps.Load())
+	isRPI := (extraFlags & UDPMediaV2FlagRPI) != 0
 	parity := 0
 	if addParity && (caps&UDPMediaV2CapRSFEC) != 0 {
-		parity = udpV2ParityCount(k, isKeyframe, s.IsElevatedLoss(now))
+		elevated := isRPI || s.IsElevatedLoss(now)
+		parity = udpV2ParityCount(k, isKeyframe, elevated)
 	}
-	var flags uint8
+	flags := extraFlags & UDPMediaV2FlagRPI
 	if isKeyframe {
 		flags |= UDPMediaV2FlagKeyframe
 	}
