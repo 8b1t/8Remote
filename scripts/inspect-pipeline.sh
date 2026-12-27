@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Inspects 3-hop (PC -> Wi-Fi/UDP -> iPad/Mac) live telemetry written by 8Remote Viewer.
+# Inspects 3-hop (PC -> Wi-Fi/UDP -> iPad/Mac) live telemetry written by a development build of 8Remote Viewer.
+# A released app does not write it.
 # Usage:
 #   scripts/inspect-pipeline.sh [--device <id>] [--mac] [--tail <N>] [--watch] [--file <path>]
 

@@ -569,6 +569,8 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
+				MARKETING_VERSION = 0.2.0;
+				CURRENT_PROJECT_VERSION = 2;
 				PRODUCT_BUNDLE_IDENTIFIER = com.eightremote.viewer;
 				PRODUCT_NAME = EightRemoteViewer;
 				SDKROOT = iphoneos;
@@ -709,6 +711,8 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
+				MARKETING_VERSION = 0.2.0;
+				CURRENT_PROJECT_VERSION = 2;
 				PRODUCT_BUNDLE_IDENTIFIER = com.eightremote.viewer;
 				PRODUCT_NAME = EightRemoteViewer;
 				SDKROOT = iphoneos;

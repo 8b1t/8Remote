@@ -76,6 +76,8 @@ targets:
         Release:
           EXCLUDED_SOURCE_FILE_NAMES: "MobileHost.swift HostVideoEncoder.swift"
       base:
+        MARKETING_VERSION: '0.2.0'
+        CURRENT_PROJECT_VERSION: 2
         PRODUCT_BUNDLE_IDENTIFIER: com.eightremote.viewer
         PRODUCT_NAME: EightRemoteViewer
         INFOPLIST_KEY_CFBundleDisplayName: 8Remote

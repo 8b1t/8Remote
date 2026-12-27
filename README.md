@@ -4,7 +4,7 @@ Control a Mac from your iPhone, iPad or another Mac. Share one display, pair wit
 
 [Overview and demo](https://8b1t.github.io/8remote-site/) · [Setup and support](https://8b1t.github.io/8remote-site/support.html) · [Privacy](https://8b1t.github.io/8remote-site/privacy.html) · [Report a vulnerability](SECURITY.md)
 
-**Version 0.2.0 for Mac.** The signed and notarized app is on the [releases page](https://github.com/8b1t/8Remote/releases/latest). The iPhone and iPad app is not in the App Store yet. This repository contains the source and test tools.
+**Version 0.2.0 for Mac.** The signed and notarized app is on the [releases page](https://github.com/8b1t/8Remote/releases/latest). The iPhone and iPad app is in the [App Store](https://apps.apple.com/app/id6848340782). This repository contains the source and test tools.
 
 ## Use the apps
 

@@ -5333,9 +5333,10 @@ private struct PipelineCounters {
     }
 }
 
-/// Always-on (Release + Debug) bounded 300-entry ring buffer capturing 1 Hz 3-hop telemetry
+/// Bounded 300-entry ring buffer capturing 1 Hz 3-hop telemetry
 /// (PC capture/encode/send + Wi-Fi/UDP transport + iPad decode/display) with zero secrets,
-/// zero IP addresses, and zero input coordinates.
+/// zero IP addresses, and zero input coordinates. Only a development build writes it to the
+/// caches folder: a released app leaves no record of a session on the device.
 private final class LivePipelineRecorder: @unchecked Sendable {
     private static let maximumEntries = 300
     private static let writeIntervalSeconds: TimeInterval = 2
@@ -5419,6 +5420,7 @@ private final class LivePipelineRecorder: @unchecked Sendable {
         return formatter.string(from: date)
     }
 
+    #if DEBUG
     private static func fileURL() throws -> URL {
         let caches = try FileManager.default.url(
             for: .cachesDirectory,
@@ -5430,6 +5432,7 @@ private final class LivePipelineRecorder: @unchecked Sendable {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir.appendingPathComponent("live-pipeline-telemetry.json")
     }
+    #endif
 
     func beginSession(generation: UUID, startedAt: TimeInterval) {
         let iso = Self.isoString()
@@ -5520,6 +5523,7 @@ private final class LivePipelineRecorder: @unchecked Sendable {
     }
 
     private func flushLocked(elapsedSeconds: TimeInterval, force: Bool) {
+        #if DEBUG
         let now = ProcessInfo.processInfo.systemUptime
         if !force, self.lastWriteUptime > 0, now - self.lastWriteUptime < Self.writeIntervalSeconds {
             return
@@ -5543,5 +5547,6 @@ private final class LivePipelineRecorder: @unchecked Sendable {
         } catch {
             // Never disrupt an active remote session if telemetry storage is unavailable.
         }
+        #endif
     }
 }
