@@ -453,6 +453,8 @@
 					"$(inherited)",
 					"-leightremote_core",
 				);
+				MARKETING_VERSION = 0.2.0;
+				CURRENT_PROJECT_VERSION = 2;
 				PRODUCT_BUNDLE_IDENTIFIER = com.eightremote.host;
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) EIGHTREMOTE_UNIFIED_MAC";
 				PRODUCT_NAME = EightRemoteHost;
@@ -597,6 +599,8 @@
 					"$(inherited)",
 					"-leightremote_core",
 				);
+				MARKETING_VERSION = 0.2.0;
+				CURRENT_PROJECT_VERSION = 2;
 				PRODUCT_BUNDLE_IDENTIFIER = com.eightremote.host;
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) EIGHTREMOTE_UNIFIED_MAC";
 				PRODUCT_NAME = EightRemoteHost;

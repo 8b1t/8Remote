@@ -32,6 +32,8 @@ targets:
           ENABLE_HARDENED_RUNTIME: YES
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.eightremote.host
+        MARKETING_VERSION: '0.2.0'
+        CURRENT_PROJECT_VERSION: 2
         PRODUCT_NAME: EightRemoteHost
         INFOPLIST_FILE: apple/MacHost-Info.plist
         INFOPLIST_KEY_CFBundleDisplayName: 8Remote

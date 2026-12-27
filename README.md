@@ -4,7 +4,7 @@ Control a Mac from your iPhone, iPad or another Mac. Share one display, pair wit
 
 [Overview and demo](https://8b1t.github.io/8remote-site/) · [Setup and support](https://8b1t.github.io/8remote-site/support.html) · [Privacy](https://8b1t.github.io/8remote-site/privacy.html) · [Report a vulnerability](SECURITY.md)
 
-**Development version 0.1.0.** This repository contains source and test tools. The Mac download and App Store release are in preparation.
+**Version 0.2.0 for Mac.** The signed and notarized app is on the [releases page](https://github.com/8b1t/8Remote/releases/latest). The iPhone and iPad app is not in the App Store yet. This repository contains the source and test tools.
 
 ## Use the apps
 
@@ -13,7 +13,7 @@ Control a Mac from your iPhone, iPad or another Mac. Share one display, pair wit
 3. To control the Mac, allow 8Remote to control it and enable **Allow remote input**. The permission is Accessibility on macOS 15 and 26, Device Control and Data Access on macOS 27.0 to 27.2, and System & App Protection Override (added with **+**) on macOS 27.3 and later. Tap to click, drag to select, scroll with two fingers, or use a compatible keyboard and pointer. The Mac can keep a session view-only.
 4. Choose **Disconnect** on the viewer to end a session. Choose **Stop Sharing** on the Mac to stop listening.
 
-For later access, connect both devices to your own Tailscale network. Enable the reusable pairing option on the Mac before starting a share, pair once, then choose **Save Mac**. The Mac must remain awake, unlocked and sharing. **Forget** removes a saved entry from one viewer. **Reset Pairing** on the Mac revokes the reusable pairing everywhere.
+For later access, connect both devices to your own Tailscale network. Enable the reusable pairing option on the Mac before starting a share, pair once, then choose **Save Host**. The Mac must remain awake, unlocked and sharing. **Forget** removes a saved entry from one viewer. **Reset Pairing** on the Mac revokes the reusable pairing everywhere.
 
 ## Build on Apple silicon
 
@@ -34,7 +34,7 @@ This produces unsigned development builds under `.build/DerivedData/Build/Produc
 ## What runs where
 
 - The Mac uses ScreenCaptureKit, VideoToolbox and a Rust input validator. The Apple viewers use hardware video decoding and AV or Metal rendering.
-- Sessions use authenticated, encrypted TCP between paired endpoints. The protocol uses CryptoKit for the handshake and session keys. The protocol has not been independently audited. Treat every invite as a credential.
+- Sessions use authenticated, encrypted TCP between paired endpoints. On a direct connection the picture and pointer moves can also go over UDP, encrypted with a key derived from the same pairing secret. The protocol uses CryptoKit for the handshake and session keys. The protocol has not been independently audited. Treat every invite as a credential.
 - The optional Rust relay is for trusted private networks. Routing metadata is visible to the relay. Do not expose it publicly. See the [relay notes](deploy/README.md) and [protocol details](docs/CONTRACT.md).
 - Diagnostic transport comparisons are development tools. The optional Windows host in `windows-host/` is experimental and outside the Apple release.
 
