@@ -642,7 +642,6 @@ enum UDPMediaCodec {
     static let maximumFrameBytes = 2 * 1024 * 1024
     static let maximumPartialFrames = 8
     static let expiryNanoseconds: UInt64 = 48_000_000
-    static let v2ExpiryNanoseconds: UInt64 = 64_000_000
     /// After so long without a shard, a picture of more than one block is no longer on its way.
     static let v2QuietNanoseconds: UInt64 = 4_000_000
     static let replayWindow = 4096
@@ -693,9 +692,10 @@ enum UDPMediaCodec {
         }
     }
 
-    /// One block has 64 ms to arrive. What a larger picture has beyond that may come as slowly as 100 Mbps.
-    static func v2Expiry(dataShards: Int) -> UInt64 {
-        v2ExpiryNanoseconds + UInt64(max(0, dataShards - v2MaxDataShards)) * 95_000
+    /// How long one block has to arrive. The Mac Host can still send again what the device asks for after its radio was
+    /// away for 0.1 s. A Host without `capLargePictures`, as that for Windows, keeps what it sent for 75 ms only.
+    static func v2Expiry(caps: UInt16) -> UInt64 {
+        (caps & UDPMediaV2Control.capLargePictures) != 0 ? 150_000_000 : 64_000_000
     }
 
     /// Interleaved XOR FEC parity shard count matching Go `udpParityCount`.
@@ -1229,7 +1229,10 @@ enum UDPMediaCodec {
             var nackCount = 0
             var lastNackNs: UInt64 = 0
         }
+        var v2ExpiryNanoseconds = UDPMediaCodec.v2Expiry(caps: 0)
         private var partials: [UInt64: Partial] = [:]
+        /// Pictures of which nothing came: how often they were asked for, and when last.
+        private var unseen: [UInt64: (count: Int, lastNs: UInt64)] = [:]
         private var highestFrame: UInt64?
         private var retired = [UInt64?](repeating: nil, count: replayWindow)
         private var lastNow: UInt64?
@@ -1238,6 +1241,7 @@ enum UDPMediaCodec {
         private(set) var lastParityRecoveryFrameID: UInt64?
         private(set) var lastRTXRecoveryFrameID: UInt64?
         var partialFrameCount: Int { partials.count }
+        var unseenCount: Int { unseen.count }
         func hasPartial(frameID: UInt64) -> Bool { partials[frameID] != nil }
         func partialDataCount(frameID: UInt64) -> Int? { partials[frameID]?.count }
         func blockCount(frameID: UInt64) -> Int { partials[frameID]?.blocks?.count ?? 1 }
@@ -1278,13 +1282,25 @@ enum UDPMediaCodec {
             return missing
         }
 
-        func canSendNACK(frameID: UInt64, at nowNs: UInt64, minIntervalNs: UInt64, maxAttempts: Int) -> Bool {
-            guard let p = partials[frameID], p.isV2, p.nackCount < maxAttempts else { return false }
-            return p.lastNackNs == 0 || (nowNs >= p.lastNackNs && nowNs - p.lastNackNs >= minIntervalNs)
+        /// How long to wait before a picture may be asked for again; nil if that was done often enough. Twice for every
+        /// block it goes as fast as the caller wants, and then twice more after 24 and 48 ms: the answer may be late,
+        /// and a keyframe takes longer than any of them.
+        func waitBeforeNACK(frameID: UInt64, at nowNs: UInt64, minIntervalNs: UInt64) -> UInt64? {
+            let partial = partials[frameID]
+            guard partial?.isV2 ?? true else { return nil }
+            let asked = partial.map { ($0.nackCount, $0.lastNackNs) } ?? unseen[frameID] ?? (0, 0)
+            guard asked.0 > 0 else { return 0 }
+            let slow = asked.0 - 2 * blockCount(frameID: frameID)
+            guard slow < 2 else { return nil }
+            let next = asked.1 + (slow < 0 ? minIntervalNs : 24_000_000 << UInt64(slow))
+            return next > nowNs ? next - nowNs : 0
         }
 
         mutating func recordNACKSent(frameID: UInt64, at nowNs: UInt64) {
-            guard var p = partials.removeValue(forKey: frameID) else { return }
+            guard var p = partials.removeValue(forKey: frameID) else {
+                unseen[frameID] = ((unseen[frameID]?.count ?? 0) + 1, nowNs)
+                return
+            }
             p.nackCount += 1
             p.lastNackNs = nowNs
             partials[frameID] = p
@@ -1294,7 +1310,8 @@ enum UDPMediaCodec {
             guard lastNow.map({ now >= $0 }) ?? true else { throw Failure.invalid }
             lastNow = now
             for (id, partial) in partials {
-                let limit = partial.isV2 ? v2Expiry(dataShards: partial.count) : expiryNanoseconds
+                // What a larger picture has beyond one block may come as slowly as 100 Mbps.
+                let limit = partial.isV2 ? v2ExpiryNanoseconds + UInt64(max(0, partial.count - v2MaxDataShards)) * 95_000 : expiryNanoseconds
                 if now - partial.started >= limit {
                     partials.removeValue(forKey: id)
                     if highestFrame.map({ $0 >= id && $0 - id < UInt64(replayWindow) }) ?? true {
@@ -1307,10 +1324,12 @@ enum UDPMediaCodec {
 
         mutating func reset() {
             partials.removeAll()
+            unseen.removeAll()
         }
 
         mutating func prune(retiredGopID: UInt32) {
             partials = partials.filter { UDPMediaCodec.splitFrameID($0.key).gopID > retiredGopID }
+            unseen = unseen.filter { UDPMediaCodec.splitFrameID($0.key).gopID > retiredGopID }
         }
 
         mutating func assemble(_ fragment: Fragment, at now: UInt64) throws -> Data? {
@@ -1344,6 +1363,7 @@ enum UDPMediaCodec {
                         throw Failure.capacity
                     }
                 }
+                unseen[id] = nil
                 partials[id] = Partial(started: now, lastArrival: now, count: fragment.count, total: fragment.totalBytes,
                                        isV2: isV2, parityCount: maxParity, flags: fragment.flags, blocks: blocks,
                                        needed: blocks.map { b in (0..<b.count).map(b.dataShards(in:)) } ?? [])
@@ -2474,6 +2494,9 @@ struct VideoCreditWindow {
     /// While this much is on the way over UDP, no new picture is made. On a slow Wi-Fi it would only wait behind the
     /// others and arrive late.
     static let udpBytesOnTheWay = 700_000
+    /// The most pictures that may be on the way over UDP, here and on the Windows Host. The Viewer keeps as many that
+    /// come before one they need: if it kept fewer, it would throw one away and then miss it.
+    static let mostUDPPictures = 8
     private var outstanding: [Entry] = []
     private var lastTimestamp: UInt64?
     private var lastSentAt: UInt64?
@@ -2532,7 +2555,7 @@ struct VideoCreditWindow {
     var highestSentTimestamp: UInt64? { lastTimestamp }
 
     mutating func setUDPCapacity(_ capacity: Int) {
-        maximumCount = min(8, max(2, capacity))
+        maximumCount = min(Self.mostUDPPictures, max(2, capacity))
     }
 
     mutating func clearOutstanding() {
@@ -2786,9 +2809,10 @@ enum HostTelemetryControl: Equatable, Sendable {
 /// Bounded ring of recent plaintext `8RDG v2` shards matching `windows-host/udp_rtx_cache.go`.
 final class UDPRTXCache: @unchecked Sendable {
     static let maxFrames = 16
-    static let maxAgeNs: UInt64 = 150_000_000
+    /// As long as a picture may stay unanswered.
+    static let maxAgeNs: UInt64 = 400_000_000
     static let maxBytes = 4 * 1024 * 1024
-    static let maxPerShard: UInt8 = 2
+    static let maxPerShard: UInt8 = 4
     static let maxIndicesPerNACK = UDPMediaCodec.maxNACKIndices
 
     struct ShardSpec: Equatable, Sendable {

@@ -7,6 +7,9 @@
 # A picture too large for one block of datagrams must also go over UDP: over TCP it holds up every picture behind it.
 # On a link that does not carry such pictures one may fail, and the next ones must go over TCP.
 # On a slow link they must not pile up: every picture that waits in front of another makes it later.
+# A keyframe of a detailed screen takes long over TCP. What follows it must not come first, or the next one is needed too,
+# and so on without end. And one is needed only when nothing else helps: a picture that is lost, in part or whole, is
+# sent again, also when all those after it came at once or when the answer takes as long as a radio stays away.
 # What is shown as lateness must be true: every late picture counts, also when all are equally late, and a screen
 # that does not change is not a late picture, however long it stays.
 # Runs the real viewer session against the real Mac capture, encoder and sender on this Mac, with a radio between
@@ -25,6 +28,8 @@ import ScreenCaptureKit
 
 setvbuf(stdout, nil, _IOLBF, 0)
 let scenario = CommandLine.arguments[1]
+/// Every keyframe goes over TCP, as to a device that cannot take a large one in datagrams.
+let keyframesOverTCP = CommandLine.arguments.contains("tcp") || ["large-start", "large-old", "udp-breaks"].contains(scenario)
 let secret = Data((0..<32).map { _ in UInt8.random(in: 0...255) })
 func fail(_ what: String) -> Never { print("FAIL \(scenario): \(what)"); exit(1) }
 
@@ -37,24 +42,40 @@ enum ViewerRoutePersistence {
 /// then only TCP repeats it, or the access point keeps it and delivers it all when the radio is back.
 final class Radio: @unchecked Sendable {
     private let lock = NSLock()
-    private var datagrams = true, stream = true, keeps = false, breaks = false, delay = 0.0
+    private var datagrams = true, stream = true, keeps = false, breaks = false, deaf = false, delay = 0.0
     private var largest = 0, lostShare = 0.0, lostCount = 0, bitsPerSecond = 0.0
     /// The largest picture that went in datagrams.
     var largestPicture: Int { lock.withLock { largest } }
     /// Of every picture above 182 KB this share of the datagrams is lost in one piece, once. With a share of 1 it is
     /// everything after the first third, and what is sent again is lost too.
     var losesOfLarge: Double { get { lock.withLock { lostShare } } set { lock.withLock { lostShare = newValue } } }
+    /// Nothing of the next picture above 182 KB gets through, however often it is sent.
+    func losesNextLarge() { lock.withLock { losingLarge = [] } }
+    private var losingLarge: [UInt8]?
     var lost: Int { lock.withLock { lostCount } }
+    /// Keyframes that went in datagrams.
+    var keyframes: Int { lock.withLock { keyframeCount } }
+    private var keyframeCount = 0, lastKeyframe: [UInt8] = []
+    /// Datagrams with a part of a picture that got to the device.
+    var arrived: Int { lock.withLock { arrivedCount } }
+    private var arrivedCount = 0
     /// How fast datagrams get to the device; 0 is as fast as this Mac.
     var speed: Double { get { lock.withLock { bitsPerSecond } } set { lock.withLock { bitsPerSecond = newValue } } }
-    /// `breaks`: the first picture after every keyframe is lost, however often it is sent. `delay`: every picture
-    /// takes so many seconds longer.
-    func set(datagrams: Bool? = nil, stream: Bool? = nil, keeps: Bool? = nil, breaks: Bool? = nil, delay: Double? = nil) {
+    /// The same for what goes over TCP. The Mac is done with it long before it is there.
+    var streamSpeed: Double { get { lock.withLock { streamBitsPerSecond } } set { lock.withLock { streamBitsPerSecond = newValue } } }
+    private var streamBitsPerSecond = 0.0
+    /// The next picture loses this share of its datagrams, from the last one back. What is sent again gets there.
+    func loseNext(_ share: Double) { lock.withLock { nextShare = share; losing = nil } }
+    private var nextShare = 0.0, losing: [UInt8]?
+    /// `breaks`: the first picture after every keyframe is lost, however often it is sent. `deaf`: the Mac does not hear
+    /// what the device sends in datagrams. `delay`: every picture takes so many seconds longer.
+    func set(datagrams: Bool? = nil, stream: Bool? = nil, keeps: Bool? = nil, breaks: Bool? = nil, deaf: Bool? = nil, delay: Double? = nil) {
         lock.withLock {
             self.datagrams = datagrams ?? self.datagrams
             self.stream = stream ?? self.stream
             self.keeps = keeps ?? self.keeps
             self.breaks = breaks ?? self.breaks
+            self.deaf = deaf ?? self.deaf
             self.delay = delay ?? self.delay
         }
     }
@@ -117,15 +138,21 @@ final class Radio: @unchecked Sendable {
             for (from, to) in [(device, mac), (mac, device)] {
                 Thread.detachNewThread {
                     var bytes = [UInt8](repeating: 0, count: 65_536)
+                    let slow = DispatchQueue(label: "slow", qos: .userInteractive)
                     while case let count = recv(from, &bytes, bytes.count, 0), count > 0 {
                         self.pass(toDevice: from == mac)
                         self.repeatUntilHeard()
-                        var sent = 0
-                        while sent < count {
-                            let more = bytes.withUnsafeBytes { send(to, $0.baseAddress! + sent, count - sent, 0) }
-                            guard more > 0 else { return }
-                            sent += more
+                        let part = Data(bytes[0..<count]), speed = from == mac ? self.streamSpeed : 0
+                        let deliver = {
+                            if speed > 0 { usleep(UInt32(Double(count * 8) / speed * 1e6)) }
+                            var sent = 0
+                            while sent < count {
+                                let more = part.withUnsafeBytes { send(to, $0.baseAddress! + sent, count - sent, 0) }
+                                guard more > 0 else { return }
+                                sent += more
+                            }
                         }
+                        if speed > 0 { slow.async(execute: deliver) } else { slow.sync(execute: deliver) }
                     }
                 }
             }
@@ -141,7 +168,7 @@ final class Radio: @unchecked Sendable {
             var bytes = [UInt8](repeating: 0, count: 2_048)
             while true {
                 let count = recvfrom(door, &bytes, bytes.count, 0, &device, &length)
-                if count > 0, self.lock.withLock({ self.datagrams }) { self.pass(toDevice: false); send(mac, &bytes, count, 0) }
+                if count > 0, self.lock.withLock({ self.datagrams && !self.deaf }) { self.pass(toDevice: false); send(mac, &bytes, count, 0) }
             }
         }
         Thread.detachNewThread {
@@ -157,13 +184,27 @@ final class Radio: @unchecked Sendable {
                     func number(_ from: Int, _ length: Int) -> Int { bytes[from..<from + length].reduce(0) { $0 << 8 | Int($1) } }
                     let index = number(22, 2), pieces = number(24, 2), size = number(28, 4), again = bytes[27] & 2 > 0
                     let lost = self.lock.withLock { () -> Bool in
+                        if Array(bytes[18..<22]) == [0, 0, 0, 0], self.lastKeyframe != Array(bytes[14..<18]) {
+                            self.lastKeyframe = Array(bytes[14..<18])
+                            self.keyframeCount += 1
+                        }
+                        if self.nextShare > 0, !again, self.losing == nil || self.losing! == Array(bytes[14..<22]) {
+                            self.losing = Array(bytes[14..<22])
+                            if index >= Int(Double(pieces) * (1 - self.nextShare)) { self.lostCount += 1; return true }
+                        }
                         self.largest = max(self.largest, size)
+                        if size > 182_080, let large = self.losingLarge, large.isEmpty || large == Array(bytes[14..<22]) {
+                            self.losingLarge = Array(bytes[14..<22])
+                            self.lostCount += 1
+                            return true
+                        }
                         let gone = Double(pieces) * self.lostShare
                         guard size > 182_080, !again || self.lostShare == 1, index >= pieces / 3, Double(index - pieces / 3) < gone else { return false }
                         self.lostCount += 1
                         return true
                     }
                     if lost { continue }
+                    self.lock.withLock { self.arrivedCount += 1 }
                 }
                 self.pass(toDevice: true)
                 let speed = self.speed
@@ -190,8 +231,9 @@ final class Mac: @unchecked Sendable {
         capture.flatMap { Mirror(reflecting: $0).children.first { $0.label == "syntheticTimer" }?.value as? DispatchSourceTimer }
     }
     var largestKeyframe: Int { lock.withLock { keyframeBytes } }
-    var keyframes: Int { lock.withLock { keyframeCount } }
-    /// Pictures other than keyframes.
+    var keyframes: Int { radio.keyframes + keyframesOverTCP }
+    var keyframesOverTCP: Int { lock.withLock { keyframeCount } }
+    /// All other pictures.
     var picturesOverTCP: Int { lock.withLock { overTCP } }
     var largestOverTCP: Int { lock.withLock { overTCPBytes } }
 
@@ -214,12 +256,14 @@ final class Mac: @unchecked Sendable {
         }
     }
 
-    /// Pictures full of detail, each different from the one before.
-    func detailedPictures(_ count: Int) -> [CVPixelBuffer] {
+    /// Pictures full of detail, each different from the one before. With `moving` only so many lines at the top are,
+    /// and the lower half has no detail: a keyframe as large as those of an iPad's desktop, and small pictures after it.
+    func detailedPictures(_ count: Int, moving: Int? = nil) -> [CVPixelBuffer] {
         let parts = Mirror(reflecting: capture!).children
         let width = parts.first { $0.label == "width" }!.value as! Int, height = parts.first { $0.label == "height" }!.value as! Int
         var random: UInt64 = 42
         return (0..<count).map { _ in
+            var ownRandom = random
             var made: CVPixelBuffer?
             CVPixelBufferCreate(nil, width, height, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
                                 [kCVPixelBufferIOSurfacePropertiesKey: [:] as [String: Any]] as CFDictionary, &made)
@@ -232,9 +276,11 @@ final class Mac: @unchecked Sendable {
             CVPixelBufferLockBaseAddress(image, [])
             for plane in 0..<2 {
                 let base = CVPixelBufferGetBaseAddressOfPlane(image, plane)!, stride = CVPixelBufferGetBytesPerRowOfPlane(image, plane)
-                for y in 0..<CVPixelBufferGetHeightOfPlane(image, plane) {
+                let lines = CVPixelBufferGetHeightOfPlane(image, plane)
+                for y in 0..<lines {
+                    if plane == 0, y == moving { ownRandom = random; random = 42 }
                     let line = (base + y * stride).bindMemory(to: UInt64.self, capacity: stride / 8)
-                    if plane == 1 { memset(line, 128, stride); continue }
+                    if plane == 1 || moving != nil && y >= lines / 2 { memset(line, 128, stride); continue }
                     if y % 2 > 0 { memcpy(line, base + (y - 1) * stride, stride); continue }
                     for x in 0..<stride / 8 {                   // squares of 2 by 2 points, each of its own grey
                         random = random &* 6364136223846793005 &+ 1442695040888963407
@@ -244,6 +290,7 @@ final class Mac: @unchecked Sendable {
                 }
             }
             CVPixelBufferUnlockBaseAddress(image, [])
+            if moving != nil { random = ownRandom }
             return image
         }
     }
@@ -253,7 +300,7 @@ final class Mac: @unchecked Sendable {
         let display = class_createInstance(SCDisplay.self, 0) as! SCDisplay
         (display as NSObject).setValue(CGMainDisplayID(), forKey: "displayID")
         guard let capture = HostCapture(
-            display: display, quality: scenario.hasPrefix("large") ? .native : .balanced, frameRate: .fps60, syntheticVideo: true,
+            display: display, quality: scenario.hasPrefix("large") || scenario == "start" ? .native : .balanced, frameRate: ["start", "large-start", "repair"].contains(scenario) ? .fps120 : .fps60, syntheticVideo: true,
             sendVideo: { data, done in
                 let keyframe = (try? VideoPacket.decode(data))?.isKeyframe == true
                 self.lock.withLock {
@@ -311,8 +358,7 @@ final class Mac: @unchecked Sendable {
 
 let radio = Radio(), mac = Mac()
 let noStream = class_createInstance(SCStream.self, 0) as! SCStream
-// Large keyframes go over TCP, as those of a real screen do. The generated ones are small, so here it is asked for.
-let caps = UDPMediaV2Control.capAll & ~UDPMediaV2Control.capUDPKeyframe
+let caps = UDPMediaV2Control.capAll & ~(keyframesOverTCP ? UDPMediaV2Control.capUDPKeyframe : 0)
     & ~(scenario == "large-old" ? UDPMediaV2Control.capLargePictures : 0)
 let parameters = SecureChannel.tcpParameters()
 parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
@@ -338,13 +384,16 @@ listener.newConnectionHandler = { mac.accept($0, radio: radio, caps: caps) }
     switch scenario {
     case "silence":
         for seconds in [0.4, 1.2, 2.5] {
-            // The radio never leaves between two pictures. A few are lost, a last one still arrives, and the device
-            // asks for a keyframe that nobody hears.
-            radio.set(datagrams: false)
-            await pause(0.02)
-            radio.set(datagrams: true, stream: false)
-            await pause(0.015)
-            radio.set(datagrams: false)
+            // The radio never leaves between two pictures. One is lost, others still arrive, and nobody hears that the
+            // device asks for it.
+            let lost = radio.lost
+            radio.set(stream: false, deaf: true)
+            radio.loseNext(1)
+            await wait(1, for: "picture to lose") { radio.lost > lost }
+            let before = radio.arrived
+            await wait(1, for: "picture after the lost one") { radio.arrived > before + 1 }
+            radio.set(datagrams: false, deaf: false)
+            radio.loseNext(0)
             await pause(seconds)
             let had = pictures(), back = now()
             _ = session.renderer?.snapshot(resetWindowMaximums: true)
@@ -397,7 +446,6 @@ listener.newConnectionHandler = { mac.accept($0, radio: radio, caps: caps) }
         screen.suspend()
         await pause(0.3)
         _ = session.renderer?.snapshot(resetWindowMaximums: true)
-        let before = session.renderer!.snapshot()
         radio.dozes = true
         var waits: [Double] = []
         for change in 0..<10 {
@@ -416,12 +464,11 @@ listener.newConnectionHandler = { mac.accept($0, radio: radio, caps: caps) }
             waits.append((now() - changed) * 1000)
         }
         let after = session.renderer!.snapshot()
-        let slow = waits.filter { $0 > 40 }.count
         print("\(scenario): 10 lone changes, each shown after \(waits.map { String(Int($0)) }.joined(separator: ", ")) ms")
         if after.maximumDecodeGapNanoseconds < 500_000_000 { fail("the screen did not stand still") }
         if radio.foundDozing > 1 { fail("the radio was found dozing \(radio.foundDozing) times") }
-        let late = after.latePicturesOver40Ms - before.latePicturesOver40Ms
-        if late > UInt64(slow) { fail("a still screen counted as \(late) late pictures, up to \(after.maximumLateNanoseconds / 1_000_000) ms") }
+        let late = after.maximumLateNanoseconds / 1_000_000      // counted as late, a still screen would be so for 600 ms
+        if late > 200 { fail("a still screen counted as a picture \(late) ms late") }
         screen.resume()
     case "large", "large-lossy", "large-fails", "large-old":
         guard let screen = mac.screen else { fail("no picture source to stop") }
@@ -444,11 +491,11 @@ listener.newConnectionHandler = { mac.accept($0, radio: radio, caps: caps) }
             print("\(scenario): \(images.count) changes of the whole screen, up to \(largest / 1000) KB each, shown after \(waits.map { String(Int($0)) }.joined(separator: ", ")) ms; \(tcp) went over TCP, \(radio.lost - before.lost) datagrams were lost")
             if largest <= 250_000 { fail("the pictures were too small for this test") }
             let keyframes = mac.keyframes - before.keyframes
-            if keyframes != (scenario == "large-fails" ? 1 : 0) { fail("\(keyframes) keyframes were needed") }
+            if keyframes != (scenario == "large-fails" ? 2 : 0) { fail("\(keyframes) keyframes were needed") }
             if scenario == "large-old" {
                 if tcp < images.count || radio.largestPicture > 182_080 { fail("a picture went in datagrams that this device cannot put together") }
             } else if scenario == "large-fails" {
-                if tcp != images.count - 1 { fail("\(tcp) pictures went over TCP after the first one failed") }
+                if tcp != images.count - 1 { fail("\(tcp) pictures went over TCP after the first one and its keyframe failed") }
             } else {
                 if tcp > 0 { fail("\(tcp) pictures went over TCP") }
                 if share > 0, radio.lost == before.lost { fail("nothing was lost") }
@@ -473,11 +520,81 @@ listener.newConnectionHandler = { mac.accept($0, radio: radio, caps: caps) }
         if radio.largestPicture <= 250_000 { fail("the pictures were too small for this test") }
         if late > 200 { fail("pictures piled up in front of each other") }
         if shown < 8 { fail("only \(shown) pictures in a second") }
+    case "large-start":
+        guard let screen = mac.screen else { fail("no picture source to stop") }
+        screen.suspend()
+        let images = mac.detailedPictures(8, moving: 16)
+        mac.show(images[0])
+        await pause(0.6)
+        radio.streamSpeed = 12_000_000
+        let before = mac.keyframes, from = now()
+        var had: [UInt64] = []
+        mac.capture!.requestUDPKeyframe()
+        for change in 0..<240 {
+            if change % 60 == 0 { had.append(pictures()) }
+            mac.show(images[change % images.count])
+            await pause(max(0, from + Double(change + 1) / 120 - now()))
+        }
+        had.append(pictures())
+        let shown = zip(had.dropFirst(), had).map { Int($0 - $1) }, keyframes = mac.keyframes - before
+        print("\(scenario): after a keyframe of \(mac.largestKeyframe / 1000) KB over a link of 12 Mbps, pictures in each half second: \(shown.map(String.init).joined(separator: ", ")); \(keyframes) keyframe(s)")
+        if mac.largestKeyframe < 200_000 { fail("the keyframe was too small for this test") }
+        if keyframes != 1 { fail("one keyframe was asked for and \(keyframes) were sent") }
+        if shown[2...].contains(where: { $0 < 15 }) { fail("no steady picture a second after the keyframe was asked for") }
+    case "start":
+        guard let screen = mac.screen else { fail("no picture source to stop") }
+        screen.suspend()
+        let images = mac.detailedPictures(8, moving: 16)
+        mac.show(images[0])
+        await pause(0.6)
+        radio.streamSpeed = 2_500_000
+        // The third time all of the first keyframe is lost, as while the radio is away, and the next one gets through.
+        // The last time nothing large does.
+        for (what, share, limit, least) in [("nothing lost", 0, 120, 90), ("40 % lost", 0.4, 200, 90), ("the first one lost", 0, 700, 45),
+                                            ("each one lost", 1, 3_000, 0)] as [(String, Double, UInt64, UInt64)] {
+            let first = what == "the first one lost"
+            radio.losesOfLarge = share
+            await pause(0.3)
+            _ = session.renderer?.snapshot(resetWindowMaximums: true)
+            let before = (tcp: mac.keyframesOverTCP, all: mac.keyframes, lost: radio.lost, shown: pictures()), from = now()
+            if first { radio.losesNextLarge() }
+            mac.capture!.requestUDPKeyframe()
+            for change in 0..<180 {
+                mac.show(images[change % images.count])
+                await pause(max(0, from + Double(change + 1) / 120 - now()))
+            }
+            let shown = pictures() - before.shown
+            await wait(3, for: "picture after the keyframe") { pictures() > before.shown }
+            await pause(0.1)
+            let late = session.renderer!.snapshot().maximumLateNanoseconds / 1_000_000, tcp = mac.keyframesOverTCP - before.tcp
+            let all = mac.keyframes - before.all, largest = max(radio.largestPicture, mac.largestKeyframe)
+            print("\(scenario): \(what), \(radio.lost - before.lost) datagrams of a keyframe of \(largest / 1000) KB: a picture up to \(late) ms late, \(shown) of 180 shown in 1.5 s, \(tcp) of \(all) keyframes over TCP")
+            if largest < 200_000 { fail("the keyframe was too small for this test") }
+            if late > limit || shown < least { fail("the picture stood for \(late) ms") }
+            if (tcp, all) != (share == 1 ? (1, 3) : first ? (0, 2) : (0, 1)) { fail("\(all) keyframes were sent, \(tcp) of them over TCP") }
+            if !session.udpVideoActive || mac.leftUDP > 0 { fail("UDP was given up") }
+        }
+    case "repair":
+        await pause(0.5)
+        for (what, share, keeps, delay) in [("a small picture lost whole", 1, 0, 0), ("half of a picture lost, and the next seven come at once", 0.5, 0.07, 0),
+                                            ("half of a picture lost, and the answer takes 80 ms", 0.5, 0, 0.08)] as [(String, Double, Double, Double)] {
+            radio.set(delay: delay)
+            await pause(0.5)
+            _ = session.renderer?.snapshot(resetWindowMaximums: true)
+            let before = (keyframes: mac.keyframes, asked: session.udpKeyframeReqCount, lost: radio.lost)
+            radio.loseNext(share)
+            if keeps > 0 { radio.set(keeps: true); await pause(keeps); radio.set(keeps: false) }
+            await pause(0.4)
+            radio.loseNext(0)
+            let late = session.renderer!.snapshot().maximumLateNanoseconds / 1_000_000
+            print("\(scenario): \(what): \(radio.lost - before.lost) datagrams lost, a picture up to \(late) ms late, \(mac.keyframes - before.keyframes) keyframes")
+            if radio.lost == before.lost { fail("nothing was lost") }
+            if mac.keyframes > before.keyframes || session.udpKeyframeReqCount > before.asked { fail("\(what): a keyframe was needed") }
+        }
     case "udp-breaks":                                          // TCP works, and only the device sees what is wrong with UDP
         let from = now()
-        radio.set(datagrams: false, breaks: true)
-        await pause(0.03)                                       // one loss, and from then on every keyframe is in vain
-        radio.set(datagrams: true)
+        radio.set(breaks: true)
+        mac.capture!.requestUDPKeyframe()                       // and from then on every keyframe is in vain
         await wait(5, for: "return to TCP by the device") { mac.leftUDP > 0 }
         let left = now() - from, had = pictures()
         await pause(1)
@@ -510,8 +627,7 @@ xcrun swiftc -D DEBUG -Onone -wmo -num-threads "$(sysctl -n hw.ncpu)" -swift-ver
     apple/Shared/*.swift apple/Viewer/{DebugQuicMediaClient,MobileHost,RemoteSurface,VideoDecoder,VideoRenderer,ViewerSession}.swift \
     apple/MacHost/{HostCapture,HostInput,HostSession,HostVideoEncoder}.swift "$build_dir/main.swift" \
     target/release/libeightremote_core.a -o "$build_dir/probe"
-pids=()
-for scenario in ${1:-silence kept late still large large-lossy large-fails large-old large-slow udp-breaks udp-dies}; do "$build_dir/probe" "$scenario" & pids+=($!); done
-failed=0
-for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
-exit "$failed"
+cases=(udp-dies "silence tcp" silence still kept late large-lossy start large-start repair udp-breaks large large-fails large-old large-slow)
+if [ $# -gt 0 ]; then cases=("$*"); fi
+# The longest first, and no more than six at once: they measure how late pictures are, and share one encoder.
+printf '%s\n' "${cases[@]}" | xargs -L 1 -P 6 "$build_dir/probe"

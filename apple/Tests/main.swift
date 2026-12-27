@@ -1647,6 +1647,18 @@ func testUDPLargePictures() throws {
     try slow.expire(at: clock + 64_000_000)
     try expect(!slow.hasPartial(frameID: short[0].frameID) && !slow.hasPartial(frameID: long[0].frameID), "an incomplete picture is never given up")
 
+    // The Mac Host keeps what it sent long enough to be asked for it after 0.1 s, the Windows Host for 75 ms.
+    for (caps, milliseconds) in [(UDPMediaV2Control.capAll & ~UDPMediaV2Control.capLargePictures, 64), (UDPMediaV2Control.capAll, 150)] as [(UInt16, UInt64)] {
+        var waits = UDPMediaCodec.Reassembler()
+        waits.v2ExpiryNanoseconds = UDPMediaCodec.v2Expiry(caps: caps)
+        let part = try pieces(payload(150_000, 2), parity: 0)[0]
+        _ = try waits.assemble(part, at: 1_000_000_000)
+        try waits.expire(at: 1_000_000_000 + milliseconds * 1_000_000 - 1)
+        try expect(waits.hasPartial(frameID: part.frameID), "given up before \(milliseconds) ms")
+        try waits.expire(at: 1_000_000_000 + milliseconds * 1_000_000)
+        try expect(!waits.hasPartial(frameID: part.frameID), "not given up after \(milliseconds) ms")
+    }
+
     // The largest there can be, and what must be refused.
     let largest = try pieces(payload(UDPMediaCodec.maximumFrameBytes, 3), parity: 24)
     try expect(largest.count == 1_843 + 12 * 24, "2 MB in \(largest.count) datagrams")
@@ -1663,6 +1675,44 @@ func testUDPLargePictures() throws {
     }
 }
 
+func testUDPAskingAgain() throws {
+    let secret = Data(repeating: 0x71, count: 32), sessionID = Data(repeating: 0x42, count: 16), ms: UInt64 = 1_000_000
+    var sealer = try UDPMediaCodec.Sealer(secret: secret, sessionID: sessionID, direction: .hostToViewer)
+    var opener = try UDPMediaCodec.Opener(secret: secret, sessionID: sessionID, direction: .hostToViewer, permitsParity: true)
+    var assembly = UDPMediaCodec.Reassembler()
+    /// When a picture is asked for if it never comes, in milliseconds after the first time.
+    func times(_ id: UInt64) -> [UInt64] {
+        var out: [UInt64] = []
+        for at in 0..<200 where assembly.waitBeforeNACK(frameID: id, at: (1_000 + UInt64(at)) * ms, minIntervalNs: 8 * ms) == 0 {
+            assembly.recordNACKSent(frameID: id, at: (1_000 + UInt64(at)) * ms)
+            out.append(UInt64(at))
+        }
+        return out
+    }
+    let unseen = UDPMediaCodec.makeFrameID(gopID: 3, pIndex: 1)
+    try expect(times(unseen) == [0, 8, 32, 80], "a picture of which nothing came")
+    try expect(assembly.waitBeforeNACK(frameID: unseen, at: 2_000 * ms, minIntervalNs: 8 * ms) == nil, "asked for without end")
+    let next = UDPMediaCodec.makeFrameID(gopID: 3, pIndex: 2)
+    assembly.recordNACKSent(frameID: next, at: 1_000 * ms)
+    try expect(assembly.waitBeforeNACK(frameID: next, at: 1_003 * ms, minIntervalNs: 8 * ms) == 5 * ms, "the wait after 3 of 8 ms")
+
+    // One block of which a datagram came, and three blocks: each of them may need a request of its own.
+    for (pIndex, bytes, expected) in [(3, 4_000, [0, 8, 32, 80]), (4, 400_000, [0, 8, 16, 24, 32, 40, 64, 112])] as [(UInt32, Int, [UInt64])] {
+        let id = UDPMediaCodec.makeFrameID(gopID: 3, pIndex: pIndex)
+        let first = try opener.open(try sealer.sealV2(frameID: id, payload: Data(count: bytes), parityCount: 0)[0])
+        _ = try assembly.assemble(first, at: 999 * ms)
+        try expect(times(id) == expected, "a picture of \(assembly.blockCount(frameID: id)) blocks was asked for after other times")
+    }
+
+    // Once a part of it is here it counts as any other, and nothing is remembered about it.
+    _ = try assembly.assemble(try opener.open(try sealer.sealV2(frameID: next, payload: Data(count: 4_000), parityCount: 0)[0]), at: 1_004 * ms)
+    try expect(assembly.unseenCount == 1, "\(assembly.unseenCount) pictures of which nothing came")
+
+    // A new keyframe makes all of it pointless.
+    assembly.prune(retiredGopID: 3)
+    try expect(assembly.unseenCount == 0, "remembers what was asked for before the last keyframe")
+}
+
 func testUDPRTXCache() throws {
     let cache = UDPRTXCache()
     let shards = (0..<4).map { Data(repeating: UInt8($0 + 1), count: 100) }
@@ -1675,12 +1725,14 @@ func testUDPRTXCache() throws {
     try expect(take1?.shards.count == 2 && take1?.shards[0].index == 1 && take1?.shards[1].index == 3, "RTX dedup failed")
     try expect(take1?.shards[0].data == shards[1], "RTX data mismatch")
 
-    let take2 = cache.takeForNACK(frameID: fid, currentGopID: 1, indices: [1], nowNs: t0 + 2_000_000, maxBudgetBytes: 150)
-    try expect(take2?.shards.count == 1, "2nd RTX attempt should succeed")
-    let take3 = cache.takeForNACK(frameID: fid, currentGopID: 1, indices: [1], nowNs: t0 + 3_000_000, maxBudgetBytes: 1000)
-    try expect(take3 == nil, "3rd RTX attempt for same shard must be capped")
+    for attempt in 2...UInt64(UDPRTXCache.maxPerShard) {
+        let more = cache.takeForNACK(frameID: fid, currentGopID: 1, indices: [1], nowNs: t0 + attempt * 1_000_000, maxBudgetBytes: 150)
+        try expect(more?.shards.count == 1, "RTX attempt \(attempt) should succeed")
+    }
+    let last = cache.takeForNACK(frameID: fid, currentGopID: 1, indices: [1], nowNs: t0 + 9_000_000, maxBudgetBytes: 1000)
+    try expect(last == nil, "a datagram was sent again more often than allowed")
 
-    let capped = cache.takeForNACK(frameID: fid, currentGopID: 1, indices: [0, 2], nowNs: t0 + 3_000_000, maxBudgetBytes: 150)
+    let capped = cache.takeForNACK(frameID: fid, currentGopID: 1, indices: [0, 2], nowNs: t0 + 9_000_000, maxBudgetBytes: 150)
     try expect(capped?.shards.count == 1 && capped?.shards[0].index == 0, "RTX budget cap failed")
 
     let expired = cache.takeForNACK(frameID: fid, currentGopID: 1, indices: [2], nowNs: t0 + UDPRTXCache.maxAgeNs + 1, maxBudgetBytes: 1000)
@@ -2155,6 +2207,7 @@ var tests: [(String, () throws -> Void)] = [
     ("Transport v2 (8RU2, 8RDG v2, RS-FEC, NACK/RTX)", testTransportV2AndRSFEC),
     ("UDP v2 parity schedule and micro-pacing", testUDPMediaV2ParityAndPacing),
     ("UDP pictures of more than one block", testUDPLargePictures),
+    ("UDP asking again for lost pictures", testUDPAskingAgain),
     ("UDP goes on when the network queue is full", testUDPFullQueue),
     ("UDP groups start at fixed times", testUDPSendingPace),
     ("UDP socket of one device", testUDPSocketOfOneDevice),

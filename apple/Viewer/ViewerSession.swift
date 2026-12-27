@@ -996,12 +996,19 @@ final class ViewerSession: ObservableObject {
             hybridUDP.rpiFallbackWork = fallback
             decoderQueue.asyncAfter(deadline: .now() + .milliseconds(45), execute: fallback)
         }
+        var sendNACKForFrame: ((UInt64, Bool, UInt64) -> Void)?
         let scheduleReorderTimer: (UInt32, UInt32) -> Void = { [weak self, weak channel] gopID, missingPIndex in
+            let canAsk = (hybridUDP.v2Caps & UDPMediaV2Control.capNACKRTX) != 0
+            if canAsk, let last = hybridUDP.pendingOrderedPackets.keys.max(), last > missingPIndex {
+                for index in missingPIndex..<last where hybridUDP.pendingOrderedPackets[index] == nil {
+                    sendNACKForFrame?(UDPMediaCodec.makeFrameID(gopID: gopID, pIndex: index), true, 8_000_000)
+                }
+            }
             guard hybridUDP.reorderTimerWork == nil else { return }
             let missingFrameID = UDPMediaCodec.makeFrameID(gopID: gopID, pIndex: missingPIndex)
             let unrecoverable = hybridUDP.reassembler.isParityUnrecoverable(frameID: missingFrameID)
             let hasPartial = hybridUDP.reassembler.hasPartial(frameID: missingFrameID)
-            let delayMs = unrecoverable ? 6 : (hasPartial ? 32 : 16)
+            let delayMs = canAsk ? Int(hybridUDP.reassembler.v2ExpiryNanoseconds / 1_000_000) : unrecoverable ? 6 : (hasPartial ? 32 : 16)
             let work = DispatchWorkItem { [weak self, weak channel] in
                 hybridUDP.reorderTimerWork = nil
                 guard channel != nil, !hybridUDP.downgradedToTCP, !hybridUDP.awaitingKeyframe,
@@ -1123,7 +1130,21 @@ final class ViewerSession: ObservableObject {
                 }
             }
         }
-        var sendNACKForFrame: ((UInt64, Bool, UInt64) -> Void)?
+        /// Takes over the pictures that came before their keyframe.
+        let continueAfterKeyframe: (UInt32) -> Void = { gopID in
+            for key in hybridUDP.pendingFutureGops.keys where key <= hybridUDP.retiredGopID || key < gopID {
+                hybridUDP.pendingFutureGops.removeValue(forKey: key)
+            }
+            var queued = (hybridUDP.pendingFutureGops.removeValue(forKey: gopID) ?? [:]).filter {
+                $0.value.packet.timestampUs > max(hybridUDP.lastTCPKeyframeTs, hybridUDP.lastDecodedTs)
+            }
+            guard !queued.isEmpty else { return }
+            let first = queued.removeValue(forKey: 1)
+            hybridUDP.activeGopID = gopID
+            hybridUDP.expectedPIndex = 1
+            hybridUDP.pendingOrderedPackets = queued
+            if let first { decodeOrderedUDPChain(first.packet, first.byteCount) } else { scheduleReorderTimer(gopID, 1) }
+        }
         let scheduleTailNACK: (UInt64, Int) -> Void = { [weak channel] frameID, delayMs in
             guard hybridUDP.tailNackTimers[frameID] == nil else { return }
             let work = DispatchWorkItem { [weak channel] in
@@ -1136,20 +1157,36 @@ final class ViewerSession: ObservableObject {
         }
         sendNACKForFrame = { [weak self, weak channel] frameID, includeTail, minIntervalNs in
             guard channel != nil, !hybridUDP.downgradedToTCP,
-                  (hybridUDP.v2Caps & UDPMediaV2Control.capNACKRTX) != 0,
-                  hybridUDP.reassembler.hasPartial(frameID: frameID) else { return }
+                  (hybridUDP.v2Caps & UDPMediaV2Control.capNACKRTX) != 0 else { return }
+            let (gopID, pIndex) = UDPMediaCodec.splitFrameID(frameID)
+            let seen = hybridUDP.reassembler.hasPartial(frameID: frameID)
+            guard seen || (hybridUDP.activeGopID == gopID && pIndex >= hybridUDP.expectedPIndex
+                           && hybridUDP.pendingOrderedPackets[pIndex] == nil) else { return }
+            let retry: (UInt64) -> Void = { [weak channel] delayNs in
+                guard hybridUDP.nackTimers[frameID] == nil else { return }
+                let work = DispatchWorkItem { [weak channel] in
+                    hybridUDP.nackTimers.removeValue(forKey: frameID)
+                    guard channel != nil, !hybridUDP.downgradedToTCP else { return }
+                    sendNACKForFrame?(frameID, true, 10_000_000)
+                }
+                hybridUDP.nackTimers[frameID] = work
+                decoderQueue.asyncAfter(deadline: .now() + .nanoseconds(Int(delayNs)), execute: work)
+            }
             let nowNs = DispatchTime.now().uptimeNanoseconds
             // While a picture of several blocks keeps coming, only the gaps in it are asked for, and its end later.
             let stillArriving = hybridUDP.reassembler.isStillArriving(frameID: frameID, at: nowNs)
             if includeTail && stillArriving { scheduleTailNACK(frameID, 6) }
             let wholeFrame = includeTail && !stillArriving
-            guard hybridUDP.reassembler.canSendNACK(
-                frameID: frameID, at: nowNs, minIntervalNs: minIntervalNs,
-                maxAttempts: 2 * hybridUDP.reassembler.blockCount(frameID: frameID)
-            ) else { return }
-            let missing = hybridUDP.reassembler.missingDataIndicesForNACK(
+            guard let wait = hybridUDP.reassembler.waitBeforeNACK(frameID: frameID, at: nowNs, minIntervalNs: minIntervalNs) else { return }
+            guard wait == 0 else {
+                retry(wait)
+                return
+            }
+            // How many datagrams a picture has is known from its first one. Of one that did not come at all as many are
+            // asked for as fit in a request, and the Host sends those there are.
+            let missing = seen ? hybridUDP.reassembler.missingDataIndicesForNACK(
                 frameID: frameID, includeTail: wholeFrame, minReorderGap: wholeFrame ? 1 : 2
-            )
+            ) : Array(0..<UInt16(UDPMediaCodec.maxNACKIndices))
             guard !missing.isEmpty else { return }
             hybridUDP.reassembler.recordNACKSent(frameID: frameID, at: nowNs)
             self?.udpReceiverBox.sendNACK(frameID: frameID, missing: missing)
@@ -1157,16 +1194,7 @@ final class ViewerSession: ObservableObject {
                 guard let self, self.generation == generation, !self.terminating else { return }
                 self.udpNackSentCount += 1
             }
-            if hybridUDP.nackTimers[frameID] == nil {
-                let retry = DispatchWorkItem { [weak channel] in
-                    hybridUDP.nackTimers.removeValue(forKey: frameID)
-                    guard channel != nil, !hybridUDP.downgradedToTCP,
-                          hybridUDP.reassembler.hasPartial(frameID: frameID) else { return }
-                    sendNACKForFrame?(frameID, true, 10_000_000)
-                }
-                hybridUDP.nackTimers[frameID] = retry
-                decoderQueue.asyncAfter(deadline: .now() + .milliseconds(12), execute: retry)
-            }
+            retry(12_000_000)
         }
         let scheduleNACKTimers: (UInt64, Bool) -> Void = { [weak channel] frameID, isActiveOrKF in
             guard (hybridUDP.v2Caps & UDPMediaV2Control.capNACKRTX) != 0,
@@ -1320,27 +1348,7 @@ final class ViewerSession: ObservableObject {
                         self?.udpReceiverBox.sendAck(packet.timestampUs)
                         sendFeedback(.decoded(timestampUs: packet.timestampUs))
                     }
-                    for key in hybridUDP.pendingFutureGops.keys where key <= hybridUDP.retiredGopID || key < fragGopID {
-                        hybridUDP.pendingFutureGops.removeValue(forKey: key)
-                    }
-                    if let queued = hybridUDP.pendingFutureGops.removeValue(forKey: fragGopID) {
-                        var valid = queued.filter {
-                            $0.value.packet.timestampUs > hybridUDP.lastTCPKeyframeTs
-                                && $0.value.packet.timestampUs > hybridUDP.lastDecodedTs
-                        }
-                        if let first = valid.removeValue(forKey: 1) {
-                            for (idx, entry) in valid where idx >= 2 && idx <= 6 {
-                                hybridUDP.pendingOrderedPackets[idx] = entry
-                            }
-                            decodeOrderedUDPChain(first.packet, first.byteCount)
-                        } else if !valid.isEmpty {
-                            let ordered = valid.sorted(by: { $0.key < $1.key })
-                            for (idx, entry) in ordered.prefix(4) where idx <= 6 {
-                                hybridUDP.pendingOrderedPackets[idx] = entry
-                            }
-                            scheduleReorderTimer(fragGopID, 1)
-                        }
-                    }
+                    continueAfterKeyframe(fragGopID)
                 } catch {
                     enterAwaitingKeyframe(fragGopID, true)
                     DispatchQueue.main.async { [weak self] in
@@ -1354,7 +1362,7 @@ final class ViewerSession: ObservableObject {
             guard let packet = try? VideoPacket.decode(payload), !packet.isKeyframe else { return }
             if hybridUDP.tcpKeyframeOrdinal == 0 || fragGopID > hybridUDP.tcpKeyframeOrdinal || hybridUDP.awaitingKeyframe {
                 if hybridUDP.awaitingKeyframe && fragGopID <= hybridUDP.retiredGopID { return }
-                guard fragPIndex <= 6 else { return }
+                guard fragPIndex <= UInt32(VideoCreditWindow.mostUDPPictures) else { return }
                 for key in hybridUDP.pendingFutureGops.keys where key <= hybridUDP.retiredGopID || (hybridUDP.tcpKeyframeOrdinal > 0 && key < hybridUDP.tcpKeyframeOrdinal) {
                     hybridUDP.pendingFutureGops.removeValue(forKey: key)
                 }
@@ -1365,10 +1373,8 @@ final class ViewerSession: ObservableObject {
                     }
                 }
                 var bucket = hybridUDP.pendingFutureGops[fragGopID] ?? [:]
-                if bucket.count < 6 || bucket[fragPIndex] != nil {
-                    bucket[fragPIndex] = (packet, payload.count)
-                    hybridUDP.pendingFutureGops[fragGopID] = bucket
-                }
+                bucket[fragPIndex] = (packet, payload.count)
+                hybridUDP.pendingFutureGops[fragGopID] = bucket
                 return
             }
             guard hybridUDP.lastTCPKeyframeTs > 0, !hybridUDP.awaitingKeyframe,
@@ -1379,29 +1385,9 @@ final class ViewerSession: ObservableObject {
             let v2RTX = (hybridUDP.v2Caps & UDPMediaV2Control.capNACKRTX) != 0
             if let active = hybridUDP.activeGopID {
                 guard fragGopID == active else { return }
-            } else {
-                let maxPending = v2RTX ? 6 : 4
-                let directLimit: UInt32 = v2RTX ? 4 : 3
-                let partialLimit: UInt32 = v2RTX ? 6 : 5
-                if fragPIndex == 1 {
-                    hybridUDP.activeGopID = fragGopID
-                } else if hybridUDP.pendingOrderedPackets.count < maxPending &&
-                          (fragPIndex <= directLimit ||
-                           (fragPIndex <= partialLimit &&
-                            hybridUDP.reassembler.hasPartial(frameID: UDPMediaCodec.makeFrameID(gopID: fragGopID, pIndex: 1)))) {
-                    hybridUDP.activeGopID = fragGopID
-                    hybridUDP.pendingOrderedPackets[fragPIndex] = (packet, payload.count)
-                    scheduleReorderTimer(fragGopID, 1)
-                    return
-                } else {
-                    enterAwaitingKeyframe(fragGopID, false)
-                    DispatchQueue.main.async { [weak self] in
-                        guard let self, self.generation == generation, !self.terminating else { return }
-                        self.udpDroppedFrames += 1
-                        self.udpDropOOO += 1
-                    }
-                    return
-                }
+            } else {                                            // the first one after its keyframe
+                hybridUDP.activeGopID = fragGopID
+                hybridUDP.expectedPIndex = 1
             }
             if hybridUDP.awaitingRPI {
                 if (fragment.flags & UDPMediaCodec.flagRPI) != 0 {
@@ -1420,18 +1406,13 @@ final class ViewerSession: ObservableObject {
             }
             if fragPIndex < hybridUDP.expectedPIndex { return }
             if fragPIndex > hybridUDP.expectedPIndex {
+                let ahead = Int(fragPIndex - hybridUDP.expectedPIndex)
                 let expectedFrameID = UDPMediaCodec.makeFrameID(gopID: fragGopID, pIndex: hybridUDP.expectedPIndex)
-                let maxPending = v2RTX ? 6 : 4
-                let directDelta: UInt32 = v2RTX ? 4 : 2
-                let partialDelta: UInt32 = v2RTX ? 5 : 4
-                if hybridUDP.pendingOrderedPackets.count < maxPending &&
-                   (fragPIndex - hybridUDP.expectedPIndex <= directDelta ||
-                    (fragPIndex - hybridUDP.expectedPIndex <= partialDelta &&
-                     hybridUDP.reassembler.hasPartial(frameID: expectedFrameID))) {
+                let mayWait = v2RTX ? ahead < VideoCreditWindow.mostUDPPictures
+                    : hybridUDP.pendingOrderedPackets.count < 4
+                        && ahead <= (hybridUDP.reassembler.hasPartial(frameID: expectedFrameID) ? 4 : 2)
+                if mayWait {
                     hybridUDP.pendingOrderedPackets[fragPIndex] = (packet, payload.count)
-                    if v2RTX {
-                        sendNACKForFrame?(expectedFrameID, true, 8_000_000)
-                    }
                     scheduleReorderTimer(fragGopID, hybridUDP.expectedPIndex)
                     return
                 }
@@ -1570,6 +1551,7 @@ final class ViewerSession: ObservableObject {
                     let accepted = caps & UDPMediaV2Control.capAll
                     decoderQueue.async {
                         hybridUDP.v2Caps = accepted
+                        hybridUDP.reassembler.v2ExpiryNanoseconds = UDPMediaCodec.v2Expiry(caps: accepted)
                     }
                     DispatchQueue.main.async { [weak self] in
                         guard let self, self.generation == generation, !self.terminating else { return }
@@ -1866,37 +1848,7 @@ final class ViewerSession: ObservableObject {
                         sendFeedback(.decoded(timestampUs: packet.timestampUs))
                     }
                     complete(true)
-                    if packet.isKeyframe, !hybridUDP.downgradedToTCP {
-                        for key in hybridUDP.pendingFutureGops.keys where key <= hybridUDP.retiredGopID || key < hybridUDP.tcpKeyframeOrdinal {
-                            hybridUDP.pendingFutureGops.removeValue(forKey: key)
-                        }
-                        if let queued = hybridUDP.pendingFutureGops.removeValue(forKey: hybridUDP.tcpKeyframeOrdinal) {
-                            let nextGop = hybridUDP.tcpKeyframeOrdinal
-                            var valid = queued.filter {
-                                $0.value.packet.timestampUs > hybridUDP.lastTCPKeyframeTs
-                                    && $0.value.packet.timestampUs > hybridUDP.lastDecodedTs
-                            }
-                            if let first = valid.removeValue(forKey: 1) {
-                                hybridUDP.activeGopID = nextGop
-                                hybridUDP.expectedPIndex = 1
-                                for (idx, entry) in valid where idx >= 2 && idx <= 6 {
-                                    hybridUDP.pendingOrderedPackets[idx] = entry
-                                }
-                                decodeOrderedUDPChain(first.packet, first.byteCount)
-                            } else if !valid.isEmpty {
-                                let ordered = valid.sorted(by: { $0.key < $1.key })
-                                if ordered[0].key <= 3
-                                    || (ordered[0].key <= 5 && hybridUDP.reassembler.hasPartial(frameID: UDPMediaCodec.makeFrameID(gopID: nextGop, pIndex: 1))) {
-                                    hybridUDP.activeGopID = nextGop
-                                    hybridUDP.expectedPIndex = 1
-                                    for (idx, entry) in ordered.prefix(4) where idx <= 5 {
-                                        hybridUDP.pendingOrderedPackets[idx] = entry
-                                    }
-                                    scheduleReorderTimer(nextGop, 1)
-                                }
-                            }
-                        }
-                    }
+                    if packet.isKeyframe, !hybridUDP.downgradedToTCP { continueAfterKeyframe(hybridUDP.tcpKeyframeOrdinal) }
                     #if DEBUG && os(iOS)
                     response?.observe(pixels, completedAt: completed, decodeStartedAt: decodeStarted, packetTimestampUs: packet.timestampUs)
                     backspaceProbe?.observe(pixels, at: completed)
