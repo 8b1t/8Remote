@@ -1435,7 +1435,7 @@ func testTransportV2AndRSFEC() throws {
     try rejects("encoded out-of-range vsyncAdjUs") { _ = try HostTelemetryControl.sample(badVsyncSample).encode() }
 
     // Milestone 2 & 3: RPI + VSync Phase Lock capability bits, frameID=8/9 codecs, and FlagRPI wire round trip.
-    try expect(UDPMediaV2Control.capRPI == (1 << 3) && UDPMediaV2Control.capVSyncLock == (1 << 4) && UDPMediaV2Control.capAll == 0x001f, "unexpected capRPI/capVSyncLock/capAll")
+    try expect(UDPMediaV2Control.capRPI == (1 << 3) && UDPMediaV2Control.capVSyncLock == (1 << 4) && UDPMediaV2Control.capAll == 0x003f, "unexpected capRPI/capVSyncLock/capAll")
     let vsync60 = try UDPMediaCodec.encodeVSync(arrivalToVsyncUs: 4166, periodUs: 16667)
     try expect(vsync60.count == 8, "expected 8-byte VSync payload")
     let vsync60Dec = UDPMediaCodec.decodeVSync(vsync60)
@@ -1464,7 +1464,7 @@ func testTransportV2AndRSFEC() throws {
 }
 
 func testUDPMediaV2ParityAndPacing() throws {
-    try expect(UDPMediaV2Control.capMacHostBase == 0x0017, "macOS host cap mask must omit capRPI")
+    try expect(UDPMediaV2Control.capMacHostBase == 0x0037, "macOS host cap mask must omit capRPI")
     try expect((UDPMediaV2Control.capMacHostBase & UDPMediaV2Control.capRPI) == 0, "macOS host must not advertise RPI")
     try expect(UDPMediaCodec.v2ParityCount(dataShards: 0, isKeyframe: false, elevatedLoss: false) == 0, "0 shards parity")
     try expect(UDPMediaCodec.v2ParityCount(dataShards: 161, isKeyframe: true, elevatedLoss: false) == 0, "over max shards parity")
@@ -1490,6 +1490,109 @@ func testUDPMediaV2ParityAndPacing() throws {
         let batches = (total + plan.batchSize - 1) / plan.batchSize
         let totalSpread = UInt64(max(0, batches - 1)) * plan.gapNs
         try expect(totalSpread <= 4_000_000, "micro-pace spread exceeded 4 ms for \(total) datagrams: \(totalSpread)")
+    }
+    let fastest = UDPMediaCodec.v2MicroPacePlan(totalDatagrams: 255)
+    for total in [256, 356, 1_012, 2_131] {
+        let plan = UDPMediaCodec.v2MicroPacePlan(totalDatagrams: total)
+        try expect(plan == fastest, "\(total) datagrams go in batches of \(plan.batchSize) every \(plan.gapNs) ns, 255 in \(fastest.batchSize) every \(fastest.gapNs)")
+    }
+}
+
+/// `sendto` answers ENOBUFS when the queue in front of the radio is full, which passes. It must not end UDP.
+func testUDPFullQueue() throws {
+    let batch = (0..<22).map { Data([UInt8($0)]) }
+    var tried: [UInt8] = []
+    let started = DispatchTime.now().uptimeNanoseconds
+    try expect(UDPMediaHostSender.send(batch) { tried.append($0[0]); return ENOBUFS }, "a full queue ended UDP")
+    try expect(tried == [0] + Array(0..<22), "must wait for room once and then offer the rest: \(tried)")
+    try expect(DispatchTime.now().uptimeNanoseconds - started < 20_000_000, "a full queue held the sender up")
+    tried = []
+    try expect(UDPMediaHostSender.send(batch) { tried.append($0[0]); return tried.count == 5 ? ENOBUFS : 0 }, "one refusal ended UDP")
+    try expect(tried == [0, 1, 2, 3, 4, 4] + Array(5..<22), "what was refused must be offered again: \(tried)")
+    tried = []
+    try expect(!UDPMediaHostSender.send(batch) { tried.append($0[0]); return tried.count < 3 ? 0 : EBADF }, "a closed socket counts as working")
+    try expect(tried == [0, 1, 2], "went on with a closed socket")
+}
+
+/// A picture above 160 data shards (182 KB) is divided into blocks. Neighbouring datagrams belong to different ones.
+func testUDPLargePictures() throws {
+    let large = UDPMediaV2Control.capLargePictures
+    try expect(large == 1 << 5 && UDPMediaV2Control.capMacHostBase & large != 0 && UDPMediaV2Control.capAll & large != 0, "capLargePictures")
+    try expect(UDPMediaCodec.v2LargestPicture(caps: UDPMediaV2Control.capAll & ~large) == 182_080, "without the capability one block is the limit")
+    try expect(UDPMediaCodec.v2LargestPicture(caps: UDPMediaV2Control.capAll) == UDPMediaCodec.maximumFrameBytes, "with it every picture fits")
+
+    let secret = Data(repeating: 0x71, count: 32), sessionID = Data(repeating: 0x42, count: 16), size = UDPMediaCodec.v2PayloadBytes
+    var sealer = try UDPMediaCodec.Sealer(secret: secret, sessionID: sessionID, direction: .hostToViewer)
+    var opener = try UDPMediaCodec.Opener(secret: secret, sessionID: sessionID, direction: .hostToViewer, permitsParity: true)
+    func payload(_ bytes: Int, _ seed: Int) -> Data { Data((0..<bytes).map { UInt8(truncatingIfNeeded: ($0 &* 31) ^ ($0 >> 8) &+ seed) }) }
+    var next: UInt32 = 0
+    func number() -> UInt64 { next += 1; return UDPMediaCodec.makeFrameID(gopID: 3, pIndex: next) }
+
+    // 350,000 bytes are 308 data shards: two blocks of 154 with 24 spare shards each.
+    let picture = payload(350_000, 1)
+    let spare = UDPMediaCodec.v2ParityCount(dataShards: 154, isKeyframe: false, elevatedLoss: false)
+    func pieces(_ picture: Data, parity: Int) throws -> [UDPMediaCodec.Fragment] {
+        try sealer.sealV2(frameID: number(), payload: picture, parityCount: parity).map { try opener.open($0) }
+    }
+    let whole = try pieces(picture, parity: spare)
+    try expect(spare == 24 && whole.count == 308 + 2 * 24, "350,000 bytes in \(whole.count) datagrams with \(spare) spare ones a block")
+
+    // Nothing lost: it is complete with its last data shard and does not wait for the spare ones.
+    var assembly = UDPMediaCodec.Reassembler()
+    for (i, piece) in whole.prefix(308).enumerated() {
+        let out = try assembly.assemble(piece, at: 1_000_000 + UInt64(i))
+        try expect(i < 307 ? out == nil : out == picture, "picture after \(i + 1) of 308 data shards")
+    }
+    try expect(assembly.lastParityRecoveryFrameID == nil && assembly.partialFrameCount == 0, "nothing had to be repaired")
+
+    // 48 in one piece are 24 of each block, and the spare ones repair them. The last data shard, a short one, is among them.
+    for lost in [40..<88, 260..<308] {
+        let sent = try pieces(picture, parity: spare)
+        var out: Data?
+        for (i, piece) in sent.enumerated() where !lost.contains(i) {
+            out = try assembly.assemble(piece, at: 2_000_000 + UInt64(lost.lowerBound * 1_000 + i)) ?? out
+        }
+        try expect(out == picture && assembly.lastParityRecoveryFrameID == sent[0].frameID, "48 datagrams lost in one piece from \(lost.lowerBound)")
+    }
+
+    // One more, and only the block that misses 25 asks for them. One of those is enough.
+    let sent = try pieces(picture, parity: spare), id = sent[0].frameID
+    for (i, piece) in sent.enumerated() where !(40..<89).contains(i) {
+        try expect(try assembly.assemble(piece, at: 3_000_000 + UInt64(i)) == nil, "complete although 25 of one block are missing")
+    }
+    let missing = assembly.missingDataIndicesForNACK(frameID: id, includeTail: true)
+    try expect(missing == stride(from: 40, to: 89, by: 2).map(UInt16.init), "asks for \(missing)")
+    try expect(try assembly.assemble(sent[88], at: 3_100_000) == picture, "not complete after one was sent again")
+
+    // While datagrams keep coming, what has not come yet is not lost. A picture of one block is judged as before.
+    var slow = UDPMediaCodec.Reassembler()
+    let long = try pieces(picture, parity: spare), short = try pieces(payload(150_000, 2), parity: 0)
+    var clock: UInt64 = 10_000_000
+    for piece in long.prefix(300) {                              // 75 ms, more than the 64 of a picture of one block
+        clock += 250_000
+        _ = try slow.assemble(piece, at: clock)
+    }
+    try expect(slow.isStillArriving(frameID: long[0].frameID, at: clock + 3_000_000), "3 ms of quiet count as the end")
+    try expect(!slow.isStillArriving(frameID: long[0].frameID, at: clock + 5_000_000), "5 ms of quiet do not count as the end")
+    try expect(slow.hasPartial(frameID: long[0].frameID) && slow.expiredFrameCount == 0, "a large picture was given up while it was coming")
+    _ = try slow.assemble(short[0], at: clock)
+    try expect(!slow.isStillArriving(frameID: short[0].frameID, at: clock), "a picture of one block waits longer than before")
+    try slow.expire(at: clock + 64_000_000)
+    try expect(!slow.hasPartial(frameID: short[0].frameID) && !slow.hasPartial(frameID: long[0].frameID), "an incomplete picture is never given up")
+
+    // The largest there can be, and what must be refused.
+    let largest = try pieces(payload(UDPMediaCodec.maximumFrameBytes, 3), parity: 24)
+    try expect(largest.count == 1_843 + 12 * 24, "2 MB in \(largest.count) datagrams")
+    var out: Data?
+    for (i, piece) in largest.enumerated() where i % 11 != 4 && out == nil { out = try assembly.assemble(piece, at: 5_000_000 + UInt64(i)) }
+    try expect(out == payload(UDPMediaCodec.maximumFrameBytes, 3), "2 MB with every eleventh datagram lost")
+    try rejects("more than 2 MB") { _ = try UDPMediaCodec.prepareV2Shards(payload: Data(count: UDPMediaCodec.maximumFrameBytes + 1), parityCount: 0) }
+    try rejects("more spare shards than a block can have") { _ = try UDPMediaCodec.prepareV2Shards(payload: picture, parityCount: 102) }
+    let shard = Data(count: size)
+    for index in [356, 400] as [UInt16] {
+        try rejects("shard \(index) of 356") {
+            _ = try sealer.sealV2PreparedShard(frameID: id, index: index, dataCount: 308, parityCount: 24, flags: 0, totalBytes: 350_000, shard: shard)
+        }
     }
 }
 
@@ -1642,6 +1745,27 @@ func testCreditWindowLossTolerant() throws {
     try rejects("strict FIFO acknowledge still rejects out-of-order") {
         _ = try cw.acknowledge(timestampUs: 10000, at: 13_000_000)
     }
+}
+
+func testBytesOnTheWay() throws {
+    var window = VideoCreditWindow()
+    window.setUDPCapacity(8)
+    try expect(window.hasRoom(staged: 0), "a picture of any size may follow when nothing is on the way")
+    try window.sent(timestampUs: 1, at: 1, bytes: 450_000)
+    try expect(window.hasRoom(staged: 249_999), "less than the limit is on the way")
+    try expect(!window.hasRoom(staged: 250_000), "what is encoded and not sent yet counts too")
+    try window.sent(timestampUs: 2, at: 2, bytes: 250_000)
+    try expect(!window.hasRoom(staged: 0) && !window.isFull, "two pictures can be as much as may be on the way")
+    try window.sent(timestampUs: 3, at: 3, bytes: 2_000_000)
+    _ = try window.acknowledgeUpTo(timestampUs: 2, at: 4)
+    try expect(!window.hasRoom(staged: 0), "one very large picture is still on the way")
+    _ = try window.acknowledgeUpTo(timestampUs: 3, at: 5)
+    try expect(window.hasRoom(staged: 0), "everything was answered")
+    for i in 4...10 { try window.sent(timestampUs: UInt64(i), at: UInt64(i), bytes: 60_000) }
+    try expect(window.hasRoom(staged: 0), "ordinary pictures are held back only by their number")
+    try window.sent(timestampUs: 11, at: 11, bytes: 700_000)
+    window.clearOutstanding()
+    try expect(window.hasRoom(staged: 0), "nothing is on the way after a new start")
 }
 
 func testUDPMediaHostSenderLoopback() throws {
@@ -1797,6 +1921,33 @@ func testUDPMediaHostSenderLoopback() throws {
     let recovered = try pReasm.assemble(rtxFrag, at: pNow + 1_000)
     try expect(recovered == pPayload && pReasm.lastRTXRecoveryFrameID == pFID, "over-the-wire NACK/RTX recovery failed")
 
+    // A picture of more than one block goes only to a Viewer that asked for it. Its last shard, number 307, can be sent again.
+    var room: Int32 = 2 << 20
+    setsockopt(clientFd, SOL_SOCKET, SO_RCVBUF, &room, socklen_t(MemoryLayout<Int32>.size))
+    let bigPayload = Data((0..<350_000).map { UInt8(truncatingIfNeeded: ($0 &* 17) ^ ($0 >> 9)) })
+    sender.enableV2(caps: UDPMediaV2Control.capMacHostBase & ~UDPMediaV2Control.capLargePictures)
+    guard case .tooLarge = sender.sendFrameV2(gopID: 1, frameIndex: 2, rawPacket: bigPayload, isKeyframe: false) else {
+        throw TestFailure.expectation("sent a picture in blocks to a Viewer that did not ask for them")
+    }
+    sender.enableV2(caps: UDPMediaV2Control.capMacHostBase)
+    guard case .sent(let bigDg, _) = sender.sendFrameV2(gopID: 1, frameIndex: 2, rawPacket: bigPayload, isKeyframe: false) else {
+        throw TestFailure.expectation("sendFrameV2 refused 350,000 bytes")
+    }
+    let spare = UDPMediaCodec.v2ParityCount(dataShards: 154, isKeyframe: false, elevatedLoss: true)
+    try expect(bigDg == 308 + 2 * spare, "350,000 bytes in \(bigDg) datagrams")
+    var bigReasm = UDPMediaCodec.Reassembler(), bigAssembled: Data?
+    for number in 0..<bigDg {
+        guard let wire = recvOne(timeoutMs: 1000) else { throw TestFailure.expectation("missing datagram \(number) of \(bigDg)") }
+        let frag = try clientOpener.open(wire)
+        if frag.index >= 307 { continue }
+        bigAssembled = try bigReasm.assemble(frag, at: 4_000_000) ?? bigAssembled
+    }
+    let bigFID = UDPMediaCodec.makeFrameID(gopID: 1, pIndex: 2)
+    try expect(bigAssembled == nil && bigReasm.missingDataIndicesForNACK(frameID: bigFID, includeTail: true) == [307], "only shard 307 must be missing")
+    sendRaw(try clientSealer.seal(frameID: UDPMediaCodec.nackFrameID, payload: try UDPMediaCodec.encodeNACK(frameID: bigFID, missingIndices: [307]), addParity: false)[0])
+    guard let bigWire = recvOne(timeoutMs: 1000) else { throw TestFailure.expectation("shard 307 was not sent again") }
+    try expect(try bigReasm.assemble(try clientOpener.open(bigWire), at: 4_100_000) == bigPayload, "350,000 bytes differ after the repair")
+
     // 5. UDP ACK, VSync hint, and fail-closed input whitelist
     var ackBytes = Data(count: 8)
     let expectedAck: UInt64 = 42_000
@@ -1936,9 +2087,12 @@ var tests: [(String, () throws -> Void)] = [
     ("v1.8 UDP FEC, audio, and gamepad protocols", testV18ProtocolsAndUDPMediaCodec),
     ("Transport v2 (8RU2, 8RDG v2, RS-FEC, NACK/RTX)", testTransportV2AndRSFEC),
     ("UDP v2 parity schedule and micro-pacing", testUDPMediaV2ParityAndPacing),
+    ("UDP pictures of more than one block", testUDPLargePictures),
+    ("UDP goes on when the network queue is full", testUDPFullQueue),
     ("UDP RTX cache bounds and eviction", testUDPRTXCache),
     ("VSync PLL and 120->60 capture phase gate", testVSyncPLLAndPhaseGate),
     ("VideoCreditWindow loss-tolerant extensions", testCreditWindowLossTolerant),
+    ("Bytes on the way over UDP", testBytesOnTheWay),
     ("UDPMediaHostSender real loopback (FEC, NACK/RTX, ACK, VSync, input)", testUDPMediaHostSenderLoopback),
     ("Rust NEON RS-FEC bit-exact and fast", testRustRSFECBitExactAndFast),
 ]

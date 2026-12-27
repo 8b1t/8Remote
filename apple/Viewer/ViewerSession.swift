@@ -1124,14 +1124,31 @@ final class ViewerSession: ObservableObject {
             }
         }
         var sendNACKForFrame: ((UInt64, Bool, UInt64) -> Void)?
+        let scheduleTailNACK: (UInt64, Int) -> Void = { [weak channel] frameID, delayMs in
+            guard hybridUDP.tailNackTimers[frameID] == nil else { return }
+            let work = DispatchWorkItem { [weak channel] in
+                hybridUDP.tailNackTimers.removeValue(forKey: frameID)
+                guard channel != nil, !hybridUDP.downgradedToTCP else { return }
+                sendNACKForFrame?(frameID, true, 8_000_000)
+            }
+            hybridUDP.tailNackTimers[frameID] = work
+            decoderQueue.asyncAfter(deadline: .now() + .milliseconds(delayMs), execute: work)
+        }
         sendNACKForFrame = { [weak self, weak channel] frameID, includeTail, minIntervalNs in
             guard channel != nil, !hybridUDP.downgradedToTCP,
                   (hybridUDP.v2Caps & UDPMediaV2Control.capNACKRTX) != 0,
                   hybridUDP.reassembler.hasPartial(frameID: frameID) else { return }
             let nowNs = DispatchTime.now().uptimeNanoseconds
-            guard hybridUDP.reassembler.canSendNACK(frameID: frameID, at: nowNs, minIntervalNs: minIntervalNs, maxAttempts: 2) else { return }
+            // While a picture of several blocks keeps coming, only the gaps in it are asked for, and its end later.
+            let stillArriving = hybridUDP.reassembler.isStillArriving(frameID: frameID, at: nowNs)
+            if includeTail && stillArriving { scheduleTailNACK(frameID, 6) }
+            let wholeFrame = includeTail && !stillArriving
+            guard hybridUDP.reassembler.canSendNACK(
+                frameID: frameID, at: nowNs, minIntervalNs: minIntervalNs,
+                maxAttempts: 2 * hybridUDP.reassembler.blockCount(frameID: frameID)
+            ) else { return }
             let missing = hybridUDP.reassembler.missingDataIndicesForNACK(
-                frameID: frameID, includeTail: includeTail, minReorderGap: includeTail ? 1 : 2
+                frameID: frameID, includeTail: wholeFrame, minReorderGap: wholeFrame ? 1 : 2
             )
             guard !missing.isEmpty else { return }
             hybridUDP.reassembler.recordNACKSent(frameID: frameID, at: nowNs)
@@ -1154,8 +1171,8 @@ final class ViewerSession: ObservableObject {
         let scheduleNACKTimers: (UInt64, Bool) -> Void = { [weak channel] frameID, isActiveOrKF in
             guard (hybridUDP.v2Caps & UDPMediaV2Control.capNACKRTX) != 0,
                   hybridUDP.reassembler.hasPartial(frameID: frameID) else { return }
-            if !hybridUDP.reassembler.missingDataIndicesForNACK(frameID: frameID, includeTail: false, minReorderGap: 2).isEmpty,
-               hybridUDP.nackTimers[frameID] == nil {
+            if hybridUDP.nackTimers[frameID] == nil,
+               !hybridUDP.reassembler.missingDataIndicesForNACK(frameID: frameID, includeTail: false, minReorderGap: 2).isEmpty {
                 let work = DispatchWorkItem { [weak channel] in
                     hybridUDP.nackTimers.removeValue(forKey: frameID)
                     guard channel != nil, !hybridUDP.downgradedToTCP else { return }
@@ -1166,18 +1183,13 @@ final class ViewerSession: ObservableObject {
             }
             if isActiveOrKF, hybridUDP.tailNackTimers[frameID] == nil {
                 let shardCount = hybridUDP.reassembler.partialDataCount(frameID: frameID) ?? 16
-                let tailDelayMs = min(18, max(9, 6 + shardCount / 8))
-                let work = DispatchWorkItem { [weak channel] in
-                    hybridUDP.tailNackTimers.removeValue(forKey: frameID)
-                    guard channel != nil, !hybridUDP.downgradedToTCP else { return }
-                    sendNACKForFrame?(frameID, true, 8_000_000)
-                }
-                hybridUDP.tailNackTimers[frameID] = work
-                decoderQueue.asyncAfter(deadline: .now() + .milliseconds(tailDelayMs), execute: work)
+                scheduleTailNACK(frameID, min(18, max(9, 6 + shardCount / 8)))
             }
         }
         let handleUDPFragment: (UDPMediaCodec.Fragment) -> Void = { [weak self, weak renderer] fragment in
-            guard renderer != nil, !hybridUDP.downgradedToTCP else { return }
+            guard renderer != nil, !hybridUDP.downgradedToTCP,
+                  fragment.version != 2 || fragment.totalBytes <= UDPMediaCodec.v2LargestPicture(caps: hybridUDP.v2Caps)
+            else { return }
             hybridUDP.hasReceivedUDP = true
             let (fragGopID, fragPIndex) = UDPMediaCodec.splitFrameID(fragment.frameID)
             let isUDPKeyframe = (fragPIndex == 0 && (fragment.flags & UDPMediaCodec.flagKeyframe) != 0

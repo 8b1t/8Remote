@@ -1100,6 +1100,10 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
     /// For a device that is not heard, and for a TCP keyframe: TCP repeats it, and a second one would only wait behind it.
     private static let udpLongStallMilliseconds = 3_000.0
     private static let udpUnansweredLimitNanoseconds: UInt64 = 9_000_000_000
+    /// When a picture of more than one block last went over UDP, and until when such pictures go over TCP because one
+    /// did not arrive.
+    private var udpLargePictureSentNs: UInt64 = 0
+    private var udpLargePicturesOverTCPUntilNs: UInt64 = 0
     private var telemetrySeq: UInt32 = 0
     private var winEncMaxMs = 0.0
     private var winCreditWaitMaxMs = 0.0
@@ -1906,6 +1910,7 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
             guard !self.stopped, !self.failed else { return }
             self.udpSender?.markLossEvent()
             let now = DispatchTime.now().uptimeNanoseconds
+            self.pictureLostLocked(at: now)
             if self.sendingKeyframe || self.forceKeyframe || self.encodedFrames.contains(where: { $0.packet.isKeyframe }) {
                 return
             }
@@ -1930,6 +1935,15 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
             self.drainEncodedCallbacks()
             self.pump()
         }
+    }
+
+    /// A link that did not carry a picture of several blocks would lose the next one too, and each costs a keyframe.
+    /// TCP is slower but gets it there.
+    private func pictureLostLocked(at now: UInt64) {
+        guard udpLargePictureSentNs > 0, now < udpLargePictureSentNs + 500_000_000 else { return }
+        udpLargePictureSentNs = 0
+        udpLargePicturesOverTCPUntilNs = now + 10_000_000_000
+        Self.latencyLogger.notice("udpMedia=largePicturesOverTCP")
     }
 
     func disableUDPMediaFromPeer() {
@@ -2491,7 +2505,8 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
         case .accepting:
             return
         case .active:
-            if creditWindow.isFull {
+            if creditWindow.isFull || (udpLossTolerant
+                && !creditWindow.hasRoom(staged: encodedFrames.reduce(0) { $0 + $1.packet.avcc.count })) {
                 if creditWaitStartedNs == 0 {
                     creditWaitStartedNs = DispatchTime.now().uptimeNanoseconds
                 }
@@ -2774,7 +2789,7 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
         winMaxFrameBytes = max(winMaxFrameBytes, UInt32(clamping: payload.count))
         if feedbackState == .active {
             do {
-                try creditWindow.sent(timestampUs: timestamp, at: sendStarted)
+                try creditWindow.sent(timestampUs: timestamp, at: sendStarted, bytes: payload.count)
             } catch {
                 failTransport("Could not reserve video credit")
                 return
@@ -2871,9 +2886,11 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
             return
         }
         let useV2 = udpV2Caps != 0
-        let maxUDPBytes = UDPMediaCodec.v2MaxDataShards * UDPMediaCodec.v2PayloadBytes
-        if udpEnabled, udpGopID > 0, !useV2 || payload.count <= maxUDPBytes,
-           let sender = udpSender, sender.isConfirmed {
+        let large = useV2 && payload.count > UDPMediaCodec.v2LargestPicture(caps: 0)
+        let fitsUDP = !large || (sendStarted >= udpLargePicturesOverTCPUntilNs
+                                 && payload.count <= UDPMediaCodec.v2LargestPicture(caps: udpV2Caps))
+        if udpEnabled, udpGopID > 0, fitsUDP, let sender = udpSender, sender.isConfirmed {
+            if large { udpLargePictureSentNs = sendStarted }
             udpPIndex = udpPIndex == UInt32.max ? 1 : udpPIndex &+ 1
             let gop = udpGopID
             let pIdx = udpPIndex
@@ -3127,6 +3144,7 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
             downgradeUDPToTCPLocked(notifyPeer: true)
             return
         }
+        pictureLostLocked(at: now)
         clearedAckTimestamp = max(clearedAckTimestamp, lastSentTimestamp)
         creditWindow.clearOutstanding()
         clearUDPKeyFrameDrainLocked()
