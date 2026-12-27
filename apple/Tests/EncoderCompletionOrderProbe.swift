@@ -47,6 +47,19 @@ struct EncoderCompletionOrderProbe {
         first.drainEncodedCallbacks()
         precondition(first.forceKeyframe && !first.invalidatingEncodes && first.pumpCalls == 1)
 
+        // On a still screen a wanted keyframe is made from the last picture. If the encoder refuses that picture,
+        // it must not be given the same one again and again.
+        let refused = CompletionHarness()
+        refused.forceKeyframe = true
+        refused.onPump = {
+            guard refused.lastRawFrame != nil, refused.pumpCalls < 50 else { return }
+            refused.pendingEncodes.append(50)
+            refused.completedEncodes[50] = { refused.discardDroppedEncode(50) }
+            refused.drainEncodedCallbacks()
+        }
+        refused.pump()
+        precondition(refused.pumpCalls == 2 && refused.forceKeyframe, "A refused picture was encoded \(refused.pumpCalls - 1) times")
+
         for stop in [true, false] {
             let retired = CompletionHarness()
             retired.pendingEncodes = [30, 31]

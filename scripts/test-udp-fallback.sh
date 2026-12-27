@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 # When UDP stops being used, the Mac Host must go on over TCP and must not offer UDP again until the device
 # asks. An offer the device did not ask for finds it still on TCP: it throws the UDP pictures away and the
-# picture freezes for good. Runs the Host's real capture, encoder and UDP sender with their own synthetic
-# picture (nothing on the screen is captured) against a device simulated on this Mac.
+# picture freezes for good.
+# When the whole link only falls silent for a moment, as Wi-Fi does while AirDrop or Universal Control uses the
+# radio, the Host must stay on UDP and the picture must be back soon after the link is.
+# Runs the Host's real capture, encoder and UDP sender with their own synthetic picture (nothing on the screen
+# is captured) against a device simulated on this Mac.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 build_dir="$PWD/.build/udp-fallback"
@@ -32,16 +35,35 @@ final class Device: @unchecked Sendable {
     var fd: Int32 = -1
     var acknowledges = false, onTCP = false, active = false
     var offers = 0, disables = 0, keyframes = 0, overTCP = 0, overUDP = 0
+    /// The radio is away: nothing arrives and nothing can be sent. TCP keeps what came and delivers it afterwards.
+    var silent = false { didSet { if !silent { let held = held; self.held = []; held.forEach(received) } } }
+    private var held: [Data] = []
+    private var next: UInt32 = 1, oldGOP: UInt32 = 0, broken = false
+    private(set) var shownAt = DispatchTime.now()
 
     func ask() {
         onTCP = false
         capture.enableUDPMedia(secret: secret, expectedPeer: .ipv4([127, 0, 0, 1]), preferredPort: 0)
     }
 
+    /// A picture can be shown only after the one before it; when one is missing only a keyframe helps.
+    func show(gop: UInt32, index: UInt32, keyframe: Bool) {
+        if keyframe {
+            next = 1; broken = false; oldGOP = index == 0 && gop > 0 ? gop - 1 : max(oldGOP, currentGOP)
+        } else {
+            guard gop > oldGOP, !broken, index >= next else { return }
+            guard index == next else { broken = true; capture.requestUDPKeyframe(); return }
+            next += 1; currentGOP = gop
+        }
+        shownAt = .now()
+    }
+    private var currentGOP: UInt32 = 0
+
     func received(_ data: Data) {
+        if silent { held.append(data); return }
         guard let packet = try? VideoPacket.decode(data) else { fail("undecodable picture") }
         overTCP += 1
-        if packet.isKeyframe { keyframes += 1 }
+        if packet.isKeyframe { keyframes += 1; show(gop: 0, index: 0, keyframe: true) } else if onTCP { shownAt = .now() }
         if acknowledges {
             queue.asyncAfter(deadline: .now() + .milliseconds(5)) { self.capture.acknowledgeDecodedFrame(timestampUs: packet.timestampUs) }
         }
@@ -80,6 +102,18 @@ final class Device: @unchecked Sendable {
             }
         }
         reply(UDPMediaCodec.probeFrameID, session)
+        let replies = NSLock()
+        var last: UInt64 = 0
+        func acknowledge(_ timestamp: UInt64? = nil) {
+            replies.withLock {
+                last = timestamp ?? last
+                var stamp = last.bigEndian
+                if last > 0, !queue.sync(execute: { silent || self.fd != fd }) { reply(UDPMediaCodec.ackFrameID, Data(bytes: &stamp, count: 8)) }
+            }
+        }
+        Thread.detachNewThread {
+            while self.queue.sync(execute: { self.fd == fd }) { acknowledge(); usleep(80_000) }
+        }
         Thread.detachNewThread {
             var reassembler = UDPMediaCodec.Reassembler()
             var buffer = [UInt8](repeating: 0, count: 2048)
@@ -87,15 +121,25 @@ final class Device: @unchecked Sendable {
                 let count = recv(fd, &buffer, buffer.count, 0)
                 guard count > 0 else { return }
                 guard let fragment = try? opener.open(Data(buffer[0..<count])),
-                      !self.queue.sync(execute: { self.onTCP }),
+                      !self.queue.sync(execute: { self.onTCP || self.silent }),
                       let whole = try? reassembler.assemble(fragment, at: DispatchTime.now().uptimeNanoseconds),
                       let packet = try? VideoPacket.decode(whole) else { continue }
-                self.queue.sync { self.overUDP += 1 }
-                var stamp = packet.timestampUs.bigEndian
-                reply(UDPMediaCodec.ackFrameID, Data(bytes: &stamp, count: 8))
+                let (gop, index) = UDPMediaCodec.splitFrameID(fragment.frameID)
+                self.queue.sync { self.overUDP += 1; self.show(gop: gop, index: index, keyframe: packet.isKeyframe) }
+                acknowledge(packet.timestampUs)
             }
         }
     }
+}
+
+/// Ends the silence and measures how long the picture then still stands.
+func comesBack(after what: String) async {
+    let back = device.queue.sync { () -> DispatchTime in device.silent = false; return .now() }
+    await wait(8, for: "picture after \(what)") { device.shownAt > back }
+    let ms = device.queue.sync { Double(device.shownAt.uptimeNanoseconds - back.uptimeNanoseconds) / 1e6 }
+    if device.queue.sync(execute: { device.disables }) > 0 { fail("the Host left UDP because of \(what)") }
+    if ms > 600 { fail("the picture stood for another \(Int(ms)) ms after \(what)") }
+    print("\(scenario): the picture is back \(Int(ms)) ms after \(what), still over UDP")
 }
 
 let display = class_createInstance(SCDisplay.self, 0) as! SCDisplay
@@ -124,6 +168,27 @@ Task { @MainActor in
     case "path-dies":                                           // UDP goes silent and only the Host notices
         device.queue.sync { device.closeSocket() }
         await wait(16, for: "return to TCP by the Host") { device.disables > 0 }
+    case "short-silence":                                       // the whole link is gone for a moment, then back
+        for seconds in [0.45, 0.45, 2.2] {
+            device.queue.sync { device.silent = true }
+            try await Task.sleep(nanoseconds: UInt64(seconds * 1e9))
+            await comesBack(after: "\(seconds) s of silence")
+            try await Task.sleep(nanoseconds: 700_000_000)
+        }
+        capture.stop()
+        exit(0)
+    case "last-picture-lost":                                   // the screen stops moving while the link is gone
+        guard let timer = Mirror(reflecting: capture).children.first(where: { $0.label == "syntheticTimer" })
+            .flatMap({ $0.value as? DispatchSourceTimer }) else { fail("no picture source to stop") }
+        device.queue.sync { device.silent = true }
+        try await Task.sleep(nanoseconds: 50_000_000)
+        timer.suspend()
+        try await Task.sleep(nanoseconds: 50_000_000)
+        await comesBack(after: "a loss on a screen that no longer moves")
+        capture.stop()
+        timer.resume()
+        try? await Task.sleep(nanoseconds: 200_000_000)
+        exit(0)
     default: fail("unknown scenario")
     }
     let before = device.queue.sync { (offers: device.offers, tcp: device.overTCP, keyframes: device.keyframes) }
@@ -152,9 +217,10 @@ xcrun swiftc -D DEBUG -Onone -wmo -num-threads "$(sysctl -n hw.ncpu)" -swift-ver
     apple/Shared/*.swift apple/MacHost/HostCapture.swift apple/MacHost/HostInput.swift \
     apple/MacHost/HostSession.swift apple/MacHost/HostVideoEncoder.swift "$build_dir/main.swift" \
     target/release/libeightremote_core.a -o "$build_dir/probe"
-"$build_dir/probe" device-leaves & leaves=$!
-"$build_dir/probe" path-dies & dies=$!
+pids=()
+for scenario in device-leaves path-dies short-silence last-picture-lost; do
+    "$build_dir/probe" "$scenario" & pids+=($!)
+done
 failed=0
-wait "$leaves" || failed=1
-wait "$dies" || failed=1
+for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
 exit "$failed"

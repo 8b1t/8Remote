@@ -850,7 +850,7 @@ final class ViewerSession: ObservableObject {
                 hybridUDP.rpiRecoveryWindowFrames = 0
                 if enabled {
                     hybridUDP.downgradedToTCP = false
-                    hybridUDP.consecutiveUDPFailures = 0
+                    hybridUDP.keyframeRequests = UDPKeyframeRequests()
                     hybridUDP.decodedUDPFrames = 0
                     hybridUDP.pendingOrderedPackets.removeAll()
                     hybridUDP.pendingFutureGops.removeAll()
@@ -914,16 +914,20 @@ final class ViewerSession: ObservableObject {
             hybridUDP.keyframeRetryWork?.cancel()
             hybridUDP.keyframeRetryWork = nil
             hybridUDP.lastKeyframeReqNs = nowNs
-            hybridUDP.consecutiveUDPFailures += 1
-            if hybridUDP.consecutiveUDPFailures >= 8 {
+            switch hybridUDP.keyframeRequests.next() {
+            case .giveUp:
                 downgradeUDPToTCP()
                 return
-            }
-            if let req = try? UDPMediaControl.keyframeRequest.encode() {
-                channel?.send(.status(req))
-                DispatchQueue.main.async { [weak self] in
-                    guard let self, self.generation == generation, !self.terminating else { return }
-                    self.udpKeyframeReqCount += 1
+            case .wait:
+                break
+            case .send:
+                if let req = try? UDPMediaControl.keyframeRequest.encode() {
+                    channel?.send(.status(req))
+                    channel?.send(.ping(UDPKeyframeRequests.ping))
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.generation == generation, !self.terminating else { return }
+                        self.udpKeyframeReqCount += 1
+                    }
                 }
             }
             let safety = DispatchWorkItem { [weak channel] in
@@ -1078,9 +1082,10 @@ final class ViewerSession: ObservableObject {
                         hybridUDP.rpiRecoveryWindowFrames -= 1
                     }
                     let completed = DispatchTime.now().uptimeNanoseconds
-                    _ = renderer.recordDecodeDuration(startedAt: started, completedAt: completed, packetTimestampUs: current.packet.timestampUs, generation: generation)
+                    _ = renderer.recordDecodeDuration(startedAt: started, completedAt: completed, packetTimestampUs: current.packet.timestampUs,
+                                                      dueSince: hybridUDP.pictureDue(), generation: generation)
                     maybeSendVSyncHint()
-                    hybridUDP.consecutiveUDPFailures = 0
+                    hybridUDP.keyframeRequests.pictureDecoded()
                     hybridUDP.decodedUDPFrames += 1
                     if hybridUDP.decodedUDPFrames == 60 {
                         DispatchQueue.main.async { [weak self] in
@@ -1183,6 +1188,10 @@ final class ViewerSession: ObservableObject {
                 return
             }
             let nowNs = DispatchTime.now().uptimeNanoseconds
+            // What still comes of a picture already shown does not announce the next one.
+            if hybridUDP.dueSinceNs == 0, fragGopID != hybridUDP.activeGopID || fragPIndex >= hybridUDP.expectedPIndex {
+                hybridUDP.dueSinceNs = nowNs
+            }
             let prevExpired = hybridUDP.reassembler.expiredFrameCount
             let assembled: Data?
             do {
@@ -1283,10 +1292,11 @@ final class ViewerSession: ObservableObject {
                 do {
                     try decoder.decode(packet)
                     hybridUDP.lastDecodedTs = packet.timestampUs
-                    hybridUDP.consecutiveUDPFailures = 0
+                    hybridUDP.keyframeRequests.pictureDecoded()
                     hybridUDP.decodedUDPFrames += 1
                     let completed = DispatchTime.now().uptimeNanoseconds
-                    _ = renderer.recordDecodeDuration(startedAt: started, completedAt: completed, packetTimestampUs: packet.timestampUs, generation: generation)
+                    _ = renderer.recordDecodeDuration(startedAt: started, completedAt: completed, packetTimestampUs: packet.timestampUs,
+                                                      dueSince: hybridUDP.pictureDue(), generation: generation)
                     maybeSendVSyncHint()
                     let observedCodec = packet.codec
                     DispatchQueue.main.async { [weak self] in
@@ -1437,6 +1447,10 @@ final class ViewerSession: ObservableObject {
                 return
             }
             #endif
+            if case .pong(UDPKeyframeRequests.ping) = message {
+                decoderQueue.async { hybridUDP.keyframeRequests.hostHasIt() }
+                return
+            }
             #if os(iOS)
             if case .pong(let token) = message, token.count == 12,
                token.starts(with: Self.backspaceReceiptPrefix) {
@@ -1821,7 +1835,8 @@ final class ViewerSession: ObservableObject {
                     hybridUDP.lastDecodedTs = packet.timestampUs
                     hybridUDP.consecutiveTCPDecodeErrors = 0
                     let completed = DispatchTime.now().uptimeNanoseconds
-                    guard renderer.recordDecodeDuration(startedAt: started, completedAt: completed, packetTimestampUs: packet.timestampUs, generation: generation) else {
+                    guard renderer.recordDecodeDuration(startedAt: started, completedAt: completed, packetTimestampUs: packet.timestampUs,
+                                                        dueSince: hybridUDP.pictureDue(), generation: generation) else {
                         complete(false)
                         return
                     }
@@ -4790,7 +4805,9 @@ private struct HybridUDPDecodeState {
     var lastKeyframeReqNs: UInt64 = 0
     var lastRPISentNs: UInt64 = 0
     var lastVsyncHintNs: UInt64 = 0
-    var consecutiveUDPFailures = 0
+    var keyframeRequests = UDPKeyframeRequests()
+    /// When the first sign of a picture not yet shown came.
+    var dueSinceNs: UInt64 = 0
     var consecutiveTCPDecodeErrors = 0
     var pendingOrderedPackets: [UInt32: (packet: VideoPacket, byteCount: Int)] = [:]
     var pendingFutureGops: [UInt32: [UInt32: (packet: VideoPacket, byteCount: Int)]] = [:]
@@ -4805,6 +4822,32 @@ private struct HybridUDPDecodeState {
     var rpiFallbackWork: DispatchWorkItem?
     var nackTimers: [UInt64: DispatchWorkItem] = [:]
     var tailNackTimers: [UInt64: DispatchWorkItem] = [:]
+
+    mutating func pictureDue() -> UInt64 {
+        defer { dueSinceNs = 0 }
+        return dueSinceNs
+    }
+}
+
+/// Decides when UDP is given up because no keyframe comes. Every request is followed by a ping on the same ordered
+/// connection, and only its pong proves that the Host has the request. While the radio is away no pong comes:
+/// nothing is counted against UDP, and no second request is queued behind the first.
+private struct UDPKeyframeRequests {
+    enum Step { case send, wait, giveUp }
+    static let ping = Data("8RKF".utf8)
+    private var unanswered = 0
+    private var onTheWay = false
+
+    mutating func next() -> Step {
+        if onTheWay { return .wait }
+        if unanswered == 7 { return .giveUp }
+        unanswered += 1
+        onTheWay = true
+        return .send
+    }
+
+    mutating func hostHasIt() { onTheWay = false }
+    mutating func pictureDecoded() { unanswered = 0 }
 }
 
 private final class ViewerAudioPlayer {
@@ -4960,6 +5003,8 @@ private final class UDPMediaReceiver {
     private let onRTT: ((Double) -> Void)?
     private let onAudio: ((Data) -> Void)?
     private var pingTimer: DispatchSourceTimer?
+    private var awakeTimer: DispatchSourceTimer?
+    private var lastAck: UInt64 = 0
     private let stoppedBox = AtomicBoolBox(false)
 
     init(host: String, port: UInt16, secret: Data, sessionID: Data,
@@ -4994,6 +5039,7 @@ private final class UDPMediaReceiver {
                         guard let self, !self.stoppedBox.value else { return }
                         self.sendProbes(remaining: 5)
                         self.startPingLoop()
+                        self.keepRadioAwake()
                     }
                 }
             }
@@ -5025,9 +5071,8 @@ private final class UDPMediaReceiver {
         timer.resume()
     }
 
-    private func sendPing() {
+    private func sendPing(_ nowNs: UInt64 = DispatchTime.now().uptimeNanoseconds) {
         guard !stoppedBox.value else { return }
-        let nowNs = DispatchTime.now().uptimeNanoseconds
         var payload = Data(count: 8)
         for i in 0..<8 {
             payload[i] = UInt8((nowNs >> UInt64((7 - i) * 8)) & 0xff)
@@ -5100,15 +5145,38 @@ private final class UDPMediaReceiver {
         guard timestampUs > 0 else { return }
         sendQueue.async { [weak self] in
             guard let self, !self.stoppedBox.value else { return }
-            var payload = Data(count: 8)
-            for i in 0..<8 {
-                payload[i] = UInt8((timestampUs >> UInt64((7 - i) * 8)) & 0xff)
-            }
-            if let datagrams = try? self.sealer.seal(frameID: UDPMediaCodec.ackFrameID, payload: payload, addParity: false),
-               let wire = datagrams.first {
-                self.connection.send(content: wire, completion: .contentProcessed { _ in })
-            }
+            self.lastAck = timestampUs
+            self.awakeTimer?.schedule(deadline: .now() + .milliseconds(80), repeating: .milliseconds(80), leeway: .milliseconds(10))
+            self.sendLastAck()
         }
+    }
+
+    private func sendLastAck() {
+        guard !stoppedBox.value, lastAck > 0 else { return }
+        var payload = Data(count: 8)
+        for i in 0..<8 {
+            payload[i] = UInt8((lastAck >> UInt64((7 - i) * 8)) & 0xff)
+        }
+        if let datagrams = try? sealer.seal(frameID: UDPMediaCodec.ackFrameID, payload: payload, addParity: false),
+           let wire = datagrams.first {
+            connection.send(content: wire, completion: .contentProcessed { _ in })
+        }
+    }
+
+    /// A Wi-Fi radio dozes 0.2 s after its last packet, and the next picture then waits for it up to 0.1 s. While
+    /// the screen stands still a ping, which the Host answers, keeps the radio awake; 0 is no time, so the answer is
+    /// not taken for a round trip. The last acknowledgement goes with it: the first one may have been lost, and it
+    /// tells the Host that this device is there.
+    private func keepRadioAwake() {
+        guard awakeTimer == nil else { return }
+        let timer = DispatchSource.makeTimerSource(queue: sendQueue)
+        timer.schedule(deadline: .now() + .milliseconds(80), repeating: .milliseconds(80), leeway: .milliseconds(10))
+        timer.setEventHandler { [weak self] in
+            self?.sendLastAck()
+            self?.sendPing(0)
+        }
+        awakeTimer = timer
+        timer.resume()
     }
 
     func sendNACK(frameID: UInt64, missing: [UInt16]) {
@@ -5152,6 +5220,8 @@ private final class UDPMediaReceiver {
             guard let self else { return }
             self.pingTimer?.cancel()
             self.pingTimer = nil
+            self.awakeTimer?.cancel()
+            self.awakeTimer = nil
         }
         receiveQueue.async { [weak self] in
             self?.connection.cancel()
@@ -5317,6 +5387,8 @@ private final class LivePipelineRecorder: @unchecked Sendable {
         let srcGapMaxMs: Double
         let transitMaxMs: Double
         let g40: UInt64
+        let lateMaxMs: Double
+        let late40: UInt64
         let pingMs: Double
         let udp: Bool
         let route: String
@@ -5436,6 +5508,8 @@ private final class LivePipelineRecorder: @unchecked Sendable {
             srcGapMaxMs: Self.round1(rates.maximumSourceGapMs),
             transitMaxMs: Self.round1(rates.maximumTransitDeltaMs),
             g40: rates.decodeGapsOver40Ms,
+            lateMaxMs: Self.round1(rates.maximumLateMs),
+            late40: rates.latePicturesOver40Ms,
             pingMs: Self.round1(pingMs),
             udp: udp,
             route: route,

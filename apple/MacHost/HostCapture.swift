@@ -1089,7 +1089,17 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
     private var lastSentTimestamp: UInt64 = 0
     private var clearedAckTimestamp: UInt64 = 0
     private var lastAckedTimestamp: UInt64 = 0
-    private var udpStaleAckRecoveries = 0
+    /// Since when the device has answered nothing that was sent over UDP, and the timer that notices it.
+    private var udpUnansweredSinceNs: UInt64 = 0
+    private var udpStallTimer: DispatchSourceTimer?
+    /// When the device was last heard over UDP, and since when without a break.
+    private var udpHeardNs: UInt64 = 0
+    private var udpHeardSinceNs: UInt64 = 0
+    /// Far above a normal answer (10–130 ms), and the same as the Windows Host.
+    private static let udpStallMilliseconds = 400.0
+    /// For a device that is not heard, and for a TCP keyframe: TCP repeats it, and a second one would only wait behind it.
+    private static let udpLongStallMilliseconds = 3_000.0
+    private static let udpUnansweredLimitNanoseconds: UInt64 = 9_000_000_000
     private var telemetrySeq: UInt32 = 0
     private var winEncMaxMs = 0.0
     private var winCreditWaitMaxMs = 0.0
@@ -1182,6 +1192,8 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
     private var encodedFrames: [EncodedFrame] = []
     private var encodedFrame: EncodedFrame? { encodedFrames.first }
     private var newestRawFrame: RawFrame?
+    /// The picture last given to the encoder. A still screen delivers no new one to make a wanted keyframe from.
+    private var lastRawFrame: RawFrame?
     private var lastTimestamp: UInt64?
     private var forceKeyframe = true
     private let displayBounds: CGRect
@@ -1664,7 +1676,7 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
             self.udpLossTolerant = false
             self.udpLastKeyframeSentNs = 0
             self.lastAckedTimestamp = 0
-            self.udpStaleAckRecoveries = 0
+            self.udpUnansweredSinceNs = 0
             self.clearUDPKeyFrameDrainLocked()
             self.highRateVSyncCaptureApplied = false
             self.capturePhaseGate.active = false
@@ -1694,6 +1706,7 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
             self.markerTrace?.publish()
             #endif
             self.newestRawFrame = nil
+            self.lastRawFrame = nil
             self.encodedFrames.removeAll()
             self.pendingEncodes.removeAll()
             self.completedEncodes.removeAll()
@@ -1999,7 +2012,7 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
         udpLossTolerant = false
         udpPeerPort = 0
         sendingKeyframe = false
-        udpStaleAckRecoveries = 0
+        udpUnansweredSinceNs = 0
         clearUDPKeyFrameDrainLocked()
         if lastSentTimestamp > clearedAckTimestamp {
             clearedAckTimestamp = lastSentTimestamp
@@ -2073,6 +2086,8 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
         queue.async { [weak self] in
             guard let self, !self.stopped, !self.failed,
                   self.feedbackState == .active, self.udpLossTolerant else { return }
+            if started > self.udpHeardNs + 200_000_000 { self.udpHeardSinceNs = started }
+            self.udpHeardNs = started
             self.acknowledgeLossTolerantLocked(timestampUs: timestampUs, started: started, rejectFuture: false)
         }
     }
@@ -2094,7 +2109,8 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
         guard let result = try? creditWindow.acknowledgeUpTo(timestampUs: timestampUs, at: now) else {
             return
         }
-        udpStaleAckRecoveries = 0
+        // A keyframe that came over TCP says nothing about UDP.
+        if udpLastKeyframeWasUDP || timestampUs != udpLastKeyframeTs { udpUnansweredSinceNs = 0 }
         lastAckedTimestamp = max(lastAckedTimestamp, timestampUs)
         if udpLastKeyframeTs > 0 && timestampUs >= udpLastKeyframeTs {
             udpLastKeyframeAcked = true
@@ -2137,7 +2153,7 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
             do {
                 let elapsed = try creditWindow.acknowledge(timestampUs: timestampUs,
                                                            at: DispatchTime.now().uptimeNanoseconds)
-                udpStaleAckRecoveries = 0
+                udpUnansweredSinceNs = 0
                 lastAckedTimestamp = max(lastAckedTimestamp, timestampUs)
                 #if DEBUG
                 frameTrace?.buffer.update(timestampUs) {
@@ -2177,6 +2193,7 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
         failed = true
         sendingKeyframe = false
         newestRawFrame = nil
+        lastRawFrame = nil
         encodedFrames.removeAll()
         pendingEncodes.removeAll()
         completedEncodes.removeAll()
@@ -2189,6 +2206,7 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
         failed = true
         sendingKeyframe = false
         newestRawFrame = nil
+        lastRawFrame = nil
         encodedFrames.removeAll()
         pendingEncodes.removeAll()
         completedEncodes.removeAll()
@@ -2503,7 +2521,7 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
         guard depth > 1 || encodedFrames.isEmpty,
               pendingEncodes.count < depth,
               !forceKeyframe || (pendingEncodes.isEmpty && encodedFrames.isEmpty && sendingTimestamp == nil),
-              let encoder, let frame = newestRawFrame else { return }
+              let encoder, newestRawFrame != nil || (forceKeyframe && lastRawFrame != nil) else { return }
         if feedbackState == .active {
             guard creditWindow.count + pendingEncodes.count + encodedFrames.count < creditWindow.maximumCount else { return }
         } else {
@@ -2519,7 +2537,18 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
             #endif
             guard pendingEncodes.count + encodedFrames.count + reserved < capacity else { return }
         }
+        guard let frame = newestRawFrame ?? lastRawFrameAgain() else { return }
         encode(frame, with: encoder)
+    }
+
+    /// The last picture once more, one microsecond later: after everything already sent and before whatever the
+    /// screen shows next.
+    private func lastRawFrameAgain() -> RawFrame? {
+        guard let last = lastRawFrame else { return nil }
+        let timestamp = max(last.timestamp, lastTimestamp ?? 0) + 1
+        lastTimestamp = timestamp
+        return RawFrame(image: last.image, presentationTime: CMTime(value: Int64(timestamp), timescale: 1_000_000),
+                        duration: last.duration, timestamp: timestamp, capturedAt: DispatchTime.now().uptimeNanoseconds)
     }
 
     private var activeEncoderDepth: Int {
@@ -2531,6 +2560,7 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
 
     private func encode(_ frame: RawFrame, with encoder: VTCompressionSession) {
         newestRawFrame = nil
+        lastRawFrame = frame
         let timestamp = frame.timestamp
         encoderProgress.submitted(at: DispatchTime.now().uptimeNanoseconds, idleBefore: pendingEncodes.isEmpty)
         pendingEncodes.append(timestamp)
@@ -2625,6 +2655,7 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
         #endif
         pendingEncodes.removeFirst()
         forceKeyframe = true
+        lastRawFrame = nil // the encoder refused it; wait for the next picture from the screen
         // Preserve already encoded predecessors in source order. Later encode
         // callbacks are discarded, never sent as a broken dependent chain.
         invalidatingEncodes = !pendingEncodes.isEmpty
@@ -2926,6 +2957,7 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
                 } else if udpReady && !udpEnabled, let sender = udpSender, sender.isConfirmed {
                     udpEnabled = true
                     udpLossTolerant = true
+                    startUDPStallTimer()
                     if udpV2Caps != 0 {
                         creditWindow.setUDPCapacity(frameRate.encoderHint > 60 ? 8 : 6)
                     }
@@ -3066,6 +3098,48 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
         timer.resume()
     }
 
+    private func startUDPStallTimer() {
+        udpStallTimer?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + .milliseconds(100), repeating: .milliseconds(100), leeway: .milliseconds(10))
+        timer.setEventHandler { [weak self] in self?.recoverUnansweredUDP() }
+        udpStallTimer = timer
+        timer.resume()
+    }
+
+    /// Pictures sent over UDP can be lost together with everything the device could tell about them, for
+    /// instance while its Wi-Fi radio is away. Nobody asks for a keyframe then, so the Host sends one by itself.
+    /// The device repeats its last answer every 80 ms. While it is not heard, its radio is away: perhaps nothing is
+    /// lost, and a keyframe would only get stuck in TCP. What came meanwhile is answered within 0.1 s of its return.
+    private func recoverUnansweredUDP() {
+        guard !stopped, !failed, udpLossTolerant else {
+            udpStallTimer?.cancel()
+            udpStallTimer = nil
+            return
+        }
+        let now = DispatchTime.now().uptimeNanoseconds
+        let heard = now < udpHeardNs + 200_000_000 && now > udpHeardSinceNs + 100_000_000
+        let limit = heard && (udpLastKeyframeWasUDP || udpLastKeyframeAcked)
+            ? Self.udpStallMilliseconds : Self.udpLongStallMilliseconds
+        guard let oldest = creditWindow.oldestAgeMilliseconds(at: now), oldest >= limit else { return }
+        if udpUnansweredSinceNs == 0 { udpUnansweredSinceNs = now - UInt64(oldest * 1_000_000) }
+        guard now - udpUnansweredSinceNs < Self.udpUnansweredLimitNanoseconds else {
+            downgradeUDPToTCPLocked(notifyPeer: true)
+            return
+        }
+        clearedAckTimestamp = max(clearedAckTimestamp, lastSentTimestamp)
+        creditWindow.clearOutstanding()
+        clearUDPKeyFrameDrainLocked()
+        needRecoveryIDR = true
+        recoverySkipped = 0
+        forceKeyframe = true
+        encodedFrames.removeAll()
+        invalidatingEncodes = !pendingEncodes.isEmpty
+        drainEncodedCallbacks()
+        pump()
+        Self.latencyLogger.notice("udpMedia=unansweredRecover ms=\(Int(oldest))")
+    }
+
     private func publishMetrics() {
         let now = DispatchTime.now()
         guard !stopped, !failed else { return }
@@ -3073,39 +3147,8 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
         fastRecoveryTrace?.publish()
         #endif
         let oldestOutstanding = creditWindow.oldestAgeMilliseconds(at: now.uptimeNanoseconds)
-        if udpLossTolerant, let oldest = oldestOutstanding, oldest >= 3_000.0 {
-            if !creditWindow.isFull && sentFrames == 0 && newestRawFrame == nil
-                && pendingEncodes.isEmpty && encodedFrames.isEmpty {
-                if lastSentTimestamp > clearedAckTimestamp {
-                    clearedAckTimestamp = lastSentTimestamp
-                }
-                creditWindow.clearOutstanding()
-                forceKeyframe = true
-                Self.latencyLogger.notice("udpMedia=staleIdleClear")
-            } else if creditWindow.isFull {
-                if udpStaleAckRecoveries < 2 {
-                    udpStaleAckRecoveries += 1
-                    if lastSentTimestamp > clearedAckTimestamp {
-                        clearedAckTimestamp = lastSentTimestamp
-                    }
-                    creditWindow.clearOutstanding()
-                    clearUDPKeyFrameDrainLocked()
-                    needRecoveryIDR = true
-                    recoverySkipped = 0
-                    forceKeyframe = true
-                    encodedFrames.removeAll()
-                    invalidatingEncodes = !pendingEncodes.isEmpty
-                    drainEncodedCallbacks()
-                    pump()
-                    Self.latencyLogger.notice("udpMedia=staleCreditRecover attempt=\(self.udpStaleAckRecoveries)")
-                } else {
-                    downgradeUDPToTCPLocked(notifyPeer: true)
-                }
-            }
-        }
-        let remainingOldest = creditWindow.oldestAgeMilliseconds(at: now.uptimeNanoseconds)
         let ackTimeoutMs = udpLossTolerant ? 14_000.0 : 3_000.0
-        if let remainingOldest, remainingOldest >= ackTimeoutMs {
+        if let oldestOutstanding, oldestOutstanding >= ackTimeoutMs {
             failTransport("Viewer stopped acknowledging decoded video")
             return
         }
@@ -3152,7 +3195,7 @@ final class HostCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
                           outstandingVideoFrames: outstandingVideoFrames,
                           meanDecodedACKMilliseconds: decodedACKRoundTrip.meanMilliseconds,
                           maxDecodedACKMilliseconds: decodedACKRoundTrip.meanMilliseconds == nil ? nil : decodedACKRoundTrip.maxMilliseconds,
-                          oldestOutstandingAtSampleEndMs: remainingOldest,
+                          oldestOutstandingAtSampleEndMs: oldestOutstanding,
                           decodedACKValidation: decodedACKValidation,
                           rawReplacements: busySkips, totalSentFrames: totalSentFrames))
         if hostTelemetryEnabled {

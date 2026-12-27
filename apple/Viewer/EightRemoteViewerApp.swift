@@ -2434,9 +2434,8 @@ private struct ViewerTelemetryFooter: View {
                             Text("UDP FEC recovered \(session.udpFECRecoveredCount) · dropped 0")
                         }
                     }
-                    let maxDecodeGap = session.rates.maximumDecodeGapMs.formatted(.number.precision(.fractionLength(0)))
-                    let maxSrcGap = session.rates.maximumSourceGapMs.formatted(.number.precision(.fractionLength(0)))
-                    Text("Decode gap \(maxDecodeGap) ms (src \(maxSrcGap) ms) · \(session.rates.decodeGapsOver40Ms) >40 ms · IDR \(session.tcpKeyframeCount) · kfReq \(session.udpKeyframeReqCount)")
+                    let maxLate = session.rates.maximumLateMs.formatted(.number.precision(.fractionLength(0)))
+                    Text("Late pictures: max \(maxLate) ms · \(session.rates.latePicturesOver40Ms) >40 ms · IDR \(session.tcpKeyframeCount) · kfReq \(session.udpKeyframeReqCount)")
                     if let pc = session.hostTelemetry {
                         let pcFps = pc.fps.formatted(.number.precision(.fractionLength(0)))
                         let pcCap = pc.capMaxMs.formatted(.number.precision(.fractionLength(1)))

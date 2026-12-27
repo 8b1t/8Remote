@@ -27,6 +27,8 @@ final class VideoRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
         var maximumSourceGapMs = 0.0
         var maximumTransitDeltaMs = 0.0
         var decodeGapsOver40Ms: UInt64 = 0
+        var maximumLateMs = 0.0
+        var latePicturesOver40Ms: UInt64 = 0
         var meanPresentationMs = 0.0
         var maximumPresentationMs = 0.0
         var presentationGaps: UInt64 = 0
@@ -148,6 +150,9 @@ final class VideoRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
         var maximumDecodeGapNanoseconds: UInt64 = 0
         var maximumSourceGapUs: UInt64 = 0
         var maximumTransitDeltaNanoseconds: UInt64 = 0
+        /// How long the picture stood although the next one was already due. A still screen sends none and is not late.
+        var latePicturesOver40Ms: UInt64 = 0
+        var maximumLateNanoseconds: UInt64 = 0
         #if DEBUG
         var timingMaxima = NetworkTimingMaxima()
         var peakGPUCommandsInFlight = 0
@@ -193,6 +198,7 @@ final class VideoRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
                   timedDecodeCount >= previous.timedDecodeCount,
                   totalDecodeNanoseconds >= previous.totalDecodeNanoseconds,
                   decodeGapsOver40Ms >= previous.decodeGapsOver40Ms,
+                  latePicturesOver40Ms >= previous.latePicturesOver40Ms,
                   timedPresentationCount >= previous.timedPresentationCount,
                   totalPresentationSeconds >= previous.totalPresentationSeconds,
                   presentationGaps >= previous.presentationGaps,
@@ -229,6 +235,8 @@ final class VideoRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
                 maximumSourceGapMs: Double(maximumSourceGapUs) / 1_000,
                 maximumTransitDeltaMs: Double(maximumTransitDeltaNanoseconds) / 1_000_000,
                 decodeGapsOver40Ms: decodeGapsOver40Ms - previous.decodeGapsOver40Ms,
+                maximumLateMs: Double(maximumLateNanoseconds) / 1_000_000,
+                latePicturesOver40Ms: latePicturesOver40Ms - previous.latePicturesOver40Ms,
                 meanPresentationMs: presentationCount == 0 ? 0 : presentationSeconds * 1000 / Double(presentationCount),
                 maximumPresentationMs: presentationCount == 0 ? 0 : maximumPresentationSeconds * 1000,
                 presentationGaps: presentationGaps - previous.presentationGaps,
@@ -556,6 +564,9 @@ final class VideoRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
     private var lastTextureReadyTime: CFTimeInterval?
     private var lastDecodeCompletedUptime: UInt64?
     private var lastDecodedPacketTimestampUs: UInt64?
+    /// The shortest time from the Host's timestamp to a decoded picture here. The two clocks start at different
+    /// moments, so only the difference from it means anything: how much later than the quickest one a picture is.
+    private var quickestTransitNs: Int64?
     #if DEBUG
     private var lastSuccessfulDecodeUptime: UInt64?
     #endif
@@ -766,6 +777,7 @@ final class VideoRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
             lastTextureReadyTime = nil
             lastDecodeCompletedUptime = nil
             lastDecodedPacketTimestampUs = nil
+            quickestTransitNs = nil
             #if DEBUG
             lastSuccessfulDecodeUptime = nil
             #endif
@@ -821,8 +833,11 @@ final class VideoRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
         }
     }
 
+    /// `dueSince` is when the first datagram after the last picture came. When pictures were lost it is earlier than
+    /// this one's own, and the picture has stood since then.
     @discardableResult
-    func recordDecodeDuration(startedAt: UInt64, completedAt: UInt64, packetTimestampUs: UInt64? = nil, generation: UUID) -> Bool {
+    func recordDecodeDuration(startedAt: UInt64, completedAt: UInt64, packetTimestampUs: UInt64? = nil,
+                              dueSince: UInt64 = 0, generation: UUID) -> Bool {
         let nanoseconds = completedAt - startedAt
         lock.lock()
         defer { lock.unlock() }
@@ -838,15 +853,28 @@ final class VideoRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
             statistics.maximumDecodeGapNanoseconds = max(statistics.maximumDecodeGapNanoseconds, gap)
         }
         lastDecodeCompletedUptime = completedAt
+        var late = dueSince > 0 && completedAt > dueSince ? completedAt - dueSince : 0
+        defer {
+            if late > 40_000_000 { statistics.latePicturesOver40Ms += 1 }
+            statistics.maximumLateNanoseconds = max(statistics.maximumLateNanoseconds, late)
+        }
         if let ts = packetTimestampUs {
+            let transit = Int64(bitPattern: completedAt &- ts &* 1_000)
             if let prev = lastDecodedPacketTimestampUs, ts >= prev {
                 let srcGapUs = ts - prev
                 statistics.maximumSourceGapUs = max(statistics.maximumSourceGapUs, srcGapUs)
-                if let wallGapNs, srcGapUs <= 60_000_000 {
+                // A Host that repeats its last picture stamps it 1 µs later. That picture is not new, and so not late.
+                if let wallGapNs, srcGapUs > 100, srcGapUs <= 60_000_000 {
                     let srcGapNs = srcGapUs * 1_000
                     let transitDelta = wallGapNs > srcGapNs ? (wallGapNs - srcGapNs) : 0
                     statistics.maximumTransitDeltaNanoseconds = max(statistics.maximumTransitDeltaNanoseconds, transitDelta)
+                    // Two clocks drift apart by up to 0.1 ms in a second.
+                    let quickest = (quickestTransitNs ?? transit) &+ Int64(clamping: wallGapNs / 10_000)
+                    quickestTransitNs = min(quickest, transit)
+                    if transit > quickest { late = max(late, UInt64(bitPattern: transit &- quickest)) }
                 }
+            } else {
+                quickestTransitNs = transit
             }
             lastDecodedPacketTimestampUs = ts
         }
@@ -1105,6 +1133,7 @@ final class VideoRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
                 statistics.maximumDecodeGapNanoseconds = 0
                 statistics.maximumSourceGapUs = 0
                 statistics.maximumTransitDeltaNanoseconds = 0
+                statistics.maximumLateNanoseconds = 0
                 #if DEBUG
                 statistics.timingMaxima = NetworkTimingMaxima()
                 statistics.maximumDecodedCompletionGapNanoseconds = 0

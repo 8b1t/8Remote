@@ -164,6 +164,8 @@ def classify(e):
     g40 = int(e.get("g40", 0) or 0)
     if gap <= 40 and g40 == 0:
         return []
+    if float(e.get("lateMaxMs", gap) or 0) <= 40:
+        return []  # the screen stood still; no picture was late
     tags = []
     if pc:
         if float(pc.get("capMaxMs", 0) or 0) >= 25:

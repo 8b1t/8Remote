@@ -18,7 +18,9 @@ Path(sys.argv[1]).write_text('''final class CompletionHarness {
     var pendingEncodes: [UInt64] = []
     var completedEncodes: [UInt64: () -> Void] = [:]
     var pumpCalls = 0
-    func pump() { pumpCalls += 1 }
+    var lastRawFrame: Int? = 1
+    var onPump: (() -> Void)?
+    func pump() { pumpCalls += 1; onPump?() }
 '''+methods+'}\n')
 PY
 xcrun swiftc -parse-as-library -swift-version 5 "$build_dir/CompletionHarness.swift" \
