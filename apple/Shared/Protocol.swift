@@ -3183,6 +3183,7 @@ final class UDPMediaHostSender: @unchecked Sendable {
     private final class SocketFD: @unchecked Sendable {
         let lock = NSLock()
         var raw: Int32
+        var connected = false
         init(_ raw: Int32) { self.raw = raw }
     }
 
@@ -3360,6 +3361,22 @@ final class UDPMediaHostSender: @unchecked Sendable {
         }
     }
 
+    /// Sends `count` datagrams in groups that start `gap` apart. What sending a group takes is part of the gap, since over Wi-Fi it can
+    /// take longer than the gap itself. A sender that is late goes on without pauses until it has caught up.
+    static func inGroups(
+        _ count: Int, of size: Int, everyNs gap: UInt64,
+        now: () -> UInt64 = { DispatchTime.now().uptimeNanoseconds }, sleep: (UInt64) -> Void = sleepNanoseconds,
+        send: (Range<Int>) -> Bool
+    ) -> Bool {
+        let start = now()
+        for (number, first) in stride(from: 0, to: count, by: size).enumerated() {
+            let due = start + UInt64(number) * gap, at = now()
+            if due > at { sleep(due - at) }
+            guard send(first..<min(count, first + size)) else { return false }
+        }
+        return true
+    }
+
     var isConfirmed: Bool {
         stateLock.lock()
         defer { stateLock.unlock() }
@@ -3467,18 +3484,13 @@ final class UDPMediaHostSender: @unchecked Sendable {
         let totalBytes32 = UInt32(rawPacket.count)
         let parityU8 = UInt8(parity)
         var totalSentBytes = 0
-        var chunkStart = 0
-        while chunkStart < total {
-            let chunkEnd = min(total, chunkStart + chunkSize)
-            if paceBatches && gapNs > 0 && chunkStart > 0 {
-                Self.sleepNanoseconds(gapNs)
-            }
+        let sent = Self.inGroups(total, of: chunkSize, everyNs: paceBatches ? gapNs : 0) { group in
             var wires: [Data] = []
-            wires.reserveCapacity(chunkEnd - chunkStart)
+            wires.reserveCapacity(group.count)
             do {
                 sealerLock.lock()
                 defer { sealerLock.unlock() }
-                for idx in chunkStart..<chunkEnd {
+                for idx in group {
                     wires.append(try sealer.sealV2PreparedShard(
                         frameID: frameID,
                         index: UInt16(idx),
@@ -3490,12 +3502,13 @@ final class UDPMediaHostSender: @unchecked Sendable {
                     ))
                 }
             } catch {
-                return .failed
+                return false
             }
-            guard sendDatagrams(wires, to: target, length: targetLen) else { return .failed }
+            guard sendDatagrams(wires, to: target, length: targetLen) else { return false }
             totalSentBytes += wires.reduce(0) { $0 + $1.count }
-            chunkStart = chunkEnd
+            return true
         }
+        guard sent else { return .failed }
 
         stateLock.lock()
         framesSent &+= 1
@@ -3561,13 +3574,25 @@ final class UDPMediaHostSender: @unchecked Sendable {
         return .sent(datagrams: wires.count, bytes: totalSentBytes)
     }
 
+    /// From here on the socket is this device's, which keeps its port for as long as this sender lives. For an unconnected socket
+    /// macOS finds the way again for every datagram: over Wi-Fi one took about 50 us, a picture of 142 up to 26 ms. Now about 10 us.
+    private func connectSocket(to device: sockaddr_storage, length: socklen_t) {
+        socketFD.lock.lock()
+        defer { socketFD.lock.unlock() }
+        guard socketFD.raw >= 0 else { return }
+        socketFD.connected = withUnsafePointer(to: device) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(socketFD.raw, $0, length) }
+        } == 0
+    }
+
     private func sendDatagrams(_ wires: [Data], to storage: sockaddr_storage, length: socklen_t) -> Bool {
         Self.send(wires) { wire in
             socketFD.lock.lock()
             defer { socketFD.lock.unlock() }
             guard socketFD.raw >= 0 else { return EBADF }
             let sent = wire.withUnsafeBytes { raw in
-                withUnsafePointer(to: storage) { addrPtr in
+                if socketFD.connected { return Darwin.send(socketFD.raw, raw.baseAddress, raw.count, 0) }
+                return withUnsafePointer(to: storage) { addrPtr in
                     addrPtr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
                         Darwin.sendto(socketFD.raw, raw.baseAddress, raw.count, 0, sa, length)
                     }
@@ -3579,7 +3604,8 @@ final class UDPMediaHostSender: @unchecked Sendable {
 
     /// `transmit` answers 0 or the error. False only when the socket does not work: a full queue in front of the radio
     /// passes, and giving UDP up for it would mean 15 s or more of everything over TCP. It is waited for once, and what
-    /// then finds no room is lost like a datagram on the way: the device repairs it or asks for it again.
+    /// then finds no room is lost like a datagram on the way: the device repairs it or asks for it again. ECONNREFUSED is the
+    /// device's answer to an earlier datagram: its port was closed, as when its app has gone. That is not our socket's fault either.
     static func send(_ wires: [Data], _ transmit: (Data) -> Int32) -> Bool {
         var waited = false
         for wire in wires {
@@ -3589,7 +3615,7 @@ final class UDPMediaHostSender: @unchecked Sendable {
                 sleepNanoseconds(200_000)
                 error = transmit(wire)
             }
-            guard [0, ENOBUFS, EAGAIN].contains(error) else { return false }
+            guard [0, ENOBUFS, EAGAIN, ECONNREFUSED].contains(error) else { return false }
         }
         return true
     }
@@ -3670,6 +3696,7 @@ final class UDPMediaHostSender: @unchecked Sendable {
             peerStorageLen = srcLen
             stateLock.unlock()
             if firstConfirm {
+                connectSocket(to: src, length: srcLen)
                 onConfirmed(port)
             }
             return

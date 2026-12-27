@@ -1512,6 +1512,73 @@ func testUDPFullQueue() throws {
     tried = []
     try expect(!UDPMediaHostSender.send(batch) { tried.append($0[0]); return tried.count < 3 ? 0 : EBADF }, "a closed socket counts as working")
     try expect(tried == [0, 1, 2], "went on with a closed socket")
+    tried = []
+    try expect(UDPMediaHostSender.send(batch) { tried.append($0[0]); return ECONNREFUSED }, "a port the device has closed ended UDP")
+    try expect(tried == Array(0..<22), "each datagram is offered once to a closed port: \(tried)")
+}
+
+/// Groups of datagrams start at fixed times: what sending one takes is part of the pause before the next. It was added to it, and a
+/// picture of 142 datagrams, planned for 3.9 ms, took 15 to 26 ms over Wi-Fi.
+func testUDPSendingPace() throws {
+    let gap: UInt64 = 350_000
+    var clock: UInt64 = 0, starts: [UInt64] = [], sent: [Int] = [], slept = 0
+    func run(_ count: Int, gap: UInt64, oversleep: UInt64 = 0, cost: (Int) -> UInt64) -> Bool {
+        clock = 5_000_000; starts = []; sent = []; slept = 0
+        return UDPMediaHostSender.inGroups(count, of: 12, everyNs: gap, now: { clock }, sleep: { slept += 1; clock += $0 + oversleep }) { group in
+            starts.append(clock - 5_000_000); sent += group; clock += cost(starts.count - 1)
+            return true
+        }
+    }
+    try expect(run(142, gap: gap) { _ in 200_000 } && sent == Array(0..<142), "every datagram goes out once, in order")
+    try expect(starts == (0..<12).map { UInt64($0) * gap }, "groups that take 0.2 ms must still start every 0.35 ms: \(starts)")
+    try expect(run(142, gap: gap, oversleep: 50_000) { _ in 200_000 } && starts.last! <= 11 * gap + 50_000, "pauses that last longer add up: \(starts)")
+    try expect(run(142, gap: gap) { _ in 500_000 } && slept == 0, "a sender slower than the pace must not pause: \(slept) pauses")
+    try expect(run(142, gap: gap) { $0 == 2 ? 1_500_000 : 100_000 } && starts.last! == 11 * gap, "one late group must not delay the last one: \(starts)")
+    try expect(run(30, gap: 0) { _ in 1 } && slept == 0 && starts.count == 3, "no pace, no pauses")
+    var groups = 0
+    try expect(!UDPMediaHostSender.inGroups(142, of: 12, everyNs: 0) { _ in groups += 1; return groups < 3 } && groups == 3, "went on after a failure")
+}
+
+/// Once a device is confirmed, the Host's socket is connected to it: over Wi-Fi a datagram then costs a fifth, and nobody else is
+/// heard. A port that the device has closed must not count as a broken socket.
+func testUDPSocketOfOneDevice() throws {
+    for family in [AF_INET, AF_INET6] {
+        let name = family == AF_INET ? "IPv4" : "IPv6", session = Data(repeating: 0xcd, count: 16), confirmed = DispatchSemaphore(value: 0)
+        let sender = try UDPMediaHostSender(
+            secret: secret, sessionID: session, expectedPeer: family == AF_INET ? .ipv4([127, 0, 0, 1]) : .ipv6([UInt8](repeating: 0, count: 15) + [1], scopeID: 0)
+        ) { _ in confirmed.signal() }
+        defer { sender.close() }
+        sender.setOptions(addParity: true, paceBatches: false)
+        func program() throws -> Int32 {
+            let fd = Darwin.socket(family, SOCK_DGRAM, IPPROTO_UDP)
+            var wait = timeval(tv_sec: 2, tv_usec: 0), v4 = sockaddr_in(), v6 = sockaddr_in6()
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &wait, socklen_t(MemoryLayout<timeval>.size))
+            v4.sin_len = 16; v4.sin_family = sa_family_t(AF_INET); v4.sin_port = sender.localPort.bigEndian; v4.sin_addr.s_addr = inet_addr("127.0.0.1")
+            v6.sin6_len = 28; v6.sin6_family = sa_family_t(AF_INET6); v6.sin6_port = sender.localPort.bigEndian; v6.sin6_addr = in6addr_loopback
+            let ok = family == AF_INET
+                ? withUnsafePointer(to: &v4) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(fd, $0, 16) } }
+                : withUnsafePointer(to: &v6) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(fd, $0, 28) } }
+            guard fd >= 0, ok == 0 else { throw TestFailure.expectation("\(name): no socket to the Host") }
+            return fd
+        }
+        func send(_ wire: Data, from fd: Int32) { _ = wire.withUnsafeBytes { Darwin.send(fd, $0.baseAddress, $0.count, 0) } }
+        let device = try program(), stranger = try program()
+        defer { Darwin.close(stranger) }
+        var sealer = try UDPMediaCodec.Sealer(secret: secret, sessionID: session, direction: .viewerToHost)
+        send(try sealer.seal(frameID: UDPMediaCodec.probeFrameID, payload: session)[0], from: device)
+        try expect(confirmed.wait(timeout: .now() + .seconds(2)) == .success, "\(name): not confirmed")
+        for _ in 0..<3 { send(Data(repeating: 9, count: 100), from: stranger) }
+        send(try sealer.seal(frameID: UDPMediaCodec.pingFrameID, payload: Data(repeating: 5, count: 8))[0], from: device)
+        var answer = [UInt8](repeating: 0, count: 1400)
+        try expect(Darwin.recv(device, &answer, answer.count, 0) > 0, "\(name): the device's ping got no answer")
+        try expect(sender.stats().rejected == 0, "\(name): \(sender.stats().rejected) of 3 datagrams from another port reached the Host")
+        Darwin.close(device)
+        for i in 1...20 {
+            guard case .sent = sender.sendFrameV2(gopID: 1, frameIndex: UInt32(i), rawPacket: Data(repeating: 1, count: 20_000), isKeyframe: false) else {
+                throw TestFailure.expectation("\(name): picture \(i) after the device closed its port ended UDP")
+            }
+        }
+    }
 }
 
 /// A picture above 160 data shards (182 KB) is divided into blocks. Neighbouring datagrams belong to different ones.
@@ -2089,6 +2156,8 @@ var tests: [(String, () throws -> Void)] = [
     ("UDP v2 parity schedule and micro-pacing", testUDPMediaV2ParityAndPacing),
     ("UDP pictures of more than one block", testUDPLargePictures),
     ("UDP goes on when the network queue is full", testUDPFullQueue),
+    ("UDP groups start at fixed times", testUDPSendingPace),
+    ("UDP socket of one device", testUDPSocketOfOneDevice),
     ("UDP RTX cache bounds and eviction", testUDPRTXCache),
     ("VSync PLL and 120->60 capture phase gate", testVSyncPLLAndPhaseGate),
     ("VideoCreditWindow loss-tolerant extensions", testCreditWindowLossTolerant),
